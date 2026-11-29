@@ -62,6 +62,10 @@ describe('workflows', () => {
     await s.recorder.started(merge);
     await s.recorder.finished(merge, 'succeeded', { prNumber: 12, loop: { rounds: 1, reviews: 2, stage: 'merged', merged: true } });
     expect(await s.wf()).toMatchObject({ status: 'finished', stage: 'merged' });
+    // Each review-loop job's start names the pull request it runs on (its causal link to the issue job's).
+    expect((await s.events()).filter((e) => e.kind === 'job_started').map((e) => [e.jobId, e.prNumber])).toEqual([
+      ['job_issue0001', undefined], ['job_pr000001', 12], ['job_pr000002', 12],
+    ]);
     expect((await s.events()).map((e) => [e.kind, e.jobId, e.stage])).toEqual([
       ['job_started', 'job_issue0001', 'implementing'],
       ['job_finished', 'job_issue0001', 'changes-requested'],

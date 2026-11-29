@@ -341,6 +341,8 @@ export function onJobStarted(w: Workflow, job: Pick<Job, 'jobId' | 'eventName' |
       eventName: job.eventName,
       ...(retry ? { retry: true } : {}),
       ...(job.native ? { subscription: true } : {}),
+      // The pull request the job runs on: the lifecycle view links it to the job that opened it.
+      ...(job.pullRequest !== undefined ? { prNumber: job.pullRequest } : {}),
       stage: workflow.stage,
     },
   };
@@ -372,6 +374,7 @@ export function onJobFinished(
   const run = known?.generation ?? pastRun ?? w.generation;
   const loop = detail?.loop;
   const prNumber = detail?.prNumber;
+  const eventPr = prNumber ?? job.pullRequest;
   const base: Workflow = {
     ...w,
     // A job whose start was never recorded, created after the last one: the latest from now on.
@@ -388,7 +391,8 @@ export function onJobFinished(
     jobId: job.jobId,
     eventName: job.eventName,
     outcome,
-    ...(prNumber !== undefined ? { prNumber } : {}),
+    // The pull request it reported, or the one it ran on (a review-loop job's).
+    ...(eventPr !== undefined ? { prNumber: eventPr } : {}),
     ...(detail?.prUrl ? { prUrl: detail.prUrl } : {}),
     ...(typeof detail?.verificationPassed === 'boolean' ? { verificationPassed: detail.verificationPassed } : {}),
     ...(detail?.updraftOutcome === 'publish-failed' ? { publication: 'failed' } : {}),

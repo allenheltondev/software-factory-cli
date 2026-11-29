@@ -23,7 +23,10 @@ describe('workflow lifecycle read model', () => {
     expect(model.reviews).toBe(2);
     expect(model.revisions).toBe(1);
     expect(model.elapsedSeconds).toBe(300);
-    expect(model.edges).toEqual(expect.arrayContaining([{ from: 4, to: 3, count: 1 }, { from: 4, to: 2, count: 1 }, { from: 3, to: 5, count: 1 }]));
+    // One job's ordered steps: implement → verify → review → revision → verify → review → merged.
+    expect(model.edges).toEqual([
+      { from: 0, to: 1, count: 1 }, { from: 1, to: 2, count: 1 }, { from: 2, to: 3, count: 2 }, { from: 3, to: 4, count: 1 }, { from: 4, to: 2, count: 1 }, { from: 3, to: 5, count: 1 },
+    ]);
     expect(model.edges.some((e) => e.from === 5)).toBe(false);
   });
   it('isolates generations and does not invent transitions between independent jobs from time order', () => {
@@ -39,13 +42,17 @@ describe('workflow lifecycle read model', () => {
     expect(model.stages[2]!.status).toBe('Not observed');
     expect(workflowLifecycle(workflow, [], 1).elapsedSeconds).toBeUndefined();
   });
-  it('preserves version order across clock skew and represents queue waits and human controls', () => {
-    const queued: WorkflowEvent = { id: 'queue', generation: 1, kind: 'waiting', stage: 'queued', seq: 1, at: '2026-11-27T12:01:00Z' };
-    const admitted: WorkflowEvent = { ...queued, id: 'admit', kind: 'admitted', seq: 2, at: '2026-11-27T12:00:00Z', waited: { for: 'capacity', seconds: 60, since: workflow.createdAt } };
-    const paused: WorkflowEvent = { ...queued, id: 'pause', kind: 'control', seq: 3, control: { action: 'paused', by: 'owner' } };
-    const model = workflowLifecycle(workflow, [paused, admitted, queued], 1);
-    expect(model.events.map((e) => e.id)).toEqual(['queue', 'admit', 'pause']);
-    expect(model.stages[0]!.status).toBe('Paused');
+  it('preserves version order across clock skew and represents queue waits and human controls in the job\'s stage', () => {
+    // Real shapes (workflow.ts, recorder.ts): the queue's wait has a stage; admission and a stop have the job, not a stage.
+    const queued: WorkflowEvent = { id: 'j:queued', jobId: 'j', eventName: 'issues', generation: 1, kind: 'waiting', stage: 'queued', seq: 1, at: '2026-11-27T12:01:00Z' };
+    const admitted: WorkflowEvent = { id: 'j:admitted', jobId: 'j', eventName: 'issues', generation: 1, kind: 'admitted', seq: 2, at: '2026-11-27T12:00:00Z', waited: { for: 'capacity', seconds: 60, since: workflow.createdAt } };
+    const started: WorkflowEvent = { ...start, seq: 3, at: '2026-11-27T12:00:30Z' };
+    const stopped: WorkflowEvent = { id: 'control:stop:j:1', jobId: 'j', generation: 1, kind: 'control', seq: 4, at: '2026-11-27T12:02:00Z', control: { action: 'stop_requested', by: 'owner' }, message: 'Stop requested.' };
+    const model = workflowLifecycle(workflow, [stopped, started, admitted, queued], 1);
+    expect(model.events.map((e) => e.id)).toEqual(['j:queued', 'j:admitted', 'j:start', 'control:stop:j:1']);
+    expect(model.stages[0]!.status).toBe('Completed');
+    expect(model.stages[1]!.status).toBe('Paused');
+    expect(model.stages[1]!.attempts[0]!.label).toBe('stop_requested: owner');
     expect(model.stages[0]!.attempts[1]).toMatchObject({ status: 'Completed', waitSeconds: 60, waitFor: 'capacity' });
     expect(workflowLifecycle({ ...workflow, status: 'waiting', stage: 'queued' }, [queued], 1).stages[0]!.status).toBe('Waiting');
   });
@@ -63,13 +70,142 @@ describe('workflow lifecycle read model', () => {
   });
 });
 
+/**
+ * A run in the shapes the server records (workflows/workflow.ts, recorder.ts, reconcile.ts): an
+ * issue job that implements and opens pull request #12, then separate review-loop jobs on it.
+ */
+const pr = 'https://github.com/acme/web/pull/12';
+const separate: WorkflowEvent[] = [
+  { id: 'job_issue:started', jobId: 'job_issue', kind: 'job_started', generation: 1, seq: 1, at: '2026-11-27T12:00:00Z', eventName: 'issues', stage: 'implementing' },
+  { id: 'job_issue:finished', jobId: 'job_issue', kind: 'job_finished', generation: 1, seq: 2, at: '2026-11-27T12:10:00Z', eventName: 'issues', outcome: 'succeeded', prNumber: 12, prUrl: pr, verificationPassed: true,
+    steps: [{ kind: 'implement', outcome: 'succeeded', verificationPassed: true, publication: 'published' }], stage: 'awaiting-review' },
+  { id: 'job_rev1:started', jobId: 'job_rev1', kind: 'job_started', generation: 1, seq: 3, at: '2026-11-27T12:11:00Z', eventName: 'pull_request', prNumber: 12, stage: 'reviewing-loop' },
+  { id: 'job_rev1:finished', jobId: 'job_rev1', kind: 'job_finished', generation: 1, seq: 4, at: '2026-11-27T12:15:00Z', eventName: 'pull_request', outcome: 'succeeded', prNumber: 12,
+    steps: [{ kind: 'review', outcome: 'succeeded' }], loop: { rounds: 0, reviews: 1, verdict: 'changes-requested' }, stage: 'changes-requested' },
+  { id: 'job_fix:started', jobId: 'job_fix', kind: 'job_started', generation: 1, seq: 5, at: '2026-11-27T12:16:00Z', eventName: 'pull_request_review', prNumber: 12, stage: 'reviewing-loop' },
+  { id: 'job_fix:finished', jobId: 'job_fix', kind: 'job_finished', generation: 1, seq: 6, at: '2026-11-27T12:30:00Z', eventName: 'pull_request_review', outcome: 'succeeded', prNumber: 12,
+    steps: [{ kind: 'revision', outcome: 'succeeded' }, { kind: 'review', outcome: 'succeeded' }], loop: { rounds: 1, reviews: 2, verdict: 'ready-to-merge' }, stage: 'ready-to-merge' },
+];
+/** The reconciler's finish once a person merged (reconcile.ts): a stage now, none on events recorded before. */
+const merged: WorkflowEvent = { id: 'pr-merged:12@7', kind: 'finished', generation: 1, seq: 8, at: '2026-11-28T09:00:00Z', prNumber: 12, stage: 'merged', message: 'Pull request #12 was merged.' };
+const { stage: _legacyStage, ...legacyMerged } = merged;
+const pending: WorkflowView = { ...workflow, status: 'waiting', stage: 'ready-to-merge' };
+const nextRun: WorkflowEvent = { id: 'job_new:started', jobId: 'job_new', kind: 'job_started', generation: 2, seq: 9, at: '2026-11-29T09:00:00Z', eventName: 'issues', stage: 'implementing' };
+const commandPause: WorkflowEvent = { id: 'control:paused:control-555:1', kind: 'control', generation: 1, seq: 10, at: '2026-11-27T12:17:00Z', jobId: 'control-555', control: { action: 'paused', by: 'pat' } };
+
+describe('workflow lifecycle delivery (manual merge or close)', () => {
+  it('completes delivery from the reconciler\'s finish, with or without the stage on the event', () => {
+    for (const finished of [merged, legacyMerged]) {
+      const model = workflowLifecycle(workflow, [...separate, finished], 1);
+      expect(model.stages[5]!.status).toBe('Completed');
+      expect(model.stages[5]!.attempts.map((a) => [a.label, a.status])).toEqual([['ready-to-merge', 'Waiting'], ['merged', 'Completed']]);
+      expect(model.stages[0]!.attempts.some((a) => a.event.kind === 'finished')).toBe(false);
+      expect(model.workflowLevel).toEqual([]);
+    }
+    expect(workflowLifecycle(pending, separate, 1).stages[5]!.status).toBe('Waiting');
+  });
+  it('marks a pull request closed without a merge as closed, not delivered', () => {
+    const closed: WorkflowEvent = { ...legacyMerged, id: 'pr-closed:12@7', message: 'Pull request #12 was closed.' };
+    const model = workflowLifecycle({ ...workflow, stage: 'closed' }, [...separate, closed], 1);
+    expect(model.stages[5]!.status).toBe('Closed');
+    expect(model.stages[5]!.attempts.at(-1)!.label).toBe('closed without merge');
+  });
+  it('trusts the finished workflow record when the merge event is not retained', () => {
+    expect(workflowLifecycle(workflow, separate, 1).stages[5]!.status).toBe('Completed');
+  });
+  it('gives a past run its terminal outcome, not the ready-to-merge wait before it', () => {
+    const current: WorkflowView = { ...workflow, generation: 2, status: 'active', stage: 'implementing' };
+    const past = workflowLifecycle(current, [...separate, legacyMerged, nextRun], 1);
+    expect(past.outcome).toBe('merged');
+    expect(past.stages[5]!.status).toBe('Completed');
+    expect(workflowLifecycle(current, [...separate, nextRun], 1).outcome).toBe('ready-to-merge');
+  });
+});
+
+describe('workflow lifecycle forward path', () => {
+  const complete = [{ from: 0, to: 1, count: 1 }, { from: 1, to: 2, count: 1 }, { from: 2, to: 3, count: 1 }, { from: 3, to: 4, count: 1 }, { from: 4, to: 3, count: 1 }, { from: 3, to: 5, count: 1 }];
+  it('draws every forward edge of separate jobs linked by their run and pull request', () => {
+    // trigger → implementation → verification → review → revision → review → delivery
+    expect(workflowLifecycle(workflow, [...separate, merged], 1).edges).toEqual(complete);
+  });
+  it('draws the same path from one job\'s ordered steps', () => {
+    const one: WorkflowEvent = { ...finish, steps: [
+      { kind: 'implement', outcome: 'succeeded', verificationPassed: true, publication: 'published' },
+      { kind: 'review', outcome: 'succeeded' }, { kind: 'revision', outcome: 'succeeded' }, { kind: 'review', outcome: 'succeeded' },
+    ] };
+    expect(workflowLifecycle(workflow, [start, one], 1).edges).toEqual(complete);
+  });
+  it('draws a manual delivery from where the pull request\'s work last stood', () => {
+    const stopped: WorkflowEvent = { ...separate[5]!, steps: [{ kind: 'revision', outcome: 'succeeded' }], loop: { rounds: 3, reviews: 3, maxRevisions: 3 }, stage: 'needs-human' };
+    const model = workflowLifecycle(workflow, [...separate.slice(0, 5), stopped, merged], 1);
+    expect(model.edges).toContainEqual({ from: 4, to: 5, count: 1 });
+    expect(model.stages[5]!.attempts.map((a) => a.label)).toEqual(['merged']);
+  });
+  it('draws a direct delivery and skips the unused revision stage', () => {
+    const direct: WorkflowEvent = { ...separate[1]!, steps: [{ kind: 'implement', outcome: 'succeeded', verificationPassed: true, publication: 'published' }, { kind: 'review', outcome: 'succeeded' }], loop: { rounds: 0, reviews: 1, verdict: 'ready-to-merge' }, stage: 'ready-to-merge' };
+    const model = workflowLifecycle(workflow, [separate[0]!, direct, merged], 1);
+    expect(model.edges).toEqual([{ from: 0, to: 1, count: 1 }, { from: 1, to: 2, count: 1 }, { from: 2, to: 3, count: 1 }, { from: 3, to: 5, count: 1 }]);
+    expect(model.stages[4]!.status).toBe('Skipped');
+    // Only the job's own verification summary: placed after the change it verified, not after the review.
+    const summary: WorkflowEvent = { ...direct, steps: [{ kind: 'implement', outcome: 'succeeded' }, { kind: 'review', outcome: 'succeeded' }] };
+    expect(workflowLifecycle(workflow, [separate[0]!, summary], 1).edges).toEqual([{ from: 0, to: 1, count: 1 }, { from: 1, to: 2, count: 1 }, { from: 2, to: 3, count: 1 }, { from: 3, to: 5, count: 1 }]);
+  });
+  it('never links jobs without a recorded pull request, a job that started before the other finished, or another run\'s', () => {
+    const { prNumber: _a, ...noPrStart } = separate[2]!;
+    const { prNumber: _b, ...noPrFinish } = separate[3]!;
+    expect(workflowLifecycle(pending, [...separate.slice(0, 2), noPrStart, noPrFinish], 1).edges).not.toContainEqual(expect.objectContaining({ from: 2, to: 3 }));
+    // Started before the issue job's finish was saved: nothing was handed to it.
+    const early = workflowLifecycle(pending, [separate[0]!, { ...separate[2]!, seq: 1.5 }, separate[1]!, separate[3]!], 1);
+    expect(early.edges).not.toContainEqual(expect.objectContaining({ from: 2, to: 3 }));
+    expect(workflowLifecycle(pending, [...separate.slice(0, 2), { ...separate[2]!, generation: 2 }, { ...separate[3]!, generation: 2 }], 1).edges)
+      .toEqual([{ from: 0, to: 1, count: 1 }, { from: 1, to: 2, count: 1 }]);
+  });
+});
+
+describe('workflow lifecycle controls and blocks without a stage', () => {
+  const review = separate.slice(0, 4);
+  it('attaches a stop and resume to the job\'s stage and restores it, never touching triage', () => {
+    const stop: WorkflowEvent = { id: 'control:stop:job_rev1:1', kind: 'control', generation: 1, seq: 10, at: '2026-11-27T12:12:00Z', jobId: 'job_rev1', control: { action: 'stop_requested', by: 'owner' }, message: 'Stop requested.' };
+    const resume: WorkflowEvent = { id: 'control:resume:job_rev1:1', kind: 'control', generation: 1, seq: 11, at: '2026-11-27T12:20:00Z', jobId: 'job_rev1', control: { action: 'resumed', by: 'owner' }, waited: { for: 'pause', since: '2026-11-27T12:12:00Z', seconds: 480 }, message: 'Automation resumed.' };
+    const paused = workflowLifecycle(pending, [...review, stop], 1);
+    expect(paused.stages[3]!.status).toBe('Paused');
+    expect(paused.stages[0]!.status).toBe('Completed');
+    const resumed = workflowLifecycle(pending, [...review, stop, resume], 1);
+    expect(resumed.stages[3]!.status).toBe('Completed');
+    expect(resumed.stages[0]!.status).toBe('Completed');
+    expect(resumed.stages[0]!.attempts.every((a) => a.event.kind === 'job_started')).toBe(true);
+    expect(resumed.stages[3]!.attempts.at(-1)).toMatchObject({ label: 'resumed: owner', waitSeconds: 480 });
+  });
+  it('pauses an implementation job\'s stage, not triage', () => {
+    const stop: WorkflowEvent = { id: 'control:stop:job_issue:1', kind: 'control', generation: 1, seq: 1.5, at: '2026-11-27T12:05:00Z', jobId: 'job_issue', control: { action: 'stop_requested', by: 'owner' } };
+    const model = workflowLifecycle({ ...workflow, status: 'finished', stage: 'done' }, [separate[0]!, stop], 1);
+    expect(model.stages[1]!.status).toBe('Paused');
+    expect(model.stages[0]!.status).toBe('Completed');
+  });
+  it('shows a command\'s pause (a synthetic job id) and a legacy block as workflow-level events', () => {
+    const block: WorkflowEvent = { id: 'job-gone:job_fix@9', kind: 'blocked', generation: 1, seq: 11, at: '2026-11-27T14:00:00Z', reason: 'job_lost', message: 'The last job is gone without a recorded end.' };
+    const model = workflowLifecycle({ ...workflow, status: 'finished', stage: 'done' }, [...review, separate[4]!, commandPause, block], 1);
+    expect(model.workflowLevel.map((a) => [a.id, a.status])).toEqual([[commandPause.id, 'Paused'], [block.id, 'Failed']]);
+    expect(model.stages[0]!.status).toBe('Completed');
+    expect(model.stages[0]!.attempts.some((a) => a.event.kind === 'control' || a.event.kind === 'blocked')).toBe(false);
+  });
+  it('places a block in the stage the reconciler recorded, and a noticed pause as paused', () => {
+    const stalled: WorkflowEvent = { id: 'stalled:x@5', kind: 'blocked', generation: 1, seq: 10, at: '2026-11-27T20:00:00Z', stage: 'changes-requested', reason: 'stalled', message: 'Nothing happened.' };
+    const noticed: WorkflowEvent = { id: 'control-pause:job_rev1:1@4', kind: 'blocked', generation: 1, seq: 10, at: '2026-11-27T12:12:00Z', stage: 'reviewing-loop', reason: 'workflow_paused', message: 'Automation was paused.' };
+    const ended: WorkflowView = { ...workflow, status: 'finished', stage: 'done' };
+    expect(workflowLifecycle(ended, [...review, stalled], 1).stages[3]!.status).toBe('Failed');
+    expect(workflowLifecycle(ended, [...review, stalled], 1).workflowLevel).toEqual([]);
+    expect(workflowLifecycle(ended, [...review, noticed], 1).stages[3]!.status).toBe('Paused');
+  });
+});
+
 describe('workflow lifecycle illustration', () => {
   it('renders the fixed ring, accessible equivalent, causal loops and selectable model details', async () => {
     const user = userEvent.setup();
     render(<MemoryRouter><WorkflowLifecycle workflow={workflow} events={[start, finish]} base="/installations/55" /></MemoryRouter>);
     expect(screen.getByTestId('lifecycle-outcome')).toHaveTextContent('finished: merged');
     expect(within(screen.getByRole('list', { name: 'Lifecycle stages' })).getAllByRole('button')).toHaveLength(6);
-    expect(screen.getByLabelText('Recorded transitions')).toHaveTextContent('Revision / remediation → Review: 1');
+    expect(screen.getByLabelText('Recorded transitions')).toHaveTextContent('Revision / remediation → Verification / publication: 1 (loop back)');
     await user.click(screen.getByRole('button', { name: /5\. Revision/ }));
     expect(screen.getByText(/Model: recorded-model/)).toHaveTextContent('Tier: complex');
     expect(screen.getByRole('link', { name: 'Job details' })).toHaveAttribute('href', '/installations/55/jobs/j');
@@ -84,6 +220,17 @@ describe('workflow lifecycle illustration', () => {
     await user.selectOptions(screen.getByLabelText('Execution run'), '1');
     expect(screen.getByRole('button', { name: /5\. Revision/ })).toHaveTextContent('Completed');
     expect(screen.getByTestId('lifecycle-outcome')).toHaveTextContent('merged');
+  });
+  it('switches to a past run that a person merged and shows its forward path', async () => {
+    const user = userEvent.setup();
+    render(<MemoryRouter><WorkflowLifecycle workflow={{ ...workflow, generation: 2, status: 'active', stage: 'implementing' }} events={[...separate, legacyMerged, nextRun, { ...commandPause, generation: 2, seq: 11 }]} base="/installations/55" /></MemoryRouter>);
+    expect(within(screen.getByRole('list', { name: 'Workflow-level events' })).getByText(/paused: pat/)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Execution run'), '1');
+    expect(screen.getByTestId('lifecycle-outcome')).toHaveTextContent('merged');
+    expect(screen.getByRole('button', { name: /6\. Delivery/ })).toHaveTextContent('Completed');
+    expect(screen.getByLabelText('Recorded transitions')).toHaveTextContent('Triage / routing → Implementation: 1 · Implementation → Verification / publication: 1 · Verification / publication → Review: 1 · Review → Revision / remediation: 1 · Revision / remediation → Review: 1 (loop back) · Review → Delivery: 1');
+    expect(screen.getByTestId('lifecycle-edge-4-3')).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Workflow-level events' })).toBeNull();
   });
   it('renders a running retry with failed verification and unknown metadata explicitly', async () => {
     const user = userEvent.setup();

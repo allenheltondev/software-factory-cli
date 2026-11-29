@@ -125,9 +125,10 @@ export function createWorkflowReconciler(deps: WorkflowReconcilerDeps) {
     report.checked++;
     // The reconciler's own events are named for the record they were decided on: each decision is
     // made once (its save is version-checked), and a later one is a new event, never a replay.
-    const blockedEvent = (id: string, message: string): WorkflowEvent => ({ id: `${id}@${w.version}`, at: iso(at), kind: 'blocked', generation: w.generation, message });
+    // The stage it was blocked in is kept on the event, so the lifecycle view places it without guessing.
+    const blockedEvent = (id: string, message: string): WorkflowEvent => ({ id: `${id}@${w.version}`, at: iso(at), kind: 'blocked', generation: w.generation, stage: w.stage, message });
     const block = (reason: string, message: string, nextAction: string, id: string, on: Workflow = w) =>
-      change(on, (cur) => ({ workflow: { ...without(cur, 'nextCheckAt'), status: 'blocked', reason, message, nextAction, updatedAt: iso(at) }, event: { ...blockedEvent(id, message), id: `${id}@${on.version}`, reason } })).then(async (saved) => {
+      change(on, (cur) => ({ workflow: { ...without(cur, 'nextCheckAt'), status: 'blocked', reason, message, nextAction, updatedAt: iso(at) }, event: { ...blockedEvent(id, message), id: `${id}@${on.version}`, stage: cur.stage, reason } })).then(async (saved) => {
         report.blocked++;
         if (saved && saved.status === 'blocked' && saved.reason === reason && deps.notifyBlocked) await deps.notifyBlocked(saved, { reason, message, nextAction });
       });
@@ -225,7 +226,8 @@ export function createWorkflowReconciler(deps: WorkflowReconcilerDeps) {
       const message = pr.merged ? `Pull request #${w.pullRequest} was merged.` : `Pull request #${w.pullRequest} was closed.`;
       await change(w, (cur) => ({
         workflow: { ...without(cur, 'nextCheckAt', 'reason', 'nextAction', 'waitingSince'), status: 'finished', stage: pr.merged ? 'merged' : 'closed', message, updatedAt: iso(at) },
-        event: { id: `pr-${pr.merged ? 'merged' : 'closed'}:${w.pullRequest}@${w.version}`, at: iso(at), kind: 'finished', generation: w.generation, prNumber: w.pullRequest, message },
+        // The terminal stage is recorded on the event too; older events carry it only in their id (`pr-merged:` / `pr-closed:`).
+        event: { id: `pr-${pr.merged ? 'merged' : 'closed'}:${w.pullRequest}@${w.version}`, at: iso(at), kind: 'finished', generation: w.generation, stage: pr.merged ? 'merged' : 'closed', prNumber: w.pullRequest, message },
       }));
       report.finished++;
       return;

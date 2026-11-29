@@ -183,6 +183,16 @@ describe('workflow reconciliation', () => {
     s.tick(CI_FIRST_CHECK_MS);
     expect(await s.reconcile()).toMatchObject({ finished: 1 });
     expect(await s.wf()).toMatchObject({ status: 'finished', stage: 'merged' });
+    // The terminal state is structured on the event, so the lifecycle view completes delivery from it.
+    expect((await s.store.listWorkflowEvents(55, '99-i7', 50)).at(-1)).toMatchObject({ kind: 'finished', stage: 'merged', prNumber: 12, id: expect.stringMatching(/^pr-merged:12@/) });
+  });
+
+  it('records a pull request closed without a merge as closed on its finish event', async () => {
+    const s = setup({ pr: { state: 'closed', merged: false } });
+    await s.waitForCi();
+    s.tick(CI_FIRST_CHECK_MS);
+    expect(await s.reconcile()).toMatchObject({ finished: 1 });
+    expect((await s.store.listWorkflowEvents(55, '99-i7', 50)).at(-1)).toMatchObject({ kind: 'finished', stage: 'closed', prNumber: 12, id: expect.stringMatching(/^pr-closed:12@/) });
   });
 
   it('blocks a loop that waits for an event no one sent, after STALL_LIMIT_MS', async () => {
@@ -195,6 +205,8 @@ describe('workflow reconciliation', () => {
     s.tick(STALL_LIMIT_MS);
     expect(await s.reconcile()).toMatchObject({ blocked: 1 });
     expect(await s.wf()).toMatchObject({ status: 'blocked', reason: 'stalled', nextAction: expect.stringMatching(/retry/) });
+    // The block says which stage it stopped in: the lifecycle view never has to guess one.
+    expect((await s.store.listWorkflowEvents(55, '99-i7', 50)).at(-1)).toMatchObject({ kind: 'blocked', reason: 'stalled', stage: 'changes-requested' });
   });
 
   describe('a pull request whose GitHub head never catches up with the App\'s push (#199)', () => {
