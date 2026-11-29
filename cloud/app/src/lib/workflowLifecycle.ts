@@ -102,7 +102,12 @@ export function workflowLifecycle(workflow: WorkflowView, input: readonly Workfl
       const j = e.jobId ? jobs.get(e.jobId) : undefined;
       // The issue's own trigger starts implementation; a loop job continues its pull request's work.
       const handedFrom = j?.stage === 1 || e.eventName === 'issues' ? TRIAGE : j?.pr !== undefined ? lastOnPr.get(j.pr) : undefined;
-      if (e.jobId && handedFrom !== undefined) from.set(e.jobId, handedFrom);
+      if (handedFrom === DELIVERY && j?.pr !== undefined) {
+        // Work went on after the pull request reached delivery (a reopen, a new push): delivery is
+        // not current any more, and nothing runs out of delivery, so no arrow leaves it.
+        add(DELIVERY, e, `${e.id}:after-delivery`, `Later job on pull request #${j.pr} after ${stages[DELIVERY]!.attempts.at(-1)?.label ?? 'delivery'}`, 'Not observed');
+        lastOnPr.delete(j.pr);
+      } else if (e.jobId && handedFrom !== undefined) from.set(e.jobId, handedFrom);
       continue;
     }
     if (e.kind === 'job_finished' || e.kind === 'finish_recovered') {
@@ -137,8 +142,10 @@ export function workflowLifecycle(workflow: WorkflowView, input: readonly Workfl
       for (let i = 1; i < path.length; i++) edge(path[i - 1], path[i]);
       let last = path.at(-1);
       if (['merged', 'closed', 'ready-to-merge', 'merging', 'done'].includes(e.stage ?? '')) {
-        add(DELIVERY, e, `${e.id}:delivery`, e.stage!, e.stage === 'ready-to-merge' || e.stage === 'merging' ? 'Waiting' : e.stage === 'closed' ? 'Closed' : 'Completed');
-        // `done` is an issue run without a review loop (published, or nothing to do): not a delivery path.
+        // `done` is an issue run without a review loop (published, or nothing to do): nothing was
+        // delivered, so delivery is skipped, and it is not a delivery path.
+        add(DELIVERY, e, `${e.id}:delivery`, e.stage === 'done' ? 'done: no review loop, nothing merged' : e.stage!,
+          e.stage === 'ready-to-merge' || e.stage === 'merging' ? 'Waiting' : e.stage === 'closed' ? 'Closed' : e.stage === 'done' ? 'Skipped' : 'Completed');
         if (DELIVERY_STATES.includes(e.stage!)) { edge(last, DELIVERY); last = DELIVERY; }
       }
       // A finish with no stage is history (a later job had started): it hands nothing on.

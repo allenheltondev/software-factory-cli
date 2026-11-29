@@ -180,6 +180,8 @@ describe('fenced automatic recovery', () => {
       expect(await w.reconcile()).toMatchObject({ recovered: 0, blocked: 1 });
       expect(w.runs).toHaveLength(2);
       expect(await w.wf()).toMatchObject({ status: 'blocked', reason: 'ci_event_missed', message: expect.stringMatching(/already ran the missed CI step once for this head/) });
+      // The block keeps the stage it happened in, like the reconciler's, so the lifecycle view places it.
+      expect((await w.timeline()).filter((e) => e.kind === 'blocked').at(-1)).toMatchObject({ reason: 'ci_event_missed', stage: 'waiting-for-ci' });
     });
 
     it('recovers each new head of the run once, within the run\'s budget, then blocks', async () => {

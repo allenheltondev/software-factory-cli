@@ -110,6 +110,32 @@ describe('workflow lifecycle delivery (manual merge or close)', () => {
     expect(model.stages[5]!.status).toBe('Closed');
     expect(model.stages[5]!.attempts.at(-1)!.label).toBe('closed without merge');
   });
+  it('skips delivery for an issue run that ended done, with nothing merged', () => {
+    const done: WorkflowEvent = { ...separate[1]!, stage: 'done' };
+    const model = workflowLifecycle({ ...workflow, stage: 'done' }, [separate[0]!, done], 1);
+    expect(model.stages[5]!.status).toBe('Skipped');
+    expect(model.stages[5]!.attempts.map((a) => [a.label, a.status])).toEqual([['done: no review loop, nothing merged', 'Skipped']]);
+    expect(model.edges.some((e) => e.to === 5)).toBe(false);
+  });
+  it('treats work on a pull request after it was closed as current, with no arrow out of delivery', () => {
+    const closed: WorkflowEvent = { ...legacyMerged, id: 'pr-closed:12@7', stage: 'closed', message: 'Pull request #12 was closed.' };
+    // Reopened on GitHub: the next review event starts a job on the same pull request, in the same run.
+    const again: WorkflowEvent = { id: 'job_again:started', jobId: 'job_again', kind: 'job_started', generation: 1, seq: 9, at: '2026-11-28T10:00:00Z', eventName: 'pull_request', prNumber: 12, stage: 'reviewing-loop' };
+    const active: WorkflowView = { ...workflow, status: 'active', stage: 'reviewing-loop' };
+    const model = workflowLifecycle(active, [...separate, closed, again], 1);
+    expect(model.stages[5]!.status).toBe('Not observed');
+    expect(model.stages[5]!.attempts.map((a) => a.status)).toEqual(['Waiting', 'Closed', 'Not observed']);
+    expect(model.stages[5]!.attempts.at(-1)!.label).toBe('Later job on pull request #12 after closed without merge');
+    expect(model.stages[3]!.status).toBe('Running');
+    expect(model.edges.some((e) => e.from === 5)).toBe(false);
+    // Its finish reaching ready-to-merge again draws delivery once more, from where the work stood.
+    const back: WorkflowEvent = { id: 'job_again:finished', jobId: 'job_again', kind: 'job_finished', generation: 1, seq: 10, at: '2026-11-28T10:10:00Z', eventName: 'pull_request', outcome: 'succeeded', prNumber: 12,
+      steps: [{ kind: 'review', outcome: 'succeeded' }], loop: { rounds: 1, reviews: 3, verdict: 'ready-to-merge' }, stage: 'ready-to-merge' };
+    const after = workflowLifecycle({ ...active, status: 'waiting', stage: 'ready-to-merge' }, [...separate, closed, again, back], 1);
+    expect(after.stages[5]!.status).toBe('Waiting');
+    expect(after.edges).toContainEqual({ from: 3, to: 5, count: 2 });
+    expect(after.edges.some((e) => e.from === 5)).toBe(false);
+  });
   it('trusts the finished workflow record when the merge event is not retained', () => {
     expect(workflowLifecycle(workflow, separate, 1).stages[5]!.status).toBe('Completed');
   });
