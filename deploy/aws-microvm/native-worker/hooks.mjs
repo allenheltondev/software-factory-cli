@@ -127,8 +127,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         'credential home already leased or lock unavailable', 'credential lock is not a private regular file', 'credential directory must be a private directory of the credential identity', 'credential home must be private to the Claude account',
         'credential mount needs a private local parent directory', 'disposable Claude home requires a private tmpfs mount',
         'unexpected mount inside the disposable Claude home', 'probe listener exited before readiness',
-      ].includes(error.message) ? error.message : undefined;
-      console.error(JSON.stringify({ workerStartup: 'failed', phase, ...(reason ? { reason } : {}) }));
+      ].includes(error.message) || /^the sign-in (port guard|listener)/.test(error.message) ? error.message.slice(0, 500) : undefined;
+      // On stdout, which the MicroVM ships to CloudWatch (stderr alone left a failed boot with no log).
+      const record = JSON.stringify({ workerStartup: 'failed', phase, ...(reason ? { reason } : {}) });
+      console.error(record);
+      process.stdout.write(`${record}
+`);
       if (!response.headersSent) response.writeHead(503).end();
     });
   });
