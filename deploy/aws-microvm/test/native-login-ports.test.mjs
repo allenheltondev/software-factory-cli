@@ -4,7 +4,7 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createNftFilter } from '../image/runner/isolation.mjs';
-import { LOGIN_PORT_TABLE, assertLoginPortsGuarded, connects, connectsAs, installLoginPortGuard, localAddresses, workerIdentities } from '../native-worker/login-ports.mjs';
+import { LOGIN_PORT_TABLE, nftPath, assertLoginPortsGuarded, connects, connectsAs, installLoginPortGuard, localAddresses, workerIdentities } from '../native-worker/login-ports.mjs';
 
 const config = { workerUid: 990, workerGid: 990, claudeUid: 991, claudeGid: 991, codexUid: 992, codexGid: 992 };
 const identities = workerIdentities(config);
@@ -13,8 +13,8 @@ describe('sign-in port guard, from boot', () => {
   it('installs its own table dropping non-root loopback traffic to both sign-in ports, and checks it', async () => {
     const created = [];
     const filter = { install: vi.fn(() => ({ ok: true })), check: vi.fn(() => ({ ok: true, problems: [] })), describe: () => ({ table: LOGIN_PORT_TABLE }) };
-    await installLoginPortGuard({ load: async () => ({ createNftFilter: (o) => { created.push(o); return filter; } }) });
-    expect(created).toEqual([{ endpoints: [], hookPort: 9000, localPorts: [8081, 8082], table: 'updraft_login_ports' }]);
+    await installLoginPortGuard({ load: async () => ({ createNftFilter: (o) => { created.push(o); return filter; } }), nft: '/usr/sbin/nft' });
+    expect(created).toEqual([{ endpoints: [], hookPort: 9000, localPorts: [8081, 8082], table: 'updraft_login_ports', nft: '/usr/sbin/nft' }]);
     expect(filter.install).toHaveBeenCalledOnce();
     expect(filter.check).toHaveBeenCalledOnce();
   });
@@ -43,6 +43,15 @@ describe('sign-in port guard, from boot', () => {
       .rejects.toThrow('could not be installed: no CAP_NET_ADMIN');
     await expect(installLoginPortGuard({ load: load({ install: () => ({ ok: true }), check: () => ({ ok: false, problems: ['no rule drops non-root traffic to local port 8082'] }) }) }))
       .rejects.toThrow('not in place: no rule drops non-root traffic to local port 8082');
+  });
+});
+
+describe('the nft binary at boot', () => {
+  it('is found by absolute path, since the boot hook has no sbin on its PATH', () => {
+    expect(nftPath((p) => p === '/usr/sbin/nft')).toBe('/usr/sbin/nft');
+    expect(nftPath((p) => p === '/sbin/nft')).toBe('/sbin/nft');
+    // Nothing found: still an absolute path, so a failure names it rather than searching PATH.
+    expect(nftPath(() => false)).toBe('/usr/sbin/nft');
   });
 });
 
