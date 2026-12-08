@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Experimental per-tenant durable Claude CLI home for Lambda MicroVMs (no EC2)
+Description: Experimental per-tenant durable Claude and Codex CLI homes for Lambda MicroVMs (no EC2)
 Parameters:
   VpcId:
     Type: AWS::EC2::VPC::Id
@@ -91,6 +91,21 @@ Resources:
           OwnerUid: '1001'
           OwnerGid: '1001'
           Permissions: '0700'
+  # Codex's own home: its own POSIX identity and root directory, never inside Claude's
+  # (docs/shared-subscription-worker.md). The worker mounts it beneath a separate private parent.
+  CodexAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref CredentialFileSystem
+      PosixUser:
+        Uid: '1002'
+        Gid: '1002'
+      RootDirectory:
+        Path: /codex-home
+        CreationInfo:
+          OwnerUid: '1002'
+          OwnerGid: '1002'
+          Permissions: '0700'
   MountA:
     Type: AWS::EFS::MountTarget
     Properties:
@@ -110,3 +125,7 @@ Outputs:
     Value: !Ref CredentialAccessPoint
   AccessPointArn:
     Value: !GetAtt CredentialAccessPoint.Arn
+  CodexAccessPointId:
+    Value: !Ref CodexAccessPoint
+  CodexAccessPointArn:
+    Value: !GetAtt CodexAccessPoint.Arn

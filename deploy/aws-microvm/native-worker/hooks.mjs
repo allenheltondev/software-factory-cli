@@ -7,16 +7,18 @@ import { loadConfig } from './policy.mjs';
 import { assertEphemeralHome, startService } from './service.mjs';
 import { startBrowserLogin } from './browser-login.mjs';
 import { startProbe } from './probe.mjs';
-import { cloudConfig, cloudProvider, startCloudWorker } from './cloud.mjs';
+import { cloudConfig, cloudLogins, startCloudWorker } from './cloud.mjs';
 
 export function bootPayload(text) {
   const p = JSON.parse(text);
   if (!p || typeof p !== 'object') throw new Error('invalid storage references');
   const fields = Object.keys(p).filter((key) => key !== 'cloud').sort().join(',');
   const ephemeral = fields === 'storage' && p.storage === 'ephemeral';
-  const efs = fields === 'accessPointId,fileSystemId' &&
+  // A persistent worker: Claude's access point, and Codex's own where the image installs Codex.
+  const efs = ['accessPointId,fileSystemId', 'accessPointId,codexAccessPointId,fileSystemId'].includes(fields) &&
     typeof p.fileSystemId === 'string' && /^fs-[a-f0-9]{8,40}$/.test(p.fileSystemId) &&
-    typeof p.accessPointId === 'string' && /^fsap-[a-f0-9]{8,40}$/.test(p.accessPointId);
+    typeof p.accessPointId === 'string' && /^fsap-[a-f0-9]{8,40}$/.test(p.accessPointId) &&
+    (p.codexAccessPointId === undefined || (typeof p.codexAccessPointId === 'string' && /^fsap-[a-f0-9]{8,40}$/.test(p.codexAccessPointId) && p.codexAccessPointId !== p.accessPointId));
   if (!ephemeral && !efs) throw new Error('invalid storage references');
   if (p.cloud !== undefined) cloudConfig(p.cloud);
   return p;
@@ -25,7 +27,7 @@ export function bootPayload(text) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let service;
   let probe;
-  let login;
+  let logins = [];
   let cloud;
   let terminating = false;
   let started = false;
@@ -49,9 +51,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
             if (Buffer.byteLength(body) > 16384) throw new Error('oversized lifecycle request');
           }
           const lifecycle = JSON.parse(body);
-          const { storage, fileSystemId, accessPointId, cloud: cloudSettings } = bootPayload(lifecycle.runHookPayload);
+          const { storage, fileSystemId, accessPointId, codexAccessPointId, cloud: cloudSettings } = bootPayload(lifecycle.runHookPayload);
           const ephemeral = storage === 'ephemeral';
-          const storageArgs = ephemeral ? ['--ephemeral'] : [fileSystemId, accessPointId];
+          const storageArgs = ephemeral ? ['--ephemeral'] : [fileSystemId, accessPointId, ...(codexAccessPointId ? [codexAccessPointId] : [])];
           phase = 'credential-storage';
           await new Promise((resolve, reject) => execFile('/bin/sh', ['/opt/updraft/native-worker/mount-home.sh', ...storageArgs],
             { timeout: 45000, maxBuffer: 65536 }, (error, _stdout, stderr) => {
@@ -68,14 +70,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
           try {
             phase = 'health-listener';
             probe = await startProbe(config);
-            if (ephemeral && cloudSettings) { phase = 'browser-login-listener'; login = await startBrowserLogin(config, cloudProvider(cloudSettings)); }
-          } catch (error) { await probe?.close(); await service.close(); throw error; }
+            // One sign-in listener per login the session holds, each as its own CLI's identity.
+            if (ephemeral && cloudSettings) {
+              phase = 'browser-login-listener';
+              for (const provider of cloudLogins(cloudSettings)) logins.push(await startBrowserLogin(config, provider));
+            }
+          } catch (error) { for (const login of logins) login.kill(); await probe?.close(); await service.close(); throw error; }
           if (cloudSettings) {
             phase = 'cloud-registration';
             try { cloud = await startCloudWorker(cloudSettings, lifecycle.microvmId, service); }
-            catch (error) { login?.kill(); await probe.close(); await service.close(); throw error; }
+            catch (error) { for (const login of logins) login.kill(); await probe.close(); await service.close(); throw error; }
           }
-          login?.once('exit', () => {
+          for (const login of logins) login.once('exit', () => {
             if (!terminating) { void cloud?.close(); void service.close(); }
           });
           probe.child.once('exit', () => {
@@ -93,7 +99,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       if (route === '/aws/lambda-microvms/runtime/v1/terminate') {
         terminating = true;
         await cloud?.close();
-        login?.kill();
+        for (const login of logins) login.kill();
         await probe?.close();
         await service?.close();
         response.writeHead(200).end();
@@ -105,7 +111,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     })().catch((error) => {
       const reason = error instanceof Error && [
         'native worker namespace probe failed', 'credential lease failed',
-        'credential home already leased or lock unavailable', 'credential lock is not a private regular file', 'credential home must be private to the Claude account',
+        'credential home already leased or lock unavailable', 'credential lock is not a private regular file', 'credential directory must be a private directory of the credential identity', 'credential home must be private to the Claude account',
         'credential mount needs a private local parent directory', 'disposable Claude home requires a private tmpfs mount',
         'unexpected mount inside the disposable Claude home', 'probe listener exited before readiness',
       ].includes(error.message) ? error.message : undefined;

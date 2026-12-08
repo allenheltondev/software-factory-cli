@@ -1,6 +1,6 @@
 # One subscription VM per installation, holding both logins
 
-**Status: design, for review. Nothing here is built yet.**
+**Status: design reviewed 2026-12-08; implementation in progress.** Decisions from review are at the end.
 
 Today Cloud runs a managed session per installation **and provider**
 ([codex-subscription.md](codex-subscription.md), "Cloud: a Codex session per installation"): Claude
@@ -237,24 +237,28 @@ notices link here.
    ports) and only then records `logins: true` in the image's capability record
    (`NATIVE_IMAGE#<version>` / `CAPABILITIES`, beside `codex: true`). Old payloads still produce
    Claude-only and Codex-only VMs on this image.
-2. **Backend.** Shared mode is on for an installation's new sessions only when the deployed image has
-   `logins: true`. Live sessions are never retired by the deploy:
+2. **Backend.** Codex on a subscription runs only on a shared session, and only where the deployed
+   image has `logins: true`. The Codex-only session path is removed (review decision 2): no new
+   `CODEX_SESSION` is requested, and no new work is dispatched to `managed-codex-<id>`. The deploy
+   still retires nothing:
    - a live Claude session without `logins` keeps serving Claude until it ends (at most eight hours);
-   - a live Codex session keeps serving Codex and its pinned work until it ends;
-   - while a Claude-only session is live, *Connect ChatGPT* still starts a Codex-only session exactly
-     as today, so nothing regresses during the drain; the next session started holds both.
-   After every pre-deploy session has ended (each lives at most eight hours), only shared sessions
-   remain. The Codex-only session path stays in the code for one release, for image rollback, and is
-   removed afterwards.
+     *Connect ChatGPT* on that installation says the next session will hold both logins, and
+     *Restart with ChatGPT* uses the existing idle-only restart fence (never with active, settling or
+     queued work);
+   - a live Codex-only session is left to end on its own idle or lifetime deadline. Cleanup, capacity
+     settlement and retirement still read `CODEX_SESSION` rows and Codex leases so it ends cleanly,
+     and its pinned work moves to the shared worker (Dispatch, point 4). That drain code goes once no
+     Codex lease remains.
 3. **Docs.** `codex-subscription.md` ("Separate home", "Cloud", "Keys", "Still to do"), the native
    worker README and CLOUD.md, and the readiness checklist (`codex-subscription` becomes a login of
    the subscription session).
 
 ## Rollback
 
-- **Image** (`ManagedClaudeImageVersion` back to a version without `logins: true`): the backend stops
-  starting shared sessions and starts separate Claude and Codex sessions again, as today. Live shared
-  VMs on the newer image keep running until they end. Nothing else changes.
+- **Image** (`ManagedClaudeImageVersion` back to a version without `logins: true`): new sessions are
+  Claude-only, and Codex on the ChatGPT plan is unavailable (a ChatGPT-plan trigger is refused as
+  `native_worker_unavailable`, never run on an API key) until an image with the split is deployed
+  again. Live shared VMs keep running until they end.
 - **Backend** (to before this change): the old control endpoint refuses heartbeats with the unknown
   `logins` field, so shared VMs stop polling, are fenced and retired as `worker-lost`; their logins
   end with them (tmpfs) and owners sign in again. This fails closed: no job moves to an API key
@@ -274,12 +278,10 @@ notices link here.
 - Head-of-line blocking in a worker's queue when a queued job's login drops.
 - A seccomp or LSM profile for the CLI identities beyond `no_new_privs` and the packet filter.
 
-## Open questions for review
+## Review decisions (2026-12-08)
 
-1. Second ingress port (8082) versus a root front on 8081: depends on whether a port-scoped MicroVM
-   token reaches a second application port. Design assumes yes; the fallback is above.
-2. Keep the Codex-only session path for one release (as proposed) for image rollback, or drop it now
-   and treat a pre-split image as "Codex unavailable on the subscription" (simpler code, a regression
-   on image rollback).
-3. Re-signing an expired login in place: accept the listener starting from `expired` for both CLIs, or
-   keep "restart the session" for expiry, which costs the other login.
+1. **Second ingress port: yes.** A port-scoped MicroVM token reaches a second application port, so
+   Codex's sign-in listener is on 8082 with its own grant. No root front.
+2. **The Codex-only session path goes now.** No transition release; see Rollout and Rollback.
+3. **Re-sign in place.** An expired login is signed in again on the running VM, for both CLIs; the
+   other login and the VM are untouched.

@@ -6,7 +6,7 @@ import net from 'node:net';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { IMAGE, DEFAULT_SOCKET, MAX_FRAME, DEFAULT_TOOL_TIMEOUT_SECONDS, EGRESS_SOCKET, loadConfig, claudeEnv, codexEnv, codexHome, validateRun, claudeArgs, codexArgs, checkInventory, checkCodexEvent, sanitizeCodexEvent, CODEX_LOGIN_PINS, trustedFile, withEgress, networkNote } from './policy.mjs';
+import { IMAGE, DEFAULT_SOCKET, MAX_FRAME, DEFAULT_TOOL_TIMEOUT_SECONDS, EGRESS_SOCKET, loadConfig, claudeEnv, codexEnv, codexHome, legacyCodexHome, validateRun, claudeArgs, codexArgs, checkInventory, checkCodexEvent, sanitizeCodexEvent, CODEX_LOGIN_PINS, trustedFile, withEgress, networkNote } from './policy.mjs';
 import { createEgressProxy, mergeRules, parseEgressConfig, parseJobEgress, sanitize } from '../image/sandbox/egress-proxy.mjs';
 import { frames, send } from './protocol.mjs';
 
@@ -40,16 +40,15 @@ export function removeAs(uid, gid, dir) {
 }
 
 /**
- * Root never creates, changes or follows anything inside storage the credential identity can
- * write. A directory there is created by that identity, then only inspected without following
- * links: it must be a real directory it owns, private to it.
+ * Root never creates, changes or follows anything inside storage a credential identity can write.
+ * A credential home is only inspected without following links: it must be a real directory that
+ * identity owns, private to it. Its own identity owns the parent, so it could swap the home for a
+ * link; this runs before root opens the lock file inside it.
  */
-export function ensurePrivateDir(uid, gid, dir) {
-  runAs(uid, gid, '/bin/mkdir', ['-m', '0700', '--', dir]);
+export const PRIVATE_DIR_REFUSED = 'credential directory must be a private directory of the credential identity';
+export function assertPrivateDir(uid, dir) {
   const s = fs.lstatSync(dir);
-  if (s.isSymbolicLink() || !s.isDirectory() || s.uid !== uid || (s.mode & 0o077)) {
-    throw new Error('credential directory must be a private directory of the credential identity');
-  }
+  if (s.isSymbolicLink() || !s.isDirectory() || s.uid !== uid || (s.mode & 0o077)) throw new Error(PRIVATE_DIR_REFUSED);
 }
 
 export const LOCK_REFUSED = 'credential lock is not a private regular file';
@@ -103,23 +102,33 @@ function captureAs(uid, gid, file, args, options, track, { stderr = false } = {}
   });
 }
 
+/** Every credential home of this worker: Claude's, and Codex's where the image installs it. */
+const credentialHomes = (c) => [c.credentialHome, ...(c.codex ? [codexHome(c)] : [])];
+
 export function assertEfsMount(c) {
-  const type = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'FSTYPE', '--mountpoint', c.credentialHome], { encoding: 'utf8' }).trim();
-  if (type !== 'nfs4') throw new Error('credential home must be the mounted EFS access point');
-  const parentType = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'FSTYPE', '--target', path.dirname(c.credentialHome)], { encoding: 'utf8' }).trim();
-  if (['nfs', 'nfs4'].includes(parentType)) throw new Error('credential mount parent must enforce local permissions');
+  for (const home of credentialHomes(c)) {
+    const type = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'FSTYPE', '--mountpoint', home], { encoding: 'utf8' }).trim();
+    if (type !== 'nfs4') throw new Error('credential home must be the mounted EFS access point');
+    const parentType = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'FSTYPE', '--target', path.dirname(home)], { encoding: 'utf8' }).trim();
+    if (['nfs', 'nfs4'].includes(parentType)) throw new Error('credential mount parent must enforce local permissions');
+  }
 }
 
 export function assertEphemeralHome(c) {
-  const parent = path.dirname(c.credentialHome);
-  const mount = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'FSTYPE,OPTIONS', '--mountpoint', parent], { encoding: 'utf8' }).trim();
-  const [type, options] = mount.split(/\s+/);
-  if (type !== 'tmpfs' || !['nosuid', 'nodev', 'noexec'].every((option) => options?.split(',').includes(option))) {
-    throw new Error('disposable Claude home requires a private tmpfs mount');
+  for (const home of credentialHomes(c)) {
+    const parent = path.dirname(home);
+    const mount = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'FSTYPE,OPTIONS', '--mountpoint', parent], { encoding: 'utf8' }).trim();
+    const [type, options] = mount.split(/\s+/);
+    if (type !== 'tmpfs' || !['nosuid', 'nodev', 'noexec'].every((option) => options?.split(',').includes(option))) {
+      throw new Error('disposable Claude home requires a private tmpfs mount');
+    }
+    const homeMount = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'TARGET', '--target', home], { encoding: 'utf8' }).trim();
+    if (homeMount !== parent) throw new Error('unexpected mount inside the disposable Claude home');
   }
-  const homeMount = execFileSync('/usr/bin/findmnt', ['--noheadings', '--output', 'TARGET', '--target', c.credentialHome], { encoding: 'utf8' }).trim();
-  if (homeMount !== parent) throw new Error('unexpected mount inside the disposable Claude home');
 }
+
+/** The fixed reason Codex is refused while a pre-split login is left in Claude's home. */
+export const LEGACY_CODEX_HOME = 'a Codex login is left in Claude\'s home; run codex logout as updraft-claude with that CODEX_HOME, remove it, and sign in again';
 
 /**
  * `egressDeps` replaces the proxy's name resolution and upstream connect ({ resolve, connect },
@@ -133,10 +142,23 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
   for (const file of [process.execPath, '/usr/bin/setpriv', sandbox, ...(c.egress ? [egressProxyModule, c.egress.shim] : []), ...['service.mjs', 'mcp.mjs', 'policy.mjs', 'protocol.mjs'].map((n) => path.join(here, n))]) trustedFile(file);
   const { nativeClaudeAuthFromStatus } = await import(pathToFileURL(c.authModule).href);
   const environment = claudeEnv(c);
-  // Codex is served only when the worker config names its official executable and classifier.
-  const codex = c.codex ? { env: codexEnv(c), ...(await import(pathToFileURL(c.codexAuthModule).href)) } : undefined;
-  // The CLI requires CODEX_HOME to exist: created by the credential identity, never by root.
-  if (codex) ensurePrivateDir(c.claudeUid, c.claudeGid, codexHome(c));
+  /**
+   * Each CLI runs as its own credential identity (docs/shared-subscription-worker.md): Claude as
+   * claudeUid in credentialHome, Codex as codexUid in codexHome. Neither can enter the other's home.
+   */
+  const ids = { claude: { uid: c.claudeUid, gid: c.claudeGid }, codex: { uid: c.codexUid, gid: c.codexGid } };
+  // A Codex login made before the split lives in Claude's home, readable by Claude's identity.
+  // Root never reads or moves it (metadata only, no link followed); Codex is refused until an
+  // operator signs it out and removes it. Claude keeps working.
+  let codexRefused;
+  if (c.codex) {
+    try { fs.lstatSync(legacyCodexHome(c)); codexRefused = LEGACY_CODEX_HOME; }
+    catch (error) { if (error.code !== 'ENOENT') codexRefused = LEGACY_CODEX_HOME; }
+    if (codexRefused) process.stderr.write(`${JSON.stringify({ nativeWorker: 'codex-refused', reason: codexRefused })}\n`);
+  }
+  // Codex is served only when the worker config names its official executable, classifier and identity.
+  const codex = c.codex && !codexRefused ? { env: codexEnv(c), ...(await import(pathToFileURL(c.codexAuthModule).href)) } : undefined;
+  const codexUnavailable = () => new Error(codexRefused ?? 'Codex is not installed on this worker');
   /**
    * Before every Codex session: CODEX_HOME is still the CLI's private directory, and holds no
    * hooks file. Hooks are switched off (features.hooks=false, plugins off), so the CLI does not
@@ -144,7 +166,7 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
    */
   const checkCodexHome = () => {
     const s = fs.lstatSync(codexHome(c));
-    if (s.isSymbolicLink() || !s.isDirectory() || s.uid !== c.claudeUid || (s.mode & 0o077)) throw new Error('Codex home is not private');
+    if (s.isSymbolicLink() || !s.isDirectory() || s.uid !== c.codexUid || (s.mode & 0o077)) throw new Error('Codex home is not private');
     for (const name of ['hooks.json', 'hooks']) {
       try { fs.lstatSync(`${codexHome(c)}/${name}`); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
       throw new Error('Codex home holds hooks; refusing to start Codex');
@@ -210,38 +232,51 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
   }
   const closeEgress = async () => { if (egressProxy) await egressProxy.close(); };
   const sandboxChild = (args) => track(startAs(c.workerUid, c.workerGid, process.execPath, [sandbox, ...args], { env: sandboxEnv, stdio: ['pipe', 'pipe', 'pipe'] }));
-  // The credential home lock excludes a second supervisor in either storage mode.
-  // This file contains no credentials. Never use an expiring directory lock that can
-  // strand a login after termination, or permit two refresh-token writers after expiry.
-  // Taken as the credential identity: root opens nothing there but the lock file itself, without
+  // Each credential home's lock excludes a second supervisor in either storage mode: one refresh
+  // writer per login. The file contains no credentials. Never use an expiring directory lock that
+  // can strand a login after termination, or permit two refresh-token writers after expiry.
+  // Taken as that home's own identity: root opens nothing there but the lock file itself, without
   // following links, to hand an older root-owned lock to that identity (adoptLock).
-  try { adoptLock(`${c.credentialHome}/.updraft-worker.lock`, c.claudeUid, c.claudeGid); }
-  catch (error) { await closeEgress(); removeScratch(); throw error; }
-  const lease = startAs(c.claudeUid, c.claudeGid, '/usr/bin/flock', ['--nonblock', `${c.credentialHome}/.updraft-worker.lock`,
-    '/bin/sh', '-c', 'printf ready; exec cat >/dev/null'], { env: { PATH: '/usr/bin:/bin' }, stdio: ['pipe', 'pipe', 'ignore'] });
-  await new Promise((resolve, reject) => {
-    lease.once('error', reject);
-    lease.once('exit', () => reject(new Error('credential home already leased or lock unavailable')));
-    lease.stdout.once('data', (data) => data.toString() === 'ready' ? resolve() : reject(new Error('credential lease failed')));
-  }).catch(async (error) => { lease.stdin.destroy(); await closeEgress(); removeScratch(); throw error; });
+  const leases = [];
   let closing = false;
-  lease.once('exit', () => { if (!closing) { for (const client of clients) client.destroy(); for (const child of children) kill(child); server.close(); void closeEgress(); } });
   const releaseLease = async () => {
     closing = true;
-    if (lease.exitCode !== null) return;
-    const ended = new Promise((resolve) => lease.once('close', resolve));
-    lease.stdin.end();
-    await ended;
+    await Promise.all(leases.map(async (lease) => {
+      if (lease.exitCode !== null) return;
+      const ended = new Promise((resolve) => lease.once('close', resolve));
+      lease.stdin.end();
+      await ended;
+    }));
   };
+  const locked = [[c.credentialHome, ids.claude], ...(codex ? [[codexHome(c), ids.codex]] : [])];
+  try {
+    for (const [home, { uid, gid }] of locked) {
+      assertPrivateDir(uid, home);
+      adoptLock(`${home}/.updraft-worker.lock`, uid, gid);
+      const lease = startAs(uid, gid, '/usr/bin/flock', ['--nonblock', `${home}/.updraft-worker.lock`,
+        '/bin/sh', '-c', 'printf ready; exec cat >/dev/null'], { env: { PATH: '/usr/bin:/bin' }, stdio: ['pipe', 'pipe', 'ignore'] });
+      leases.push(lease);
+      await new Promise((resolve, reject) => {
+        lease.once('error', reject);
+        lease.once('exit', () => reject(new Error('credential home already leased or lock unavailable')));
+        lease.stdout.once('data', (data) => data.toString() === 'ready' ? resolve() : reject(new Error('credential lease failed')));
+      });
+      lease.once('exit', () => { if (!closing) { for (const client of clients) client.destroy(); for (const child of children) kill(child); server.close(); void closeEgress(); } });
+    }
+  } catch (error) {
+    // Give back any lock already held (its holder exits at end of input); a failed one has exited.
+    await releaseLease().catch(() => {});
+    await closeEgress(); removeScratch(); throw error;
+  }
 
   async function auth(cwd, sessionChildren, readiness = false, provider = 'claude') {
     const tracked = (child) => { sessionChildren.add(child); child.once('close', () => sessionChildren.delete(child)); return track(child); };
     let status;
     if (provider === 'codex') {
-      if (!codex) throw new Error('Codex is not installed on this worker');
+      if (!codex) throw codexUnavailable();
       // `codex login status` reads the CLI's own auth store; only its fixed sentence is classified.
       checkCodexHome();
-      const result = await captureAs(c.claudeUid, c.claudeGid, c.codex,
+      const result = await captureAs(c.codexUid, c.codexGid, c.codex,
         [...CODEX_LOGIN_PINS, 'login', 'status'], { cwd, env: codex.env }, tracked, { stderr: true });
       status = codex.nativeCodexAuthFromStatus({ code: result.code, output: result.stdout }, codex.env);
     } else {
@@ -287,8 +322,9 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
    * command it asks for runs in the job sandbox as the job identity.
    */
   async function agentSession(provider, runArgs, run, prompt, client, cancel) {
+    const { uid, gid } = ids[provider];
     const dir = fs.mkdtempSync(`${scratch}/${provider}-`);
-    fs.chownSync(dir, c.claudeUid, c.claudeGid);
+    fs.chownSync(dir, uid, gid);
     fs.chmodSync(dir, 0o700);
     // The tool socket lives in a root-owned directory the CLI can only traverse, so the CLI
     // identity cannot swap it for a link before root sets its owner and mode.
@@ -335,9 +371,10 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
       await new Promise((resolve, reject) => { tools.once('error', reject); tools.listen(toolSocket, resolve); });
       // Cancellation can arrive while the socket starts, before a child exists to kill.
       if (client.destroyed || failed) return 125;
-      fs.lchownSync(toolSocket, c.claudeUid, c.claudeGid);
+      // Only this session's CLI identity may connect: the other CLI's identity is refused by the kernel.
+      fs.lchownSync(toolSocket, uid, gid);
       fs.chmodSync(toolSocket, 0o600);
-      child = track(startAs(c.claudeUid, c.claudeGid, provider === 'codex' ? c.codex : c.claude, args,
+      child = track(startAs(uid, gid, provider === 'codex' ? c.codex : c.claude, args,
         { cwd: dir, env: provider === 'codex' ? codex.env : environment, stdio: ['pipe', 'pipe', 'pipe'] }));
       child.stdin.end(prompt);
       // Claude: gate all output and tool calls on the official CLI's advertised tool inventory,
@@ -365,7 +402,7 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
       cancel.stop();
       for (const socket of toolClients) socket.destroy();
       await new Promise((resolve) => tools.close(resolve));
-      removeAs(c.claudeUid, c.claudeGid, dir);
+      removeAs(uid, gid, dir);
       fs.rmSync(socketDir, { recursive: true, force: true });
     }
   }
@@ -398,7 +435,7 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
         try {
           if (run.command.length === 2 && run.command[0] === 'codex' && run.command[1] === '--version') {
             if (!codex) return 125;
-            const version = await captureAs(c.claudeUid, c.claudeGid, c.codex, [...CODEX_LOGIN_PINS, '--version'], { cwd: '/', env: codex.env },
+            const version = await captureAs(c.codexUid, c.codexGid, c.codex, [...CODEX_LOGIN_PINS, '--version'], { cwd: '/', env: codex.env },
               (child) => { cancel.stop = () => kill(child); return track(child); });
             if (version.code !== 0 || !/^codex-cli \d+\.\d+\.\d+\S*\s*$/.test(version.stdout)) return 125;
             output(version.stdout); return 0;
@@ -412,7 +449,7 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
           }
           if (run.command[0] === 'claude') return await agentSession('claude', runArgs, run, prompt, client, cancel);
           if (run.command[0] === 'codex') {
-            if (!codex) throw new Error('Codex is not installed on this worker');
+            if (!codex) throw codexUnavailable();
             checkCodexHome();
             return await agentSession('codex', runArgs, run, prompt, client, cancel);
           }
@@ -459,7 +496,7 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
     const probe = sandboxChild(['run', '--rm', '--name', `probe-${randomUUID()}`, '--user', `${c.workerUid}:${c.workerGid}`,
       '--network', 'none', '--tmpfs', '/updraft-home:mode=1777', '-e', 'HOME=/updraft-home',
       '--mount', `type=bind,source=${probeDir},target=${probeDir}`, '--workdir', probeDir, IMAGE,
-      process.execPath, '-e', `const fs=require('fs'),os=require('os'); if(fs.existsSync(${JSON.stringify(c.credentialHome)}) || fs.readlinkSync('/proc/self/ns/pid') === ${JSON.stringify(pidNamespace)} || fs.readlinkSync('/proc/self/ns/mnt') === ${JSON.stringify(mountNamespace)} || Object.values(os.networkInterfaces()).flat().some(a=>!a.internal)) process.exit(1);`]);
+      process.execPath, '-e', `const fs=require('fs'),os=require('os'); if(${JSON.stringify(credentialHomes(c))}.some((h)=>fs.existsSync(h)) || fs.readlinkSync('/proc/self/ns/pid') === ${JSON.stringify(pidNamespace)} || fs.readlinkSync('/proc/self/ns/mnt') === ${JSON.stringify(mountNamespace)} || Object.values(os.networkInterfaces()).flat().some(a=>!a.internal)) process.exit(1);`]);
     probe.stdin.end();
     probe.stdout.resume(); probe.stderr.resume();
     const code = await new Promise((resolve) => { probe.once('error', () => resolve(125)); probe.once('close', resolve); });
@@ -506,12 +543,16 @@ export async function startService(c, socketPath = DEFAULT_SOCKET, storageProbe 
     resetJobEgress,
     /** Sanitized readiness of one provider's login: `claude` (the default) or `codex`. */
     async authStatus(provider = 'claude') {
+      if (provider === 'codex' && !codex) return 'unavailable';
+      const { uid, gid } = ids[provider === 'codex' ? 'codex' : 'claude'];
       const cwd = fs.mkdtempSync(`${scratch}/status-`);
-      fs.chownSync(cwd, c.claudeUid, c.claudeGid);
+      fs.chownSync(cwd, uid, gid);
       try { return await auth(cwd, new Set(), true, provider); }
       catch { return 'unavailable'; }
-      finally { removeAs(c.claudeUid, c.claudeGid, cwd); }
+      finally { removeAs(uid, gid, cwd); }
     },
+    /** Which logins this supervisor serves: Claude's always, Codex's where installed and not refused. */
+    providers: () => ['claude', ...(codex ? ['codex'] : [])],
     async close() {
       const ended = [...children].map((child) => new Promise((resolve) => child.once('close', resolve)));
       for (const client of clients) client.destroy();

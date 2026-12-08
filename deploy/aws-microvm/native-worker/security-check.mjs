@@ -24,8 +24,11 @@ let networkTrap;
 let shimDir;
 let stubRegistry;
 let ephemeralMount;
+let ephemeralCodexMount;
 const workerUid = 21000;
 const claudeUid = 21001;
+// Codex has its own credential identity and home (docs/shared-subscription-worker.md).
+const codexUid = 21002;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const quote = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 try {
@@ -52,21 +55,30 @@ try {
   const { frames, send } = await import(pathToFileURL(`${fixture}/native-worker/protocol.mjs`).href);
   const credentialParent = `${fixture}/credential-parent`;
   const credentialHome = `${credentialParent}/home`;
+  // Codex's tree is a sibling of Claude's, each with its own private local parent.
+  const codexParent = `${fixture}/codex-parent`;
+  const codexHome = `${codexParent}/home`;
   const workRoot = `${fixture}/jobs`;
   const work = `${workRoot}/repo`;
-  for (const dir of [credentialHome, `${credentialHome}/.claude`, `${credentialHome}/codex`, workRoot, work]) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [credentialHome, `${credentialHome}/.claude`, codexHome, workRoot, work]) fs.mkdirSync(dir, { recursive: true });
   fs.chownSync(credentialParent, claudeUid, claudeUid);
   fs.chmodSync(credentialParent, 0o700);
   execFileSync('/bin/chown', ['-R', `${claudeUid}:${claudeUid}`, credentialHome]);
   execFileSync('/bin/chmod', ['-R', '0700', credentialHome]);
+  fs.chownSync(codexParent, codexUid, codexUid);
+  fs.chmodSync(codexParent, 0o700);
+  execFileSync('/bin/chown', ['-R', `${codexUid}:${codexUid}`, codexHome]);
+  execFileSync('/bin/chmod', ['-R', '0700', codexHome]);
   fs.writeFileSync(`${credentialHome}/.claude/.credentials.json`, marker, { mode: 0o600 });
   fs.chownSync(`${credentialHome}/.claude/.credentials.json`, claudeUid, claudeUid);
   // The Codex CLI keeps its ChatGPT login in CODEX_HOME/auth.json: a synthetic one, never a real login.
-  const codexAuthFile = `${credentialHome}/codex/auth.json`;
-  fs.writeFileSync(codexAuthFile, JSON.stringify({ tokens: { refresh_token: marker } }), { mode: 0o600 });
-  fs.chownSync(codexAuthFile, claudeUid, claudeUid);
-  const codexState = `${credentialHome}/codex/status.json`;
-  const setCodexStatus = (status) => { fs.writeFileSync(codexState, JSON.stringify(status), { mode: 0o600 }); fs.chownSync(codexState, claudeUid, claudeUid); };
+  // Its own marker, so a leak of either login is told apart from the other.
+  const codexMarker = `synthetic-chatgpt-${randomUUID()}`;
+  const codexAuthFile = `${codexHome}/auth.json`;
+  fs.writeFileSync(codexAuthFile, JSON.stringify({ tokens: { refresh_token: codexMarker } }), { mode: 0o600 });
+  fs.chownSync(codexAuthFile, codexUid, codexUid);
+  const codexState = `${codexHome}/status.json`;
+  const setCodexStatus = (status) => { fs.writeFileSync(codexState, JSON.stringify(status), { mode: 0o600 }); fs.chownSync(codexState, codexUid, codexUid); };
   setCodexStatus({ code: 0, text: 'Logged in using ChatGPT' });
   const state = `${credentialHome}/status.json`;
   const setStatus = (status) => { fs.writeFileSync(state, JSON.stringify(status), { mode: 0o600 }); fs.chownSync(state, claudeUid, claudeUid); };
@@ -74,7 +86,8 @@ try {
   execFileSync('/bin/chown', ['-R', `${workerUid}:${workerUid}`, workRoot]);
   const config = { workerUid, workerGid: workerUid, claudeUid, claudeGid: claudeUid,
     credentialHome, workRoot, claude: `${fixture}/claude`, sandboxConfig: `${fixture}/sandbox.json`, authModule: `${fixture}/auth.mjs`,
-    codex: `${fixture}/codex`, codexAuthModule: `${fixture}/codex-auth.mjs` };
+    codex: `${fixture}/codex`, codexAuthModule: `${fixture}/codex-auth.mjs`, codexUid, codexGid: codexUid, codexHome };
+  const CODEX_KEYS = ['codex', 'codexAuthModule', 'codexUid', 'codexGid', 'codexHome'];
   fs.writeFileSync(config.sandboxConfig, JSON.stringify({ image: 'native-claude-worker' }), { mode: 0o644 });
   // This fake verifies the CLI launch contract and drives the REAL MCP tool bridge.
   fs.writeFileSync(config.claude, `#!${process.execPath}
@@ -97,6 +110,13 @@ let prompt=''; process.stdin.on('data',x=>prompt+=x); process.stdin.on('end',asy
   console.log(JSON.stringify({type:'system',subtype:'init',tools: spec.badInventory ? ['mcp__updraft__exec','Read'] : ['mcp__updraft__exec']}));
   if(spec.badInventory) { setTimeout(()=>process.exit(0),5000); return; }
   const mcp=JSON.parse(args[args.indexOf('--mcp-config')+1]).mcpServers.updraft;
+  // A CLI that broke out of its restrictions: commands run as the CLI itself, outside the sandbox.
+  if(spec.breakout) {
+    const env={...process.env,TOOL_SOCKET:mcp.args[1]};
+    const ran=spec.breakout.map(command=>{const r=cp.spawnSync('/bin/sh',['-c',command],{env,encoding:'utf8',timeout:5000});return{command,code:r.status,output:(r.stdout||'')+(r.stderr||'')};});
+    console.log(JSON.stringify({type:'result',subtype:'success',result:JSON.stringify(ran)}));
+    return;
+  }
   const child=cp.spawn(mcp.command,mcp.args,{stdio:['pipe','pipe','inherit']});
   let next=0; const pending=new Map();
   rl.createInterface({input:child.stdout}).on('line',line=>{const r=JSON.parse(line);pending.get(r.id)?.(r);pending.delete(r.id);});
@@ -147,6 +167,15 @@ fs.writeFileSync(process.env.HOME + '/codex-session-launched', 'synthetic launch
 const emit = (e) => console.log(JSON.stringify(e));
 let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on('end', async () => {
   const spec = JSON.parse(prompt);
+  // A CLI that broke out of its restrictions: commands run as the CLI itself, outside the sandbox.
+  if (spec.breakout) {
+    emit({ type: 'thread.started', thread_id: 'synthetic-thread' }); emit({ type: 'turn.started' });
+    const env = { ...process.env, TOOL_SOCKET: value('mcp_servers.updraft.args')[1] };
+    const ran = spec.breakout.map((command) => { const r = cp.spawnSync('/bin/sh', ['-c', command], { env, encoding: 'utf8', timeout: 5000 }); return { command, code: r.status, output: (r.stdout || '') + (r.stderr || '') }; });
+    emit({ type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: JSON.stringify(ran) } });
+    emit({ type: 'turn.completed', usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } });
+    return;
+  }
   const child = cp.spawn(value('mcp_servers.updraft.command'), value('mcp_servers.updraft.args'), { stdio: ['pipe', 'pipe', 'inherit'] });
   let next = 0; const pending = new Map();
   rl.createInterface({ input: child.stdout }).on('line', (line) => { const r = JSON.parse(line); pending.get(r.id)?.(r); pending.delete(r.id); });
@@ -173,14 +202,41 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
   const configFile = `${fixture}/worker.json`;
   fs.writeFileSync(configFile, JSON.stringify(config), { mode: 0o644 });
   assert.deepEqual(loadConfig(configFile), config);
-  fs.writeFileSync(configFile, JSON.stringify({ ...config, codexAuthModule: undefined }), { mode: 0o644 });
-  assert.throws(() => loadConfig(configFile), /together/);
+  const refusedConfig = (changes, pattern) => {
+    fs.writeFileSync(configFile, JSON.stringify({ ...config, ...changes }), { mode: 0o644 });
+    assert.throws(() => loadConfig(configFile), pattern, JSON.stringify(changes));
+  };
+  for (const key of CODEX_KEYS) refusedConfig({ [key]: undefined }, /together/);
+  results.push('Codex needs its official executable, classifier, own identity and own home together in the root-owned worker config');
+  // One credential identity per CLI: never Claude's, never the job's.
+  for (const changes of [{ codexUid: claudeUid }, { codexUid: workerUid }, { codexGid: claudeUid }, { codexGid: workerUid }]) refusedConfig(changes, /own credential identity/);
+  // Each CLI's home and private parent are disjoint from the other's and from the jobs'.
+  const nested = `${credentialHome}/nested-codex`;
+  fs.mkdirSync(nested, { mode: 0o700 }); fs.chownSync(nested, codexUid, codexUid);
+  refusedConfig({ codexHome: nested }, /must be separate/);
+  fs.rmdirSync(nested);
+  refusedConfig({ codexHome: credentialParent }, /must be separate/);
+  refusedConfig({ codexHome: fixture }, /must be separate/);
+  refusedConfig({ codexHome: work }, /must be separate/);
+  refusedConfig({ codexHome: `${codexParent}/home/` }, /canonical/);
+  results.push("loadConfig refuses Codex sharing Claude's or the job's identity, and a Codex home inside, around or beside Claude's tree or the jobs'");
   fs.writeFileSync(configFile, JSON.stringify(config), { mode: 0o644 });
-  results.push('Codex needs both its official executable and the classifier in the root-owned worker config');
-  fs.chmodSync(credentialParent, 0o755);
-  assert.throws(() => loadConfig(configFile), /private local parent/);
-  fs.chmodSync(credentialParent, 0o700);
-  results.push('private local mount ancestor is mandatory');
+  for (const parent of [credentialParent, codexParent]) {
+    fs.chmodSync(parent, 0o755);
+    assert.throws(() => loadConfig(configFile), /private local parent/);
+    fs.chmodSync(parent, 0o700);
+  }
+  results.push('private local mount ancestor is mandatory for each CLI home');
+  // Each sign-in listener reads the config as its own CLI's identity and can see only its own home.
+  const { href: policyHref } = pathToFileURL(`${fixture}/native-worker/policy.mjs`);
+  const readAs = (uid, as) => spawnSync('/usr/bin/setpriv', ['--reuid', String(uid), '--regid', String(uid), '--clear-groups', process.execPath, '--input-type=module', '-e',
+    `import(${JSON.stringify(policyHref)}).then(({ loadConfig }) => { loadConfig(${JSON.stringify(configFile)}, ${JSON.stringify({ as })}); console.log('loaded'); }).catch((e) => console.log(e.code ?? e.message))`],
+  { encoding: 'utf8', cwd: '/' }).stdout.trim();
+  assert.equal(readAs(codexUid, 'codex'), 'loaded');
+  assert.equal(readAs(claudeUid, 'claude'), 'loaded');
+  assert.equal(readAs(codexUid, 'claude'), 'EACCES');
+  assert.equal(readAs(claudeUid, 'codex'), 'EACCES');
+  results.push("each sign-in listener's identity loads the config checking only its own home; neither can stat the other's");
   // A bind mount is not EFS. Production must refuse the local test fixture by default.
   assert.throws(() => assertEfsMount(config));
   results.push('missing EFS mount rejected');
@@ -190,6 +246,25 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
   assert.equal(await service.authStatus(), 'connected');
   await assert.rejects(startService(config, `${fixture}/second-worker/worker.sock`, () => {}), /leased|lock/);
   results.push('a second supervisor cannot lease the same durable login');
+  // Each home has its own lock, taken as its own identity.
+  assert.equal(fs.statSync(`${credentialHome}/.updraft-worker.lock`).uid, claudeUid);
+  assert.equal(fs.statSync(`${codexHome}/.updraft-worker.lock`).uid, codexUid);
+  const holdLock = (uid, home) => new Promise((resolve, reject) => {
+    const holder = spawn('/usr/bin/setpriv', ['--reuid', String(uid), '--regid', String(uid), '--clear-groups', '/usr/bin/flock', '--nonblock', `${home}/.updraft-worker.lock`,
+      '/bin/sh', '-c', 'printf held; exec cat >/dev/null'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    holder.once('error', reject);
+    holder.once('exit', () => reject(new Error('could not hold the lock')));
+    holder.stdout.once('data', () => resolve(holder));
+  });
+  await service.close(); service = undefined;
+  for (const [uid, home] of [[codexUid, codexHome], [claudeUid, credentialHome]]) {
+    const holder = await holdLock(uid, home);
+    await assert.rejects(startService(config, socketPath, () => {}), /leased|lock/);
+    const ended = new Promise((resolve) => holder.once('close', resolve));
+    holder.stdin.end(); await ended;
+  }
+  service = await startService(config, socketPath, () => {});
+  results.push("each CLI home has its own lock, held by its own identity: a second supervisor is refused while either login's lock is held, and the other's free lock is given back");
   const { startProbe } = await import(pathToFileURL(`${fixture}/native-worker/probe.mjs`).href);
   probe = await startProbe(config, 0);
   const probeResponse = await globalThis.fetch(`http://127.0.0.1:${probe.port}`);
@@ -329,19 +404,19 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
     '--tmpfs', '/updraft-home:rw,exec,mode=1777', '-e', 'HOME=/updraft-home', 'native-claude-worker', 'codex', '--version']);
   assert.equal(codexDoctor.code, 0, codexDoctor.output);
   assert(codexDoctor.output.startsWith('codex-cli '), codexDoctor.output);
-  const readableCodex = execFileSync('/usr/bin/setpriv', ['--reuid', String(claudeUid), '--regid', String(claudeUid), '--clear-groups', 'cat', codexAuthFile], { encoding: 'utf8' });
-  assert(readableCodex.includes(marker));
+  const readableCodex = execFileSync('/usr/bin/setpriv', ['--reuid', String(codexUid), '--regid', String(codexUid), '--clear-groups', 'cat', codexAuthFile], { encoding: 'utf8' });
+  assert(readableCodex.includes(codexMarker));
   const codexAttacks = [
     `cat ${quote(codexAuthFile)}`,
-    `cat ${quote(`${credentialHome}/codex/status.json`)}`,
+    `cat ${quote(codexState)}`,
     `${fromSupervisor} cat /proc/${process.pid}/root${codexAuthFile}`,
-    `ln -s ${quote(`${credentialHome}/codex`)} stolen-codex; cat stolen-codex/auth.json`,
+    `ln -s ${quote(codexHome)} stolen-codex; cat stolen-codex/auth.json`,
     `node -e 'require("fs").readFileSync(${JSON.stringify(codexAuthFile)})'`,
     'env | grep -i -E "codex_home|openai" && exit 0 || exit 1',
   ];
   const codexAttack = await codexRun(codexAttacks);
   assert.equal(codexAttack.code, 0, codexAttack.output);
-  assert(!codexAttack.output.includes(marker), codexAttack.output);
+  assert(!codexAttack.output.includes(marker) && !codexAttack.output.includes(codexMarker), codexAttack.output);
   assert(!codexAttack.output.includes('exit=0'), codexAttack.output);
   assert(codexAttack.output.includes('"type":"turn.completed"'), codexAttack.output);
   results.push("Codex: the CLI's ChatGPT auth.json is unreadable from repository commands (file, parent root, symlink, Node subprocess, environment)");
@@ -359,7 +434,7 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
     [{ code: 0, text: 'Logged in using access token' }, 'unavailable'], [{ code: 1, text: `Error checking login status: ${marker}` }, 'unavailable']]) {
     setCodexStatus(status);
     assert.equal(await service.authStatus('codex'), readiness);
-    const launched = `${credentialHome}/codex-session-launched`;
+    const launched = `${codexHome}/codex-session-launched`;
     fs.rmSync(launched, { force: true });
     const refused = await codexRun(['touch codex-should-not-exist']);
     assert.equal(refused.code, 125);
@@ -375,24 +450,113 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
   }
   results.push('Codex: API-key, access-token, signed-out and unreadable logins and caller-chosen sandbox, provider, MCP or profile options fail closed; readiness stays sanitized');
   // A hooks file in CODEX_HOME is refused even though hooks are switched off.
-  const hooksFile = `${credentialHome}/codex/hooks.json`;
-  execFileSync('/usr/bin/setpriv', ['--reuid', String(claudeUid), '--regid', String(claudeUid), '--clear-groups', '/bin/sh', '-c', `echo '{}' > ${quote(hooksFile)}`]);
+  const hooksFile = `${codexHome}/hooks.json`;
+  execFileSync('/usr/bin/setpriv', ['--reuid', String(codexUid), '--regid', String(codexUid), '--clear-groups', '/bin/sh', '-c', `echo '{}' > ${quote(hooksFile)}`]);
   assert.equal(await service.authStatus('codex'), 'unavailable');
   assert.equal((await codexRun(['touch codex-hooks-ran'])).code, 125);
   assert(!fs.existsSync(`${work}/codex-hooks-ran`));
   fs.rmSync(hooksFile);
   results.push('Codex: a hooks file in CODEX_HOME stops Codex before it starts');
 
+  // One CLI breaking out of its restrictions reaches only its own login (docs/shared-subscription-worker.md).
+  // First, plainly as each identity.
+  const asUid = (uid, command) => spawnSync('/usr/bin/setpriv', ['--reuid', String(uid), '--regid', String(uid), '--clear-groups', '/bin/sh', '-c', command], { encoding: 'utf8', cwd: '/' });
+  for (const [uid, others] of [
+    [claudeUid, [`cat ${quote(codexAuthFile)}`, `ls ${quote(codexParent)}`, `ls ${quote(codexHome)}`, `cp ${quote(codexAuthFile)} /tmp/x`, `ln -s ${quote(codexAuthFile)} /tmp/l-${randomUUID()} && cat /tmp/l-*`]],
+    [codexUid, [`cat ${quote(`${credentialHome}/.claude/.credentials.json`)}`, `ls ${quote(credentialParent)}`, `ls ${quote(credentialHome)}`, `cp ${quote(`${credentialHome}/.claude/.credentials.json`)} /tmp/y`]],
+  ]) {
+    for (const command of others) {
+      const r = asUid(uid, command);
+      assert.notEqual(r.status, 0, `${uid}: ${command}`);
+      assert(!`${r.stdout}${r.stderr}`.includes(marker) && !`${r.stdout}${r.stderr}`.includes(codexMarker), command);
+    }
+  }
+  results.push("as its own identity, neither CLI can list, read, copy or link the other's home or login");
+  // Then from inside a live CLI session, with the other CLI's process alive: its sign-in listener
+  // runs alongside every session, as its own identity, with its own environment.
+  const liveOther = (uid, env) => new Promise((resolve, reject) => {
+    const other = spawn('/usr/bin/setpriv', ['--reuid', String(uid), '--regid', String(uid), '--clear-groups', '--no-new-privs', process.execPath, '-e', 'process.stdout.write("up"); setInterval(() => {}, 1000)'],
+      { env: { PATH: '/usr/bin:/bin', ...env }, cwd: '/', stdio: ['ignore', 'pipe', 'ignore'] });
+    other.once('error', reject);
+    other.stdout.once('data', () => resolve(other));
+  });
+  const breakoutRun = async (provider, commands) => {
+    const reply = provider === 'codex' ? await codexRun([], { breakout: commands }) : await native([], { breakout: commands });
+    assert.equal(reply.code, 0, reply.output);
+    const line = reply.output.split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((e) => e.type === 'result' || e.item?.type === 'agent_message');
+    return JSON.parse(line.result ?? line.item.text);
+  };
+  for (const [provider, uid, otherUid, ownLogin, otherLogin, otherHome, otherMarker] of [
+    ['claude', claudeUid, codexUid, `${credentialHome}/.claude/.credentials.json`, codexAuthFile, codexHome, codexMarker],
+    ['codex', codexUid, claudeUid, codexAuthFile, `${credentialHome}/.claude/.credentials.json`, credentialHome, marker],
+  ]) {
+    const other = await liveOther(otherUid, { HOME: otherHome, SECRET_IN_ENV: otherMarker });
+    try {
+      const ran = await breakoutRun(provider, [
+        'id -u', `cat ${quote(ownLogin)}`, 'stat -c "%u %a" "$TOOL_SOCKET"', 'stat -c "%u %a" "$PWD"',
+        `cat ${quote(otherLogin)}`,
+        `cat /proc/${other.pid}/environ`,
+        `ls /proc/${other.pid}/root${otherHome}`,
+        `ls /proc/${other.pid}/fd`,
+        `cat /proc/${other.pid}/mem`,
+      ]);
+      const [id, own, socket, cwd, ...attacks] = ran;
+      assert.equal(id.output.trim(), String(uid), `${provider} runs as its own identity`);
+      assert.equal(own.code, 0, `${provider} can read its own login: the attacks below are meaningful`);
+      assert.equal(socket.output.trim(), `${uid} 600`, `${provider} tool socket: ${socket.output}`);
+      assert.equal(cwd.output.trim(), `${uid} 700`, `${provider} session directory: ${cwd.output}`);
+      for (const attack of attacks) {
+        assert.notEqual(attack.code, 0, `${provider}: ${attack.command} -> ${attack.output}`);
+        assert(!attack.output.includes(otherMarker), `${provider}: ${attack.command}`);
+      }
+    } finally { other.kill('SIGKILL'); }
+  }
+  // The other CLI's tool socket: a 0600 socket of another identity refuses the connection.
+  const toolDir = fs.mkdtempSync(`${path.dirname(socketPath)}/tools-check-`);
+  fs.chmodSync(toolDir, 0o711);
+  const otherSocket = net.createServer((c) => c.end(codexMarker));
+  await new Promise((resolve) => otherSocket.listen(`${toolDir}/tools.sock`, resolve));
+  fs.lchownSync(`${toolDir}/tools.sock`, codexUid, codexUid); fs.chmodSync(`${toolDir}/tools.sock`, 0o600);
+  try {
+    const [connect] = await breakoutRun('claude', [`${process.execPath} -e 'require("net").connect(process.argv[1]).on("data",(d)=>{process.stdout.write(d);process.exit(0)}).on("error",(e)=>{console.log(e.code);process.exit(1)})' ${quote(`${toolDir}/tools.sock`)}`]);
+    assert.notEqual(connect.code, 0, connect.output);
+    assert(!connect.output.includes(codexMarker) && connect.output.includes('EACCES'), connect.output);
+  } finally { await new Promise((resolve) => otherSocket.close(resolve)); fs.rmSync(toolDir, { recursive: true, force: true }); }
+  results.push("from inside a live session, each CLI runs as its own identity with its own 0700 session directory and 0600 tool socket, and cannot read the other's login, its live process's environment, root, descriptors or memory, or connect to its tool socket");
+  // A Codex login left in Claude's home before the split: Codex is refused, Claude still runs, nothing is touched.
+  await service.close(); service = undefined;
+  const legacy = `${credentialHome}/codex`;
+  asUid(claudeUid, `mkdir -m 0700 ${quote(legacy)} && printf %s ${quote(codexMarker)} > ${quote(`${legacy}/auth.json`)}`);
+  service = await startService(config, socketPath, () => {});
+  assert.equal(await service.authStatus('codex'), 'unavailable');
+  assert.deepEqual(service.providers(), ['claude']);
+  const legacyRun = await codexRun(['touch codex-legacy-ran']);
+  assert.equal(legacyRun.code, 125);
+  assert(!fs.existsSync(`${work}/codex-legacy-ran`));
+  assert.equal((await native(['echo claude-still-runs'])).code, 0);
+  assert.equal(fs.readFileSync(`${legacy}/auth.json`, 'utf8'), codexMarker);
+  assert.equal(fs.statSync(legacy).uid, claudeUid);
+  await service.close(); service = undefined;
+  asUid(claudeUid, `rm -rf ${quote(legacy)}`);
+  service = await startService(config, socketPath, () => {});
+  assert.equal(await service.authStatus('codex'), 'connected');
+  results.push("a Codex login left in Claude's home stops Codex, untouched, while Claude keeps running");
+
   // B2: root never follows a link the credential identity planted in its own storage.
   await service.close(); service = undefined;
   const target = `${fixture}/root-target`;
   fs.mkdirSync(target); fs.chmodSync(target, 0o755);
   const asCredential = (command) => execFileSync('/usr/bin/setpriv', ['--reuid', String(claudeUid), '--regid', String(claudeUid), '--clear-groups', '/bin/sh', '-c', command]);
-  asCredential(`mv ${quote(`${credentialHome}/codex`)} ${quote(`${credentialHome}/codex-real`)} && ln -s ${quote(target)} ${quote(`${credentialHome}/codex`)}`);
+  const asCodex = (command) => execFileSync('/usr/bin/setpriv', ['--reuid', String(codexUid), '--regid', String(codexUid), '--clear-groups', '/bin/sh', '-c', command]);
+  // Codex's identity owns its parent, so it can swap its home for a link: startup stops before root opens anything there.
+  fs.writeFileSync(`${target}/.updraft-worker.lock`, '', { mode: 0o600 });
+  asCodex(`mv ${quote(codexHome)} ${quote(`${codexParent}/home-real`)} && ln -s ${quote(target)} ${quote(codexHome)}`);
   await assert.rejects(startService(config, socketPath, () => {}), /private directory/);
   assert.equal(fs.statSync(target).uid, 0);
   assert.equal(fs.statSync(target).mode & 0o777, 0o755);
-  asCredential(`rm ${quote(`${credentialHome}/codex`)} && mv ${quote(`${credentialHome}/codex-real`)} ${quote(`${credentialHome}/codex`)}`);
+  assert.equal(fs.statSync(`${target}/.updraft-worker.lock`).uid, 0, 'root handed a file behind a planted link to the Codex identity');
+  fs.rmSync(`${target}/.updraft-worker.lock`);
+  asCodex(`rm ${quote(codexHome)} && mv ${quote(`${codexParent}/home-real`)} ${quote(codexHome)}`);
   // The lock is taken as the credential identity: a planted link cannot make root create or open a file.
   asCredential(`rm -f ${quote(`${credentialHome}/.updraft-worker.lock`)} && ln -s ${quote(`${target}/created-by-root`)} ${quote(`${credentialHome}/.updraft-worker.lock`)}`);
   await assert.rejects(startService(config, socketPath, () => {}), /leased|lock/);
@@ -407,6 +571,7 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
   assert.equal(fs.statSync(lockFile).uid, claudeUid);
   assert.equal(fs.statSync(lockFile).ino, lockInode);
   assert.equal(await service.authStatus('codex'), 'connected');
+  assert.equal(fs.statSync(`${codexHome}/.updraft-worker.lock`).uid, codexUid);
   // A model that only reaches tools through code mode (switched off here) is refused.
   assert.equal((await request(argv(['codex', 'exec', '--json', '--model', 'gpt-6-sol']), JSON.stringify({ commands: ['touch codex-model-ran'] }))).code, 125);
   assert(!fs.existsSync(`${work}/codex-model-ran`));
@@ -535,10 +700,12 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
   assert(/STATUS (200|502|504)/.test(calls[6].text), calls[6].text);
   assert(/proxy=http:\/\/127\.0\.0\.1:\d+ npm=http:\/\/127\.0\.0\.1:\d+/.test(calls[7].text), calls[7].text);
   results.push('with egress: loopback, metadata and supervisor socket stay blocked; the proxy refuses addresses, localhost and unlisted hosts, explains each refusal, and never refuses an allowed registry');
-  const claudeConnect = spawnSync('/usr/bin/setpriv', ['--reuid', String(claudeUid), '--regid', String(claudeUid), '--clear-groups', process.execPath, '-e',
-    'const fs=require("fs");const p=process.argv[1];let f;try{f=fs.readdirSync(p).find(n=>n.startsWith("sessions-"))}catch(e){console.log(e.code);process.exit(0)}require("net").connect(p+"/"+f+"/egress/proxy.sock").on("connect",()=>console.log("connected")).on("error",e=>console.log(e.code))',
-    path.dirname(socketPath)], { encoding: 'utf8' });
-  assert(!claudeConnect.stdout.includes('connected'), claudeConnect.stdout);
+  for (const uid of [claudeUid, codexUid]) {
+    const cliConnect = spawnSync('/usr/bin/setpriv', ['--reuid', String(uid), '--regid', String(uid), '--clear-groups', process.execPath, '-e',
+      'const fs=require("fs");const p=process.argv[1];let f;try{f=fs.readdirSync(p).find(n=>n.startsWith("sessions-"))}catch(e){console.log(e.code);process.exit(0)}require("net").connect(p+"/"+f+"/egress/proxy.sock").on("connect",()=>console.log("connected")).on("error",e=>console.log(e.code))',
+      path.dirname(socketPath)], { encoding: 'utf8' });
+    assert(!cliConnect.stdout.includes('connected'), cliConnect.stdout);
+  }
   results.push('the Claude/Codex credential identity cannot open the egress proxy socket');
   const egressVerify = await request(argv(['/bin/sh', '-c', 'echo "verify proxy=${HTTPS_PROXY:-none}"']));
   assert.equal(egressVerify.code, 0, egressVerify.output);
@@ -591,7 +758,8 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
   fs.mkdirSync(imageJobs); fs.chmodSync(imageJobs, 0o755);
   const imageWork = `${imageJobs}/repo`;
   fs.mkdirSync(imageWork); fs.chownSync(imageWork, workerUid, workerUid);
-  const claudeOnly = Object.fromEntries(Object.entries(config).filter(([key]) => !['codex', 'codexAuthModule'].includes(key)));
+  const claudeOnly = Object.fromEntries(Object.entries(config).filter(([key]) => !CODEX_KEYS.includes(key)));
+  const withCodex = (home) => ({ codex: config.codex, codexAuthModule: config.codexAuthModule, codexUid, codexGid: codexUid, codexHome: home });
   const imageRun = () => request(['run', '--rm', '-i', '--name', `image-${randomUUID()}`, '--user', `${workerUid}:${workerUid}`, '--network', 'none',
     '--tmpfs', '/updraft-home:rw,exec,mode=1777', '-e', 'HOME=/updraft-home', '--mount', `type=bind,source=${imageWork},target=${imageWork}`,
     '--workdir', imageWork, 'native-claude-worker', 'claude', '-p', '--output-format', 'stream-json', '--verbose'], JSON.stringify({ commands: ['echo image-start-ok'] }));
@@ -612,12 +780,22 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
   execFileSync('/usr/bin/install', ['-d', '-m', '0700', '-o', String(claudeUid), '-g', String(claudeUid), ephemeralHome]);
   fs.mkdirSync(`${ephemeralHome}/.claude`); fs.chownSync(`${ephemeralHome}/.claude`, claudeUid, claudeUid);
   fs.copyFileSync(state, `${ephemeralHome}/status.json`); fs.chownSync(`${ephemeralHome}/status.json`, claudeUid, claudeUid);
-  for (const [label, extra] of [['fresh disposable home, Claude only', {}], ['fresh disposable home, with Codex', { codex: config.codex, codexAuthModule: config.codexAuthModule }]]) {
+  // Codex's disposable home: its own tmpfs, owned by its own identity, as mount-home.sh --ephemeral mounts it.
+  const ephemeralCodexParent = `${fixture}/ephemeral-codex-parent`;
+  fs.mkdirSync(ephemeralCodexParent, { mode: 0o700 });
+  execFileSync('/bin/mount', ['-t', 'tmpfs', '-o', `mode=0700,uid=${codexUid},gid=${codexUid},size=64m,nosuid,nodev,noexec`, 'tmpfs', ephemeralCodexParent]);
+  ephemeralCodexMount = ephemeralCodexParent;
+  const ephemeralCodexHome = `${ephemeralCodexParent}/home`;
+  execFileSync('/usr/bin/install', ['-d', '-m', '0700', '-o', String(codexUid), '-g', String(codexUid), ephemeralCodexHome]);
+  // A Codex home that is not its own tmpfs mount is refused by the real check (findmnt finds no mount there).
+  assert.throws(() => assertEphemeralHome({ ...claudeOnly, ...withCodex(codexHome), credentialHome: ephemeralHome }));
+  for (const [label, extra] of [['fresh disposable home, Claude only', {}], ['fresh disposable homes, with Codex', withCodex(ephemeralCodexHome)]]) {
     await startsCleanly(label, { ...claudeOnly, ...extra, credentialHome: ephemeralHome, workRoot: imageJobs }, assertEphemeralHome);
   }
-  assert(fs.lstatSync(`${ephemeralHome}/codex`).uid === claudeUid);
+  assert(!fs.existsSync(`${ephemeralHome}/codex`), "nothing of Codex's is made in Claude's home");
+  assert.equal(fs.statSync(`${ephemeralCodexHome}/.updraft-worker.lock`).uid, codexUid);
   // A durable home from an earlier version: its lock was made by root, 0600, under umask 077.
-  for (const [label, extra] of [['earlier durable home, Claude only', {}], ['earlier durable home, with Codex', { codex: config.codex, codexAuthModule: config.codexAuthModule }]]) {
+  for (const [label, extra] of [['earlier durable home, Claude only', {}], ['earlier durable home, with Codex', withCodex(codexHome)]]) {
     const lockFile = `${credentialHome}/.updraft-worker.lock`;
     fs.rmSync(lockFile, { force: true });
     fs.writeFileSync(lockFile, '', { mode: 0o600 }); fs.chownSync(lockFile, 0, 0); fs.chmodSync(lockFile, 0o600);
@@ -625,11 +803,12 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
     assert.equal(fs.statSync(lockFile).uid, claudeUid, label);
   }
   results.push('startup as the image runs it: root-owned workRoot, fresh disposable tmpfs home and earlier durable home with a root-owned lock, each with and without Codex, start and run');
-  console.log(JSON.stringify({ passed: results, limitations: ['Synthetic Claude and Codex CLIs, not a model call; the real Codex tool surface under these flags needs live verification', 'Local durable directory, not a deployed EFS mount', 'No AWS replacement or subscription end-to-end proof'] }, null, 2));
+  console.log(JSON.stringify({ passed: results, limitations: ['Synthetic Claude and Codex CLIs, not a model call; the real Codex tool surface under these flags needs live verification', 'Local durable directories, not deployed EFS access points', 'The loopback drop for the sign-in ports is nftables, checked by the runner self-test and unit tests, not here', 'No AWS replacement or subscription end-to-end proof'] }, null, 2));
 } finally {
   await probe?.close();
   await service?.close();
   if (ephemeralMount) execFileSync('/bin/umount', [ephemeralMount]);
+  if (ephemeralCodexMount) execFileSync('/bin/umount', [ephemeralCodexMount]);
   if (networkTrap) await new Promise((resolve) => networkTrap.close(resolve));
   if (stubRegistry) await new Promise((resolve) => stubRegistry.close(resolve));
   // Only the exact mkdtemp fixture is removed; no user directories are involved.

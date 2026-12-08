@@ -2,15 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
 
+const LOGINS = ['claude', 'codex'];
 /**
- * The cloud worker settings from the run hook. `provider` is present only for a Codex session
- * (#125: Codex on a ChatGPT plan, on the same image); a payload without it, as every Claude
- * session's is, serves Claude exactly as before.
+ * The cloud worker settings from the run hook. Which subscription logins the VM holds:
+ * `logins` (a shared subscription session, docs/shared-subscription-worker.md: `["claude","codex"]`),
+ * or the older single-provider forms, `provider: "codex"` for a Codex-only session (#125) and
+ * neither for a Claude session, served exactly as before.
  */
 export function cloudConfig(c) {
-  const fields = c && typeof c === 'object' ? Object.keys(c).filter((k) => k !== 'provider').sort().join(',') : '';
+  const fields = c && typeof c === 'object' ? Object.keys(c).filter((k) => k !== 'provider' && k !== 'logins').sort().join(',') : '';
   if (!c || !['brokerFunctionName,controlSecretArn,imageVersion,region,workerId,workerVersion', 'brokerFunctionName,controlToken,imageVersion,region,workerId,workerVersion'].includes(fields) ||
       (c.provider !== undefined && c.provider !== 'codex') ||
+      (c.logins !== undefined && (c.provider !== undefined || !Array.isArray(c.logins) || !c.logins.length ||
+        c.logins.some((l, i) => !LOGINS.includes(l) || c.logins.indexOf(l) !== i))) ||
       typeof c.workerId !== 'string' || !/^[\w-]{1,64}$/.test(c.workerId) || typeof c.workerVersion !== 'string' || !/^[\w.-]{1,64}$/.test(c.workerVersion) ||
       typeof c.imageVersion !== 'string' || !/^[\w.-]{1,64}$/.test(c.imageVersion) || typeof c.region !== 'string' || !/^[\w-]+-\d$/.test(c.region) ||
       typeof c.brokerFunctionName !== 'string' || !/^[\w:-]{1,200}$/.test(c.brokerFunctionName) ||
@@ -18,20 +22,36 @@ export function cloudConfig(c) {
   return c;
 }
 
-/** Which CLI this worker's session serves: `codex` only when the run hook says so. */
+/** Which CLI a single-provider session serves: `codex` only when the run hook says so. */
 export const cloudProvider = (config) => config?.provider === 'codex' ? 'codex' : 'claude';
+/** Every login this VM's session holds, in a fixed order: Claude's, then Codex's. */
+export const cloudLogins = (config) => config?.logins ? LOGINS.filter((l) => config.logins.includes(l)) : [cloudProvider(config)];
+
+/**
+ * The logins one assignment runs on the subscription: those Cloud named for the job (sent with the
+ * assignment over the control credential, never by the job or its repository) that this VM holds
+ * and serves. Undefined when Cloud named none, or one this VM does not have: that job cannot run here.
+ */
+export function assignmentLogins(config, named, served = cloudLogins(config)) {
+  if (!Array.isArray(named) || !named.length || named.some((l, i) => !LOGINS.includes(l) || named.indexOf(l) !== i)) return undefined;
+  const held = cloudLogins(config).filter((l) => served.includes(l));
+  if (named.some((l) => !held.includes(l))) return undefined;
+  return LOGINS.filter((l) => named.includes(l));
+}
 
 /**
  * The root job runner's environment. Deliberately no inherited secret, native HOME, Claude
  * overrides or control token. The runner is root and installs the packet filter itself, so its
  * PATH includes the sbin directories: Amazon Linux 2023 installs `nft` as /usr/sbin/nft.
  */
-export function runnerEnvironment(config, request, env = process.env) {
+export function runnerEnvironment(config, request, env = process.env, logins = undefined) {
   return { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8', HOME: '/root', AWS_REGION: config.region,
     UPDRAFT_JOB_UID: '1000', UPDRAFT_JOB_GID: '1000', UPDRAFT_JOB_HOME: '/home/updraft', UPDRAFT_JOB_USER: 'updraft',
     UPDRAFT_NATIVE_WORKER: '1', UPDRAFT_RUN_REQUEST: JSON.stringify(request),
-    // Root-owned, from the run hook, never from the job: which profiles run on the subscription.
-    ...(cloudProvider(config) === 'codex' ? { UPDRAFT_NATIVE_PROVIDER: 'codex' } : {}),
+    // Root-owned, from the run hook and Cloud's assignment, never from the job: which profiles run
+    // on the subscription. A shared session names the job's logins; the older forms one provider.
+    ...(config.logins ? { UPDRAFT_NATIVE_PROVIDERS: (logins ?? []).join(',') }
+      : cloudProvider(config) === 'codex' ? { UPDRAFT_NATIVE_PROVIDER: 'codex' } : {}),
     ...Object.fromEntries(['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'AWS_CONTAINER_CREDENTIALS_FULL_URI', 'AWS_CONTAINER_AUTHORIZATION_TOKEN', 'AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE']
       .filter((k) => env[k]).map((k) => [k, env[k]])) };
 }
@@ -92,8 +112,8 @@ export async function startCloudWorker(config, microvmId, service, options = {})
       return undefined;
     }
   };
-  const launch = options.launch ?? ((request) => spawn(process.execPath, ['/opt/updraft/runner/run-job.mjs'], {
-    env: runnerEnvironment(config, request), stdio: ['ignore', 'inherit', 'inherit'],
+  const launch = options.launch ?? ((request, logins) => spawn(process.execPath, ['/opt/updraft/runner/run-job.mjs'], {
+    env: runnerEnvironment(config, request, process.env, logins), stdio: ['ignore', 'inherit', 'inherit'],
   }));
   const session = randomUUID();
   const interval = options.interval ?? 10_000;
@@ -108,17 +128,22 @@ export async function startCloudWorker(config, microvmId, service, options = {})
   // A status probe that cannot tell (a slow or failed `claude auth status`) is probed once more
   // before it is reported: one unreadable probe should not park the next issue (#144). Only a
   // fresh answer is ever sent; an earlier "connected" is never reused in its place.
-  // A Codex session reports Codex's ChatGPT login; a Claude session (no provider) Claude's, as before.
-  const provider = cloudProvider(config);
-  const authOf = () => provider === 'codex' ? service.authStatus('codex') : service.authStatus();
-  const probeAuth = async () => {
-    const first = await authOf();
+  // A shared session reports every login it holds, each on its own (`logins`), with `auth` kept as
+  // Claude's for readers that know only one. A single-provider session reports its own login as
+  // `auth`, exactly as before: a Codex session Codex's, a Claude session (no provider) Claude's.
+  const logins = cloudLogins(config);
+  const authOf = (provider) => provider === 'codex' ? service.authStatus('codex') : service.authStatus();
+  const probeOne = async (provider) => {
+    const first = await authOf(provider);
     if (first !== 'unavailable' || stopped) return first;
     await pause(options.authRetryDelay ?? 1_000, undefined, { signal: controller.signal }).catch(() => {});
-    return stopped ? first : authOf();
+    return stopped ? first : authOf(provider);
   };
-  let auth = await authOf();
-  const message = (op) => ({ op, session, microvmId, auth, imageVersion: config.imageVersion, workerVersion: config.workerVersion });
+  const probeAll = async (probe) => Object.fromEntries(await Promise.all(logins.map(async (l) => [l, await probe(l)])));
+  let states = await probeAll(authOf);
+  const probeAuth = async () => { states = await probeAll(probeOne); };
+  const message = (op) => ({ op, session, microvmId, auth: states[logins[0]], ...(config.logins ? { logins: { ...states } } : {}),
+    imageVersion: config.imageVersion, workerVersion: config.workerVersion });
   const stopChild = async () => {
     if (!child || childDone) return true;
     child.kill('SIGTERM');
@@ -168,7 +193,7 @@ export async function startCloudWorker(config, microvmId, service, options = {})
             child = undefined;
           }
         } else {
-          auth = await probeAuth();
+          await probeAuth();
           const response = await retryable('poll');
           if (stopped) break;
           if (!response) continue;
@@ -177,8 +202,14 @@ export async function startCloudWorker(config, microvmId, service, options = {})
             // before the runner starts and removed as soon as it exits. Bound to the job id the
             // broker token is for; anything else leaves the image's hosts only. A failure to apply
             // stops this worker before the job runs.
+            // A shared session runs only the logins Cloud named for this job, and only ones it holds.
+            let jobLogins;
+            if (config.logins) {
+              jobLogins = assignmentLogins(config, response.logins, service.providers?.() ?? logins);
+              if (!jobLogins) throw new Error('assignment names no login this worker holds');
+            }
             service.applyJobEgress?.(response.egress, response.request?.payload?.broker?.jobId);
-            child = launch(response.request);
+            child = launch(response.request, jobLogins);
             childDone = false;
             ended = new Promise((resolve) => {
               const finish = () => {
