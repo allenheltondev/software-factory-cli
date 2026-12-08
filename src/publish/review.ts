@@ -15,7 +15,7 @@
 // A verdict for a commit that is no longer the head is recorded as stale and changes nothing.
 //
 // Same lease and attempt fence around every write as publication and the revision push.
-import { observeLiveHead } from '../poller/head-lag.js';
+import { branchSha, observeLiveHead } from '../poller/head-lag.js';
 import { appendFile } from 'node:fs/promises';
 import { DEFAULT_MAX_REVISIONS, autoMergeMethod, ciSettings, reviewActive, reviseActive, type RepositoryConfig, type UpdraftConfig } from '../config/schema.js';
 import { recordError, transaction } from '../db/database.js';
@@ -41,9 +41,9 @@ import { readStructuredFindings, type StructuredReview } from '../agents/finding
 import { acceptanceGate, assessAcceptance, gateReason, revisionCriteria, type AcceptanceAssessment, type AcceptanceGate } from '../agents/acceptance.js';
 import { previousAssessment, renderAcceptanceChecklist } from './acceptance.js';
 import { diffIndex } from './anchors.js';
-import { answerInThreads, applyFindingState, inlineComments, revisionFindingsOf, planThreads, recordPostedThreads, renderStructuredReview, verdictContradiction, withoutInline, type ThreadAnswers, type ThreadPlan } from './threads.js';
+import { answerInThreads, applyFindingState, blockersLeftAfter, inlineComments, revisionFindingsOf, planThreads, recordPostedThreads, renderStructuredReview, verdictContradiction, withoutInline, type ThreadAnswers, type ThreadPlan } from './threads.js';
 import { countRevisions, enqueueRevision, getReviewRequest, revisionJob } from '../db/revisions.js';
-import { GitHubError, type PullRequestReviewSummary } from '../github/api.js';
+import { GitHubError, type PullRequestReviewSummary, type ReviewCommentInput } from '../github/api.js';
 import { sameLogin, workerLogin } from '../github/identity.js';
 import { verdictTrigger } from '../poller/review-trigger.js';
 import { reviewOf, type Job, type ReviewResult, type ReviewRunRequest, type ReviewVerdict, type RevisionFinding, type RevisionRequest, type Run } from '../types.js';
@@ -58,6 +58,8 @@ import { code } from './failure-comment.js';
 import { runDetails, selectionLine } from './run-details.js';
 import { evaluateAutoMerges, postMergeNotices } from './merge.js';
 import { safeMarkdown } from './markdown.js';
+import { chooseReviewForm, COMMENT_FORM, reviewFormSentence, type ReviewForm } from './review-form.js';
+import { getPublication } from '../db/publications.js';
 import {
   cap,
   classifyFailure,
@@ -115,13 +117,14 @@ export function renderReview(o: {
   acceptance?: string | null;
   /** What ran the review (run-details.ts selectionLine): fixed words and inline code only. */
   selection?: string;
+  /** How it is submitted on GitHub (review-form.ts). Default: the worker's comment review. */
+  form?: ReviewForm;
 }): string {
   const marker = reviewMarker(o.runId);
   const body = [
     `**Updraft review: ${VERDICT_WORDS[o.verdict]}**`,
     '',
-    `Automated review of commit ${code(short(o.headSha))} by agent ${inline(o.agent)} (run ${code(o.runId)}). It is posted as a comment because the ` +
-      'account that opened a pull request cannot approve or request changes on it; the verdict itself is recorded by the worker.',
+    `Automated review of commit ${code(short(o.headSha))} by agent ${inline(o.agent)} (run ${code(o.runId)}). ${reviewFormSentence(o.form)}`,
     '',
     ...(o.selection ? [`<sub>${o.selection}</sub>`, ''] : []),
     ...(o.override ? [`Updraft: the reviewer wrote ready to merge, but ${inline(o.override)}, so this counts as changes requested.`, ''] : []),
@@ -319,6 +322,78 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
     if (reading.problem) await runLog([`findings: ${reading.problem}; the review is posted as written`]);
     const round = structured ? reviewRound(deps.db, runId) : 0;
     const login = await workerLogin(deps.api);
+    /**
+     * The pull request's head right now: null when it is closed or its branch is gone. The branch's
+     * git ref decides where it can be read, since a pull request's head can lag a push (#197);
+     * otherwise the pull request's own head.
+     */
+    const liveHead = async (): Promise<string | null> => {
+      hold();
+      const live = await deps.api.getPullRequest(repoRef, prNumber);
+      if (live.state !== 'open') return null;
+      const ref = await branchSha(deps.api, repoRef, request.pullRequest.branch);
+      return ref === undefined ? live.headSha : ref;
+    };
+    /**
+     * After a review of the current head that is not an approval: the worker's own approvals of
+     * earlier commits are dismissed, so an approval never outlives the commit it was for. Only
+     * reviews by the worker that carry its marker; a person's review is never touched. Best effort.
+     *
+     * The candidates are listed first and the live head is read after that list: only when this
+     * review's commit is still the live head then is anything dismissed, and never an approval of
+     * it. An approval in the list was on GitHub before the head was read, so with the head still at
+     * this review's commit it cannot be for a newer one; a review that finished late, or a push
+     * while the list was read (with its approval possibly already in the list), dismisses nothing.
+     */
+    const dismissOutdatedApprovals = async (posted: PullRequestReviewSummary) => {
+      if (posted.state === 'APPROVED' || !deps.api.dismissPullRequestReview) return;
+      try {
+        hold();
+        const candidates = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter(
+          (r) => r.id !== posted.id && r.state === 'APPROVED' && r.commitId !== headSha && sameLogin(r.user, login) && r.body.includes('<!-- updraft-review: '),
+        );
+        if (!candidates.length) return;
+        const live = await liveHead();
+        if (live !== headSha) {
+          await runLog([`kept earlier approvals: the pull request is at ${live ? short(live) : 'no open head'} now, not the reviewed ${short(headSha)}`]);
+          return;
+        }
+        const stale = candidates.filter((r) => r.commitId !== live);
+        for (const r of stale) {
+          hold();
+          await deps.api.dismissPullRequestReview(repoRef, prNumber, r.id, `Updraft reviewed a newer commit (${short(headSha)}); this approval was for ${r.commitId ? short(r.commitId) : 'an earlier commit'}.`);
+          await runLog([`dismissed the earlier approval ${r.htmlUrl} of ${r.commitId ? short(r.commitId) : 'an earlier commit'}`]);
+        }
+      } catch (err) {
+        if (!(err instanceof GitHubError)) throw err;
+        await runLog([`could not dismiss earlier approvals (${err.message}); GitHub shows them as outdated`]);
+      }
+    };
+    /**
+     * The verdict was recorded as changes requested although the review went out as a formal
+     * approval (another review changed a blocker's state in between): the approval is dismissed,
+     * so GitHub never shows an approval the worker's own verdict does not stand behind.
+     */
+    const withdrawApproval = async () => {
+      if (!deps.api.dismissPullRequestReview) return;
+      try {
+        hold();
+        const marker = reviewMarker(runId);
+        // Only this run's own approval, of the commit it reviewed (approvals are always pinned to it):
+        // whatever order reviews finish in, another run's approval, of this head or any other, is never touched.
+        const own = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter(
+          (r) => r.state === 'APPROVED' && r.commitId === headSha && r.body.includes(marker) && sameLogin(r.user, login),
+        );
+        for (const r of own) {
+          hold();
+          await deps.api.dismissPullRequestReview(repoRef, prNumber, r.id, `Updraft recorded this review's verdict as changes requested: a blocker is still open for ${short(headSha)}.`);
+          await runLog([`dismissed this review's approval ${r.htmlUrl}: its verdict was recorded as changes requested`]);
+        }
+      } catch (err) {
+        if (!(err instanceof GitHubError)) throw err;
+        await runLog([`could not dismiss this review's approval (${err.message})`]);
+      }
+    };
     if (!rev.reviewId) {
       hold();
       const marker = reviewMarker(runId);
@@ -335,16 +410,66 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
             })
           : null;
         const next = nextStep(deps.config, repo, verdict, countRevisions(deps.db, job.repoId, prNumber), holdForPerson ? enforced : null);
-        const create = async (input: Parameters<typeof deps.api.createPullRequestReview>[2]): Promise<PullRequestReviewSummary> => {
+        // How it is submitted (review-form.ts): a comment review, as always, unless a person
+        // published the pull request and this worker (the App) may approve or request changes on it.
+        const publisher = getPublication(deps.db, watched.sourceRunId)?.publisher ?? null;
+        let form: ReviewForm = COMMENT_FORM;
+        if (publisher?.kind === 'user') {
+          form = chooseReviewForm({
+            publisher,
+            reviewer: login,
+            verdict,
+            liveHead: await liveHead(),
+            headSha,
+            heldForPerson: holdForPerson,
+            // This review's own checks count, as they will when its verdict is recorded for this
+            // same head: a review that verifies the last blocker approves.
+            openBlockers: blockersLeftAfter(structured, {
+              runId,
+              blockers: unverifiedBlockers(deps.db, job.repoId, prNumber),
+              rootOf: (key) => threadOf(deps.db, job.repoId, prNumber, key),
+            }).length,
+          });
+          await runLog([
+            form.event === 'COMMENT'
+              ? `submitting as a comment review, not ${form.instead ?? 'a formal review'}: ${form.why ?? 'the worker opened this pull request'}`
+              : `submitting as ${form.event} of ${short(headSha)} as ${login} (pull request published by ${publisher.login})`,
+          ]);
+        }
+        const create = async (input: { commitId?: string; comments?: ReviewCommentInput[] }, body: (form: ReviewForm) => string): Promise<PullRequestReviewSummary> => {
           hold(); // the lookup may have outlived the lease
           try {
-            return await deps.api.createPullRequestReview(repoRef, prNumber, input);
+            return await deps.api.createPullRequestReview(repoRef, prNumber, { ...input, body: body(form), ...(form.event !== 'COMMENT' ? { event: form.event } : {}) });
           } catch (err) {
+            if (!(err instanceof GitHubError) || err.status !== 422) throw err;
+            // GitHub refused the formal review (the account may not, or a rule says no). It becomes a
+            // comment that says so, never a comment that reads as an approval.
+            if (form.event !== 'COMMENT') {
+              const refused = form.event;
+              const formal = form;
+              form = { event: 'COMMENT', instead: refused, why: `GitHub refused it as one (${inline(cap(err.message, 200))})` };
+              if (!input.comments?.length) {
+                await runLog([`GitHub refused the ${refused} review (${err.message}); posting it as a comment review that says so`]);
+                return create(input, body);
+              }
+              // With inline comments the refusal may be the formal event's alone: first the same
+              // review, inline comments and all, as a comment, so no thread is lost for it.
+              await runLog([`GitHub refused the ${refused} review with ${input.comments.length} inline comment(s) (${err.message}); trying it as a comment review with the same inline comments`]);
+              try {
+                return await create(input, body);
+              } catch (again) {
+                if (!(again instanceof GitHubError) || again.status !== 422) throw again;
+                // Refused as a comment too: it is about the inline comments. The caller drops them
+                // and tries the formal form again, which falls back to a comment if refused once more.
+                form = formal;
+                throw again;
+              }
+            }
             // The commit is no longer part of the pull request (its branch was rewritten). The body
             // names the commit, so the review is still worth having, unpinned.
-            if (!(err instanceof GitHubError) || err.status !== 422 || !input.commitId || input.comments?.length) throw err;
+            if (!input.commitId || input.comments?.length) throw err;
             hold();
-            const unpinned = await deps.api.createPullRequestReview(repoRef, prNumber, { body: input.body });
+            const unpinned = await deps.api.createPullRequestReview(repoRef, prNumber, { body: body(form) });
             await runLog([`GitHub refused to attach the review to ${short(headSha)} (${err.message}); posted it without a commit`]);
             return unpinned;
           }
@@ -363,7 +488,7 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
             }
           }
           let plan = planThreads(structured, { diff, noDiff, rootOf: (key) => threadOf(deps.db, job.repoId, prNumber, key) });
-          const render = (p: ThreadPlan) =>
+          const render = (p: ThreadPlan) => (f: ReviewForm) =>
             renderStructuredReview({
               runId,
               agent: run.agent,
@@ -379,10 +504,11 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
               marker,
               maxBody: MAX_BODY,
               selection,
+              form: f,
             });
           if (plan.inline.length) {
             try {
-              posted = await create({ body: render(plan), commitId: headSha, comments: inlineComments({ runId, round, headSha, plan }) });
+              posted = await create({ commitId: headSha, comments: inlineComments({ runId, round, headSha, plan }) }, render(plan));
             } catch (err) {
               // GitHub refuses the whole review when it cannot place one comment. Every finding is
               // kept: they all go in the summary instead.
@@ -391,19 +517,19 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
               await runLog([`GitHub refused the inline comments (${err.message}); posting every finding in the review summary`]);
             }
           }
-          posted ??= await create({ body: render(plan), commitId: headSha });
+          posted ??= await create({ commitId: headSha }, render(plan));
           await runLog([`findings: ${plan.inline.length} inline, ${plan.summary.length} in the summary, ${plan.repeats.length} in earlier threads, ${structured.checks.length} check(s) of earlier findings`]);
         } else {
           // A block that was read (it held only criteria) is not shown as raw JSON: the checklist says it.
           const findings = reading.structured ? reading.prose : result.findings;
-          posted = await create({
-            body: renderReview({ runId, agent: run.agent, verdict, headSha, findings, next, override: acceptanceOverride, acceptance: checklist, selection }),
-            commitId: headSha,
-          });
+          posted = await create({ commitId: headSha }, (f) =>
+            renderReview({ runId, agent: run.agent, verdict, headSha, findings, next, override: acceptanceOverride, acceptance: checklist, selection, form: f }),
+          );
         }
+        if (publisher?.kind === 'user') await dismissOutdatedApprovals(posted);
       }
       hold({ reviewId: posted.id, reviewUrl: posted.htmlUrl });
-      await runLog([found ? `review already on pull request #${prNumber}: ${posted.htmlUrl}` : `posted a comment review on pull request #${prNumber}: ${posted.htmlUrl}`]);
+      await runLog([found ? `review already on pull request #${prNumber}: ${posted.htmlUrl}` : `posted a ${posted.state === 'APPROVED' ? 'formal approval' : posted.state === 'CHANGES_REQUESTED' ? 'formal change request' : 'comment review'} on pull request #${prNumber}: ${posted.htmlUrl}`]);
     }
 
     // 1b. Structured findings: recorded with the inline comments the review posted, whatever head
@@ -440,7 +566,10 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
         revisionFindings = revisionFindingsOf(deps.db, { repoId: job.repoId, prNumber, runId, structured });
         return recordVerdict(deps.db, { repoId: job.repoId, prNumber, runId, verdict: routed, headSha, now });
       });
-      if (routed !== verdict) await runLog(['verdict: a blocker is still open after this review\'s checks; taken as changes-requested']);
+      if (routed !== verdict) {
+        await runLog(['verdict: a blocker is still open after this review\'s checks; taken as changes-requested']);
+        await withdrawApproval();
+      }
     } else {
       if (structured && rev.reviewId) await runLog(['threads: the pull request moved on from the reviewed commit; this review\'s checks and repeats change nothing']);
       recorded = recordVerdict(deps.db, { repoId: job.repoId, prNumber, runId, verdict, headSha, now });

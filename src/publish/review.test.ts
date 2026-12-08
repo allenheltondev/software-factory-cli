@@ -1945,3 +1945,234 @@ describe('acceptance criteria', () => {
     expect(s.gh.reviews[0]!.body).not.toContain('Acceptance criteria');
   });
 });
+
+describe('reviews of a pull request a person published (publishAs user)', () => {
+  /** The pull request was opened and pushed as alice; this worker (the App) reviews it. */
+  const asPerson = (o: Options = {}) => {
+    const s = setup(o);
+    s.db.prepare("UPDATE publications SET publisher_kind = 'user', publisher_login = 'alice', publisher_id = 7").run();
+    s.gh.pullAuthor = 'alice';
+    return s;
+  };
+
+  it('approves the reviewed commit formally, pinned to it, and says what that approval does not stand in for', async () => {
+    const s = asPerson();
+    const { result } = await s.round('ready-to-merge');
+    expect(result).toMatchObject({ status: 'published', review: { verdict: 'ready-to-merge', outcome: expect.any(String) } });
+    expect(s.gh.writes[0]).toBe(`review #${PR} APPROVE at ${H1}`);
+    const body = s.gh.reviews[0]!.body;
+    expect(body).toContain('submitted as a GitHub approval of exactly this commit by `updraft-bot`');
+    expect(body).toContain('never in place of a review a person or code owner must give');
+  });
+
+  it('requests changes formally and queues exactly one revision, which the App\'s own review on GitHub does not queue again', async () => {
+    const s = asPerson({ workflow: { allowedActors: ['allen', 'updraft-bot'] } });
+    const { runId, result } = await s.round('changes-requested');
+    expect(result).toMatchObject({ review: { outcome: 'revision-queued' } });
+    expect(s.gh.writes).toEqual([`review #${PR} REQUEST_CHANGES at ${H1}`]);
+    // GitHub lists the App's change request among the pull request's reviews; even with the bot
+    // in the allowlist, the poller does not take it for a request of its own.
+    const own = s.gh.humanReview('updraft-bot', 'CHANGES_REQUESTED', s.gh.reviews[0]!.body);
+    s.tick();
+    const polled = await pollOnce({ db: s.db, api: s.api, config: s.config, log: silentLogger, now: s.now });
+    expect(polled.repos[0]).toMatchObject({ revisionsQueued: 0 });
+    expect(getReviewRequest(s.db, REPO_ID, own.id)).toMatchObject({ state: 'ignored', reason: expect.stringMatching(/own change request/) });
+    expect(typesOf(s.db).filter((t) => t === 'pull_request.changes_requested')).toHaveLength(1);
+    // ...while a marker in someone else's review is no proof of anything: a person's request still counts.
+    s.gh.humanReview('allen', 'CHANGES_REQUESTED', `Please also do this. <!-- updraft-review: ${runId} -->`);
+    s.tick();
+    expect((await pollOnce({ db: s.db, api: s.api, config: s.config, log: silentLogger, now: s.now })).repos[0]).toMatchObject({ revisionsQueued: expect.any(Number) });
+    expect(s.db.prepare("SELECT count(*) AS n FROM review_requests WHERE reviewer = 'allen'").get()).toEqual({ n: 1 });
+  });
+
+  it('posts an explained comment, never a claimed approval, when GitHub refuses the formal review', async () => {
+    const s = asPerson();
+    s.gh.refuseFormal = true;
+    const { result } = await s.round('ready-to-merge');
+    expect(result).toMatchObject({ status: 'published' });
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} COMMENT at ${H1}`]);
+    const body = s.gh.reviews[0]!.body;
+    expect(body).toMatch(/posted as a comment, not as a GitHub approval, because GitHub refused it as one/);
+    expect(body).not.toContain('submitted as a GitHub approval');
+  });
+
+  const withInline = () => {
+    const s = asPerson();
+    s.gh.files = [{ path: 'src/a.ts', status: 'modified', patch: PATCH }];
+    return s;
+  };
+  const postFindings = async (s: ReturnType<typeof setup>) => {
+    const [job] = s.schedule();
+    const runId = s.reviewed(job!, 'changes-requested', structuredFindings(THREE));
+    return { runId, result: await postReview(s.deps, runId) };
+  };
+
+  it('keeps the inline threads when GitHub refuses only the formal event: the same review, inline comments and all, as an explained comment', async () => {
+    const s = withInline();
+    s.gh.refuseFormal = true;
+    const { runId, result } = await postFindings(s);
+    expect(result).toMatchObject({ status: 'published', review: { outcome: 'revision-queued' } });
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} COMMENT at ${H1} with 1 inline`]);
+    const body = s.gh.reviews[0]!.body;
+    expect(body).toMatch(/posted as a comment, not as a GitHub change request, because GitHub refused it as one/);
+    expect(body).toContain('- **Blocker F1** · Generation not checked · `src/a.ts` line 3: in its thread on the diff');
+    expect(s.gh.reviewComments).toHaveLength(1);
+    expect(findingsOfRun(s.db, runId).find((f) => f.key === `${runId}#F1`)!.commentId).not.toBeNull();
+  });
+
+  it('drops the inline comments but keeps the formal event when GitHub refuses the inline comments themselves', async () => {
+    const s = withInline();
+    s.gh.refuseInline = true;
+    const { runId } = await postFindings(s);
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} REQUEST_CHANGES at ${H1}`]);
+    expect(s.gh.reviews[0]!.body).toContain('(GitHub did not accept it as an inline comment)');
+    expect(findingsOfRun(s.db, runId).every((f) => f.commentId === null)).toBe(true);
+  });
+
+  it('falls back to a comment with every finding in the summary when GitHub refuses both the formal event and the inline comments', async () => {
+    const s = withInline();
+    s.gh.refuseFormal = true;
+    s.gh.refuseInline = true;
+    await postFindings(s);
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} COMMENT at ${H1}`]);
+    const body = s.gh.reviews[0]!.body;
+    expect(body).toMatch(/posted as a comment, not as a GitHub change request, because GitHub refused it as one/);
+    expect(body).toContain('(GitHub did not accept it as an inline comment)');
+  });
+
+  it('only ever approves the current head: a verdict for an older commit is a comment', async () => {
+    const s = asPerson();
+    const [job] = s.schedule();
+    const runId = s.reviewed(job!, 'ready-to-merge');
+    s.push(H2);
+    await postReview(s.deps, runId);
+    expect(s.gh.writes).toEqual([`review #${PR} COMMENT at ${H1}`]);
+    expect(s.gh.reviews[0]!.body).toMatch(/no longer at the reviewed commit/);
+  });
+
+  it('dismisses its own earlier approval once a newer head is not approved', async () => {
+    const s = asPerson();
+    await s.round('ready-to-merge');
+    expect(s.gh.reviews[0]!.state).toBe('APPROVED');
+    s.push(H2);
+    observeHead(s.db, REPO_ID, PR, H2, new Date(s.tick()).toISOString());
+    await s.round('changes-requested');
+    expect(s.gh.writes.filter((w) => /^(review|dismiss)/.test(w))).toEqual([
+      `review #${PR} APPROVE at ${H1}`,
+      `review #${PR} REQUEST_CHANGES at ${H2}`,
+      expect.stringMatching(new RegExp(`^dismiss review ${s.gh.reviews[0]!.id} on #${PR}`)),
+    ]);
+    // A person's approval is never touched.
+    expect(s.gh.reviews.filter((r) => r.state === 'DISMISSED').map((r) => r.user)).toEqual(['updraft-bot']);
+  });
+
+  /** Round 2: the revision pushed H2, and a reviewer run of H2 ended with `findings`. Not posted yet. */
+  const nextRound = (s: ReturnType<typeof setup>, verdict: ReviewVerdict, findings: string) => {
+    s.push(H2);
+    observeHead(s.db, REPO_ID, PR, H2, new Date(s.tick()).toISOString());
+    const [job] = s.schedule();
+    return s.reviewed(job!, verdict, findings);
+  };
+  const verifiesBoth = (first: string) =>
+    structuredFindings({ findings: [], checks: [{ finding: `${first}#F1`, status: 'verified', note: 'fixed' }, { finding: `${first}#F2`, status: 'verified', note: 'fixed' }] });
+
+  it('approves formally when this review verifies the last open blockers of an earlier change request', async () => {
+    const s = withInline();
+    const first = await postFindings(s);
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} REQUEST_CHANGES at ${H1} with 1 inline`]);
+    // The blockers are open before round 2 is posted; its own checks verify them.
+    const run = nextRound(s, 'ready-to-merge', verifiesBoth(first.runId));
+    expect(await postReview(s.deps, run)).toMatchObject({ status: 'published', review: { verdict: 'ready-to-merge', outcome: 'ready' } });
+    // The same verified state decided both: a formal approval of H2, and a ready verdict for H2.
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} REQUEST_CHANGES at ${H1} with 1 inline`, `review #${PR} APPROVE at ${H2}`]);
+    expect(s.gh.reviews[1]!.body).toContain('submitted as a GitHub approval of exactly this commit');
+    expect(s.pr()).toMatchObject({ verdict: 'ready-to-merge', verdictRunId: run });
+  });
+
+  it('still comments, not approves, when this review leaves an earlier blocker unchecked', async () => {
+    const s = withInline();
+    const first = await postFindings(s);
+    const run = nextRound(s, 'ready-to-merge', structuredFindings({ findings: [], checks: [{ finding: `${first.runId}#F1`, status: 'verified' }] }));
+    expect(await postReview(s.deps, run)).toMatchObject({ review: { verdict: 'changes-requested' } });
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))[1]).toBe(`review #${PR} REQUEST_CHANGES at ${H2}`);
+    expect(s.gh.writes.some((w) => w.includes('APPROVE'))).toBe(false);
+  });
+
+  it('withdraws its approval when a newer check reopens a blocker before the verdict is recorded', async () => {
+    const s = withInline();
+    const first = await postFindings(s);
+    const run = nextRound(s, 'ready-to-merge', verifiesBoth(first.runId));
+    // Between posting the approval and recording the verdict, another review records F2 as unresolved.
+    const read = s.api.getPullRequest.bind(s.api);
+    s.api.getPullRequest = async (...args: Parameters<typeof read>) => {
+      if (s.gh.reviews.some((r) => r.state === 'APPROVED')) {
+        s.db.prepare("UPDATE review_findings SET status = 'unresolved', status_at = '2999-01-01T00:00:00.000Z' WHERE finding_key = ?").run(`${first.runId}#F2`);
+      }
+      return read(...args);
+    };
+    expect(await postReview(s.deps, run)).toMatchObject({ status: 'published' });
+    expect(s.pr()).toMatchObject({ verdict: 'changes-requested', verdictRunId: run });
+    expect(s.gh.writes.filter((w) => /^(review|dismiss)/.test(w))).toEqual([
+      `review #${PR} REQUEST_CHANGES at ${H1} with 1 inline`,
+      `review #${PR} APPROVE at ${H2}`,
+      expect.stringMatching(new RegExp(`^dismiss review ${s.gh.reviews[1]!.id} on #${PR}`)),
+    ]);
+    expect(s.gh.reviews[1]!.state).toBe('DISMISSED');
+  });
+
+  it('never dismisses the approval of the current head when an older head\'s review finishes after it', async () => {
+    const s = asPerson();
+    // A reviews H1; before A is posted, H2 is pushed and B reviews it.
+    const [jobA] = s.schedule();
+    const a = s.reviewed(jobA!, 'changes-requested');
+    const b = nextRound(s, 'ready-to-merge', 'Blockers: none');
+    // B finishes first: a formal approval of H2.
+    await postReview(s.deps, b);
+    expect(s.gh.reviews[0]).toMatchObject({ state: 'APPROVED' });
+    // A finishes late: a comment for H1, which leaves B's approval of the live head alone.
+    expect(await postReview(s.deps, a)).toMatchObject({ status: 'published', review: { outcome: 'stale' } });
+    expect(s.gh.writes.filter((w) => /^(review|dismiss)/.test(w))).toEqual([`review #${PR} APPROVE at ${H2}`, `review #${PR} COMMENT at ${H1}`]);
+    expect(s.gh.reviews[0]!.state).toBe('APPROVED');
+  });
+
+  it('reads the live head after listing the approvals: a push and its approval landing during the list are never dismissed', async () => {
+    const s = asPerson();
+    await s.round('ready-to-merge');
+    expect(s.gh.writes[0]).toBe(`review #${PR} APPROVE at ${H1}`);
+    const run = nextRound(s, 'changes-requested', 'Blockers: one');
+    // While this review of H2 lists the approvals to clean up, H3 is pushed and approved by a newer review.
+    const list = s.api.listPullRequestReviews.bind(s.api);
+    let raced = false;
+    s.api.listPullRequestReviews = async (...args: Parameters<typeof list>) => {
+      if (!raced && s.gh.reviews.some((r) => r.commitId === H2)) {
+        raced = true;
+        s.push(H3);
+        s.gh.humanReview('updraft-bot', 'APPROVED', '**Updraft review: ready to merge** <!-- updraft-review: run_newer -->');
+      }
+      return list(...args);
+    };
+    await postReview(s.deps, run);
+    expect(raced).toBe(true);
+    // The list held the approval of H3 (newer than the head this review saw); the head read after it is H3, so nothing is dismissed.
+    expect(s.gh.writes.filter((w) => w.startsWith('dismiss'))).toEqual([]);
+    expect(s.gh.reviews.filter((r) => r.state === 'APPROVED').map((r) => r.commitId)).toEqual([H1, H3]);
+  });
+
+  it('goes by the branch ref when the pull request\'s head lags a push: a review of the replaced commit is not an approval', async () => {
+    const s = asPerson();
+    const [job] = s.schedule();
+    const run = s.reviewed(job!, 'ready-to-merge');
+    // H2 has just been pushed: GitHub's pull request still says H1, the branch ref already says H2.
+    s.gh.branchSha = () => H2;
+    await postReview(s.deps, run);
+    expect(s.gh.writes.filter((w) => /^(review|dismiss)/.test(w))).toEqual([`review #${PR} COMMENT at ${H1}`]);
+    expect(s.gh.reviews[0]!.body).toMatch(new RegExp(`no longer at the reviewed commit \\(it is at ${H2.slice(0, 12)}\\)`));
+  });
+
+  it('a legacy pull request the worker opened keeps the plain comment review', async () => {
+    const s = setup();
+    await s.round('ready-to-merge');
+    expect(s.gh.writes[0]).toBe(`review #${PR} COMMENT at ${H1}`);
+    expect(s.gh.reviews[0]!.body).toContain('It is posted as a comment because the account that opened a pull request cannot approve or request changes on it');
+  });
+});

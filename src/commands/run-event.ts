@@ -68,6 +68,7 @@ import {
   type StalledPublication,
 } from './run-event-abandoned.js';
 import { readOwnPullRequest, restorePublication } from './run-event-restore.js';
+import { checkPublisherForJob, recordedPublisher } from '../publish/publisher-role.js';
 import { adoptReviewRequests } from './run-event-shared-state.js';
 import { installSignalHandlers } from './start.js';
 
@@ -369,14 +370,15 @@ function describeExisting(e: ExistingWork): string {
 /**
  * The cheap half of "one revision per review" (src/publish/revision.ts): before an agent is
  * started for a review, ask the pull request whether a revision for that review is there
- * already. It is when the worker's own identity left a claim for the review on the pull request
+ * already. It is when the identity that writes the coding agent's comments on the pull request (its
+ * recorded publisher: the person of github.publisher, else the worker) left a claim for the review
  * and the branch is at the commit that claim pushed (or the claim was a reply that had nothing
  * to push). Returns the reason to cancel the job with, or null.
  *
  * A pull request that is still at the commit the review was submitted against has had no push
  * since the review, so nothing is listed for it: one read of the pull request, usually.
  */
-async function revisionAnsweredElsewhere(api: GitHubApi, job: Job): Promise<string | null> {
+export async function revisionAnsweredElsewhere(api: Pick<GitHubApi, 'getPullRequest' | 'listIssueComments' | 'getWorkerIdentity'>, db: Db, job: Job): Promise<string | null> {
   const revision = revisionOf(job);
   if (!revision) return null;
   const repo = { id: job.repoId, fullName: job.repoFullName };
@@ -393,7 +395,11 @@ async function revisionAnsweredElsewhere(api: GitHubApi, job: Job): Promise<stri
   // was a reply with nothing to push. A head that merely moved on proves nothing (the claiming
   // run may have died before pushing, and a person pushed); the publisher's ancestry check after
   // a fetch decides those (src/publish/revision.ts).
-  const claim = (await findRevisionClaims(api, repo, n, revision.review.id)).find((c) => c.headSha === head || c.headSha === c.baseSha);
+  // A pull request a person published has its revisions' claims written as that person: those are
+  // the claims that count, matched against the recorded identity. Only comments are read, with the
+  // worker's own credentials; the person's sign-in is not needed for that, and not used.
+  const author = recordedPublisher(db, job.repoId, n);
+  const claim = (await findRevisionClaims(api, repo, n, revision.review.id, author)).find((c) => c.headSha === head || c.headSha === c.baseSha);
   if (!claim) return null;
   return `${SUPERSEDED_PREFIX}another run already answered this review on pull request #${n} (${claim.url}${claim.runId ? `, run ${claim.runId}` : ''}); no agent was started`;
 }
@@ -665,6 +671,7 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
   let holding = false;
   try {
     const credentials: GitHubCredentials = ctx.createCredentials(config, { log: log.child({ component: 'github' }) });
+    const userPublisher = ctx.createUserPublisher?.(config, { log: log.child({ component: 'publisher' }) }) ?? null;
     const api = await ctx.createApi({ log: log.child({ component: 'github' }), credentials });
 
     // 1. What the event is, and whether the poller's rules queue anything for it. Those rules
@@ -714,6 +721,8 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
     /** A scope for this event that leaves alone what other runs hold (checkpoints make their work in flight visible here). */
     const newScope = (openDb: Db): GuardedScope => withoutForeignWork(createEventScope(openDb), foreignWork(openDb, holder, ctx.now()));
     const loopsOn = reviseActive(config, repoCfg) || reviewActive(config, repoCfg);
+    /** With publishAs user, a pull request the person of github.publisher opened can be Updraft's too (run-event-restore.ts). */
+    const ownPublisher = repoCfg.publishAs === 'user' ? (config.github?.publisher ?? null) : null;
     const publishing = publishMode(repoCfg) !== 'none';
     const issueJobs = decision.dispatch === true ? decision.jobs : [];
     /** Event jobs the state database already has. */
@@ -740,7 +749,7 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
         syncRevisionPrs(stateDb(), repo.id);
         if (getRevisionPr(stateDb(), repo.id, existing.prNumber)) return false; // on record: nothing was lost
       }
-      const answer = await readOwnPullRequest(api, repo, existing.prNumber);
+      const answer = await readOwnPullRequest(api, repo, existing.prNumber, ownPublisher);
       if (answer.kind === 'gone' || answer.kind === 'closed') return false;
       let missing: string | null = null;
       if (answer.kind === 'not-ours') missing = answer.why;
@@ -775,7 +784,7 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
       // request uploads its state long after the pull request exists, and an event that arrives
       // in between must not be answered "nothing to do" and forgotten.
       const notOnRecord = async (): Promise<number> => {
-        const answer = await readOwnPullRequest(api, repo, n);
+        const answer = await readOwnPullRequest(api, repo, n, ownPublisher);
         if (answer.kind !== 'ours') {
           const why = answer.kind === 'not-ours' ? `GitHub says ${answer.why}` : answer.kind === 'closed' ? 'it is closed or merged' : 'GitHub has no such pull request';
           return nothing('pull-request-not-watched', `pull request #${n} of ${repo.fullName} is not one Updraft opened, as far as this state database knows, and ${why}; nothing acts on it`);
@@ -1146,6 +1155,7 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
       log: log.child({ component }),
       token: (repoFullName) => credentials.token(repoFullName, { fresh: true }),
       workerKind: credentials.kind,
+      ...(userPublisher ? { publisher: userPublisher } : {}),
       env: ctx.env,
       scope: eventScope,
       claimReviews: true,
@@ -1176,8 +1186,12 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
           log: log.child({ component: 'worker' }),
           checkDispatchable: async (job) => {
             // Another machine may have revised for this review already, from a state this run never saw: GitHub knows.
-            const elsewhere = await revisionAnsweredElsewhere(api, job);
-            return elsewhere ? { ok: false, reason: elsewhere } : checkJobDispatchable({ api, config, db: openDb }, job);
+            const elsewhere = await revisionAnsweredElsewhere(api, openDb, job);
+            if (elsewhere) return { ok: false, reason: elsewhere };
+            const check = await checkJobDispatchable({ api, config, db: openDb }, job);
+            // Throws while the publisher can't publish: the job stays queued, with the reason recorded.
+            if (check.ok) await checkPublisherForJob(publishDeps('publisher'), job);
+            return check;
           },
           signal: controller.signal,
           executor: createExecutor(config, {

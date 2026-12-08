@@ -44,15 +44,17 @@ import {
 import { assertValidBranchName, GitError, redactRemoteUrl, remoteDefaultBranch, runGit as defaultRunGit, type GitOptions } from '../git/git.js';
 import { isJobBranchName, jobBranchName, withCheckoutLock } from '../git/worktree.js';
 import { GitHubError, type GitHubApi, type GitHubIssueComment } from '../github/api.js';
+import { getPublication } from '../db/publications.js';
+import { codingRole } from './publisher-role.js';
 import { isWorkerLogin } from '../github/credentials.js';
-import { revisionOf, type Job, type RepoRef, type Revision, type RevisionFinding, type RevisionRequest, type Run, type RunSummary } from '../types.js';
+import { revisionOf, type Job, type PublisherRecord, type RepoRef, type Revision, type RevisionFinding, type RevisionRequest, type Run, type RunSummary } from '../types.js';
 import { findRepoConfig } from '../worker/executor.js';
 import { code } from './failure-comment.js';
 import { runDetails, selectionLine } from './run-details.js';
 import { safeMarkdown } from './markdown.js';
 import { answerFindings, commitUrl } from './threads.js';
 import { checkLink } from './ci.js';
-import { workerLogin } from '../github/identity.js';
+import { sameLogin, workerLogin } from '../github/identity.js';
 import {
   cap,
   classifyFailure,
@@ -142,19 +144,36 @@ export interface RevisionClaim {
 }
 
 /**
- * The claims on a pull request for one review: comments by the worker's own identity that carry
- * the marker. Anybody can write a comment that looks like one, so the author is checked: a
- * comment by someone else is not a claim.
+ * The claims on a pull request for one review: comments that carry the marker, by the identity
+ * that writes the coding agent's comments on it. Anybody can write a comment that looks like one,
+ * so the author is checked: a comment by someone else is not a claim. `author` is the pull
+ * request's recorded publisher (publisher-role.ts, recordedPublisher): a person who published it
+ * writes its revisions' claims, so their claims are the ones that count, matched by login and, where
+ * GitHub reports it, by account id. Without a recorded person, the claims are the worker's (`api`).
  */
-export async function findRevisionClaims(api: Pick<GitHubApi, 'listIssueComments' | 'getWorkerIdentity'>, repo: RepoRef, prNumber: number, reviewId: string): Promise<RevisionClaim[]> {
+export async function findRevisionClaims(
+  api: Pick<GitHubApi, 'listIssueComments' | 'getWorkerIdentity'>,
+  repo: RepoRef,
+  prNumber: number,
+  reviewId: string,
+  author: PublisherRecord | null = null,
+): Promise<RevisionClaim[]> {
   const marked = (await api.listIssueComments(repo, prNumber)).flatMap((c) => {
     const m = CLAIM.exec(c.body);
     return m && m[1] === reviewId ? [{ c, m }] : [];
   });
   if (!marked.length) return [];
-  const identity = await api.getWorkerIdentity();
+  let byAuthor: (c: GitHubIssueComment) => boolean;
+  if (author?.kind === 'user') {
+    const person = author;
+    byAuthor = (c) =>
+      sameLogin(c.user, person.login) && !c.user!.endsWith('[bot]') && (person.id === null || typeof c.userId !== 'number' || c.userId === person.id);
+  } else {
+    const identity = await api.getWorkerIdentity();
+    byAuthor = (c) => isWorkerLogin(identity, c.user);
+  }
   return marked
-    .filter(({ c }) => isWorkerLogin(identity, c.user))
+    .filter(({ c }) => byAuthor(c))
     .map(({ c, m }) => ({ reviewId, baseSha: m[2]!, headSha: m[3]!, runId: RUN_MARKER.exec(c.body)?.[1] ?? null, commentId: c.id, url: c.htmlUrl }));
 }
 
@@ -585,14 +604,19 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
    * why nothing was pushed). `claim` names the commit the comment says the branch is moved to;
    * the marker for it is what other runs read (findRevisionClaims).
    */
+  /**
+   * Who writes the coding agent's comments (publisher-role.ts): the pull request's publisher once
+   * step 1 has checked it, the worker until then (a refusal before that is Updraft's own notice).
+   */
+  let codingApi: GitHubApi = deps.api;
   const comment = async (body: () => string, claim?: { headSha: string }): Promise<void> => {
     if (claiming) {
       hold();
       const marker = revisionMarker(runId);
       const text = claim ? `${body()}\n${revisionClaimMarker(request.review.id, baseSha, claim.headSha)}` : body();
-      const id = rev.commentId ?? (await deps.api.listIssueComments(repoRef, prNumber)).find((c) => c.body.includes(marker))?.id ?? null;
+      const id = rev.commentId ?? (await codingApi.listIssueComments(repoRef, prNumber)).find((c) => c.body.includes(marker))?.id ?? null;
       hold(); // the lookup may have outlived the lease
-      const written = id !== null ? await deps.api.updateIssueComment(repoRef, id, text) : await deps.api.createIssueComment(repoRef, prNumber, text);
+      const written = id !== null ? await codingApi.updateIssueComment(repoRef, id, text) : await codingApi.createIssueComment(repoRef, prNumber, text);
       hold({ commentId: written.id, commentUrl: written.htmlUrl });
       await runLog([`${id !== null ? 'updated the comment' : 'commented'} on pull request #${prNumber}: ${written.htmlUrl}`]);
       return;
@@ -600,11 +624,11 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
     if (rev.commentId) return;
     hold();
     const marker = revisionMarker(runId);
-    const found = (await deps.api.listIssueComments(repoRef, prNumber)).find((c) => c.body.includes(marker));
+    const found = (await codingApi.listIssueComments(repoRef, prNumber)).find((c) => c.body.includes(marker));
     let posted: GitHubIssueComment | undefined = found;
     if (!posted) {
       hold(); // the lookup may have outlived the lease
-      posted = await deps.api.createIssueComment(repoRef, prNumber, body());
+      posted = await codingApi.createIssueComment(repoRef, prNumber, body());
     }
     hold({ commentId: posted.id, commentUrl: posted.htmlUrl });
     await runLog([found ? `comment already on pull request #${prNumber}: ${posted.htmlUrl}` : `commented on pull request #${prNumber}: ${posted.htmlUrl}`]);
@@ -635,9 +659,17 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
       return { status: 'skipped', reason, revision: done };
     }
 
+    // 1b. Who pushes: the publisher the pull request was opened with, checked again now. Never
+    // another identity in its place (publisher-role.ts).
+    const source = getPublication(deps.db, watched.sourceRunId);
+    const role = await codingRole(deps, { repo: repoRef, config: repo, recorded: source?.publisher ?? null, started: true });
+    if (role.record?.kind === 'user') await runLog([`pushing as ${role.record.login} (github.publisher, account ${role.record.id}), the publisher of pull request #${prNumber}, checked just now`]);
+    codingApi = role.api;
+    const pushDeps = { ...deps, token: role.token, workerKind: role.workerKind, httpsPush: role.httpsPush };
+
     // 2. The clone's remote and the run's commit.
     const { remote, pushUrl, net, localSha, commitCount, descends } = await withCheckoutLock(checkoutPath, async () => {
-      const target = await openPushTarget(deps, { checkoutPath, repoFullName, remote: repo.remote, scratchDir, signal, onToken: (t) => (token = t) });
+      const target = await openPushTarget(pushDeps, { checkoutPath, repoFullName, remote: repo.remote, scratchDir, signal, onToken: (t) => (token = t) });
       await assertValidBranchName(prBranch, local);
       const sha = (await run1(['rev-parse', '--verify', '--quiet', `refs/heads/${localBranch}^{commit}`], local).catch(() => null))?.stdout.trim();
       if (!sha) throw new PublishRefusal(`the revision branch ${localBranch} no longer exists in ${checkoutPath}`);
@@ -660,7 +692,7 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
       );
       return { ...target, localSha: sha, commitCount: count, descends: isAncestor };
     });
-    const protectedBranches = new Set([watched.baseBranch, repo.baseBranch, await remoteDefaultBranch(pushUrl, net)].filter((b): b is string => Boolean(b)));
+    const protectedBranches = new Set([watched.baseBranch, repo.baseBranch, await remoteDefaultBranch(pushUrl, net, run1)].filter((b): b is string => Boolean(b)));
     if (protectedBranches.has(prBranch)) throw new PublishRefusal(`${prBranch} is the base or default branch of ${repoFullName}; refusing to push to it`);
 
     /**
@@ -672,7 +704,7 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
       if (!claiming && !refClaiming) return null;
       hold();
       const claims = claiming
-        ? await findRevisionClaims(deps.api, repoRef, prNumber, request.review.id)
+        ? await findRevisionClaims(codingApi, repoRef, prNumber, request.review.id, role.record)
         : await findRefClaims(run1, pushUrl, net, request.review.id, repoFullName, prNumber);
       for (const c of claims) {
         if (c.runId === runId) continue;
@@ -836,14 +868,15 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
     if (request.findings?.length) {
       hold();
       const answered = await answerFindings(
-        { db: deps.db, api: deps.api, now, guard: () => hold(), repoFullName, runId },
+        { db: deps.db, api: codingApi, now, guard: () => hold(), repoFullName, runId },
         {
           repo: repoRef,
           prNumber,
           runId,
           sha: localSha,
           prUrl: request.pullRequest.url,
-          login: await workerLogin(deps.api),
+          // The coding agent's replies are the publisher's: its own earlier ones are found by that login.
+          login: role.record?.kind === 'user' ? role.record.login : await workerLogin(deps.api),
           findings: request.findings,
           resolutions: run.summary.resolutions ?? [],
         },
@@ -919,7 +952,7 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
       // The push was announced and is not going to happen: the announcement must not stand.
       try {
         const reason = 'the push did not go through, and the worker will not try it again by itself';
-        await deps.api.updateIssueComment(repoRef, rev.commentId, renderNotPushedNotice({ runId, review: request.review, reason, localBranch: run.summary.branch, trigger: request.trigger }));
+        await codingApi.updateIssueComment(repoRef, rev.commentId, renderNotPushedNotice({ runId, review: request.review, reason, localBranch: run.summary.branch, trigger: request.trigger }));
       } catch (noteErr) {
         log.warn('could not take back the announcement of a push that failed', { error: message(noteErr) });
       }

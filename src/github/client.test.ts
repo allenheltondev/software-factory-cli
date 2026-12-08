@@ -279,7 +279,7 @@ describe('createGitHubApi: publication writes', () => {
   });
 
   it('opens a PR with POST on the stable-ID route and maps the response', async () => {
-    const { fn, calls } = fakeFetch(() => json(rawPull(5), { status: 201 }));
+    const { fn, calls } = fakeFetch(() => json({ ...rawPull(5), user: { login: 'alice', id: 7 } }, { status: 201 }));
     const api = await createGitHubApi({ token: 't', fetch: fn });
     const pr = await api.createPullRequest({ id: 42, fullName: 'o/r' }, { title: 'T', head: 'updraft/issue-7-job_x', base: 'main', body: 'B', draft: true });
     expect(calls[0]).toMatchObject({ method: 'POST', url: 'https://api.github.com/repositories/42/pulls' });
@@ -295,6 +295,8 @@ describe('createGitHubApi: publication writes', () => {
       headRepoId: 42,
       baseRef: 'main',
       body: 'b',
+      author: 'alice',
+      authorId: 7,
     });
   });
 
@@ -303,7 +305,7 @@ describe('createGitHubApi: publication writes', () => {
       if (url.pathname.endsWith('/pulls')) {
         return json([rawPull(5, { state: 'closed', merged_at: '2026-01-01T00:00:00Z', head: { ref: 'x', repo: null } })]);
       }
-      if (call.method === 'POST') return json({ id: 4, html_url: 'h4', body: 'hi', user: { login: 'allen' } }, { status: 201 });
+      if (call.method === 'POST') return json({ id: 4, html_url: 'h4', body: 'hi', user: { login: 'allen', id: 11 } }, { status: 201 });
       return json([{ id: 3, html_url: 'h', body: null, user: null }]);
     });
     const api = await createGitHubApi({ token: 't', fetch: fn });
@@ -312,13 +314,13 @@ describe('createGitHubApi: publication writes', () => {
     const q = new URL(calls[0]!.url).searchParams;
     expect(calls[0]!.method).toBe('GET');
     expect([q.get('state'), q.get('head')]).toEqual(['all', 'o:x']);
-    expect(pulls[0]).toMatchObject({ state: 'closed', merged: true, headRepoId: null });
-    expect(await api.listIssueComments(repo, 7)).toEqual([{ id: 3, htmlUrl: 'h', body: '', user: null }]);
+    expect(pulls[0]).toMatchObject({ state: 'closed', merged: true, headRepoId: null, author: null, authorId: null });
+    expect(await api.listIssueComments(repo, 7)).toEqual([{ id: 3, htmlUrl: 'h', body: '', user: null, userId: null }]);
     expect(new URL(calls[1]!.url).pathname).toBe('/repositories/42/issues/7/comments');
     const c = await api.createIssueComment(repo, 7, 'hello');
     expect(calls[2]).toMatchObject({ method: 'POST', url: 'https://api.github.com/repositories/42/issues/7/comments' });
     expect(JSON.parse(calls[2]!.body!)).toEqual({ body: 'hello' });
-    expect(c).toEqual({ id: 4, htmlUrl: 'h4', body: 'hi', user: 'allen' });
+    expect(c).toEqual({ id: 4, htmlUrl: 'h4', body: 'hi', user: 'allen', userId: 11 });
   });
 
   it('opens an issue, edits its body, and lists the issues one login opened (not pull requests), newest first', async () => {
@@ -360,7 +362,7 @@ describe('createGitHubApi: publication writes', () => {
   it('replaces the body of a comment', async () => {
     const { fn, calls } = fakeFetch(() => json({ id: 4, html_url: 'h4', body: 'new', user: { login: 'allen' } }));
     const api = await createGitHubApi({ token: 't', fetch: fn });
-    expect(await api.updateIssueComment({ id: 42, fullName: 'o/r' }, 4, 'new')).toEqual({ id: 4, htmlUrl: 'h4', body: 'new', user: 'allen' });
+    expect(await api.updateIssueComment({ id: 42, fullName: 'o/r' }, 4, 'new')).toEqual({ id: 4, htmlUrl: 'h4', body: 'new', user: 'allen', userId: null });
     expect(calls[0]).toMatchObject({ method: 'PATCH', url: 'https://api.github.com/repositories/42/issues/comments/4' });
     expect(JSON.parse(calls[0]!.body!)).toEqual({ body: 'new' });
   });
