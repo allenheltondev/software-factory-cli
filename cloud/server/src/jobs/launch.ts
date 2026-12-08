@@ -133,6 +133,11 @@ export interface NativeLaunch {
    * refused as unavailable, never moved to an API key; readiness is never asked.
    */
   unavailable?: string;
+  /**
+   * With `unavailable`: the image version the capability check found unable to run this provider
+   * (the deployed one), which may differ from `route.imageVersion` (a retained session's own image).
+   */
+  unavailableImage?: string;
 }
 
 /** Why a subscription worker is not taking a job now; see readinessAction for what it asks of the owner. */
