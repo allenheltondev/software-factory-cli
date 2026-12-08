@@ -451,6 +451,30 @@ describe('repository readiness (#137)', () => {
       expect(get(worker, 'codex-subscription')).toMatchObject({ state: 'unverified', unverified: 'read_failed', summary: expect.stringContaining('Codex subscription worker could not be read') });
     });
 
+    it('leaves Codex routing unverified when Claude\'s, decided first, cannot be read (#200 review)', async () => {
+      // A workflow that needs both providers' keys: with Claude's routing readable it could be Claude's.
+      const both: DispatchRules = { loop: true, repositories: { 'acme/web': rule({ keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] }) } };
+      const keys: AgentKeyView[] = [{ name: 'ANTHROPIC_API_KEY', configured: true, required: true }, { name: 'CODEX_API_KEY', configured: true, required: true }];
+      const r = await setup(world({ rules: both, keys, native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
+      const c = get(r, 'codex-subscription')!;
+      expect(c).toMatchObject({ state: 'unverified', unverified: 'read_failed', provider: 'codex', summary: expect.stringContaining('Claude subscription routing, which is decided first, could not be read') });
+      // Never a sign-in or reconnect the owner may not need: dispatch retries Claude's lookup first.
+      expect(c.problem).toBeUndefined();
+      expect(c.fix).toBeUndefined();
+      expect(c.summary).not.toMatch(/expired|sign in/i);
+      expect(get(r, 'subscription')).toMatchObject({ state: 'unverified', unverified: 'read_failed' });
+      expect(repo(r).status).toBe('unknown');
+      // Neither key not set is called missing: which provider runs it is what is not known.
+      const unset = await setup(world({ rules: both, keys: [], native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
+      expect(get(unset, 'codex-subscription')).toMatchObject({ state: 'unverified' });
+      expect(get(unset, 'agent-keys')).toMatchObject({ state: 'unverified' });
+      expect(repo(unset).status).toBe('unknown');
+      // Claude's routing readable and not taking it: Codex's expired session is a sign-in again.
+      const readable = await setup(world({ rules: both, keys, native: { enabled: false }, codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
+      expect(get(readable, 'codex-subscription')).toMatchObject({ state: 'failing', problem: 'missing_credentials', fix: { target: 'codex' } });
+      expect(repo(readable).status).toBe('action_needed');
+    });
+
     it('names each provider whose routing is unread when no job image is published', async () => {
       const both = rule({ keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] });
       const unread = await setup(world({ rules: { loop: true, repositories: { 'acme/web': both } }, keys: [], imageVersion: null, native: new Error('x'), codex: new Error('y') })).service.readiness(caller, 55);

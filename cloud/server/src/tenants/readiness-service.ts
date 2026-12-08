@@ -109,7 +109,10 @@ export interface NativeBinding {
    * still routes its triggers there and refuses them, never asking the worker's readiness.
    */
   unavailable?: string;
-  /** The worker's image version, named when it cannot run this provider. */
+  /**
+   * The image version the capability check found unable to run this provider (the deployed one,
+   * as dispatch checks it), named when it cannot; never a retained session's own image.
+   */
   image?: string;
 }
 
@@ -127,7 +130,7 @@ export async function nativeBindingOf(launch: NativeLaunch, provider: NativeProv
     enabled, triggers, explicitTriggers: provider === 'codex' || mode?.triggers !== undefined,
     // A worker that reports no reason keeps dispatch's meaning of not ready: sign-in.
     readiness: launch.readiness ? () => launch.readiness!() : async () => (launch.ready ? (await launch.ready()) ? 'ready' : 'auth-required' : 'ready'),
-    ...(launch.unavailable ? { unavailable: launch.unavailable, image: launch.route.imageVersion } : {}),
+    ...(launch.unavailable ? { unavailable: launch.unavailable, ...(launch.unavailableImage ? { image: launch.unavailableImage } : {}) } : {}),
   };
 }
 
@@ -437,12 +440,16 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
   const bindings: SubscriptionBindings = { claude: f.native?.ok ? f.native.value : undefined, codex: f.codex?.ok ? f.codex.value : undefined };
   const route = new Map(rule.triggers.map((t) => [t, routedToSubscription(bindings, name, rule, t)]));
   const routed = rule.triggers.filter((t) => route.get(t) === 'claude');
-  const codexRouted = rule.triggers.filter((t) => route.get(t) === 'codex');
   const claudeUnread = !!f.native && !f.native.ok;
   const codexUnread = !!f.codex && !f.codex.ok;
+  // With Claude's routing unread, a Codex route whose workflow also needs the Anthropic key may be
+  // Claude's instead (Claude is decided first): dispatch retries the Claude lookup, so it is not known.
+  const claudeMay = (t: Rule['triggers'][number]) => claudeUnread && !!keysOf(rule, t)?.includes('ANTHROPIC_API_KEY');
+  const codexRouted = rule.triggers.filter((t) => route.get(t) === 'codex' && !claudeMay(t));
   // With Codex's routing unread, a trigger Claude does not take whose workflow needs CODEX_API_KEY
   // may be Codex's: dispatch fails it, retryably, rather than run it on the key (jobs/launch.ts).
   const codexMaybe = codexUnread ? rule.triggers.filter((t) => route.get(t) !== 'claude' && !!keysOf(rule, t)?.includes('CODEX_API_KEY')) : [];
+  const claudeOrCodex = rule.triggers.filter((t) => route.get(t) === 'codex' && claudeMay(t));
   const unknownKeys = rule.triggers.some((t) => keysOf(rule, t) === undefined);
   // `needed`: every key a trigger here may need. `uncertain`: ones that may not be, because the
   // routing that decides it could not be read: one of them not being set is unknown, not missing.
@@ -472,6 +479,8 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
   const codexId = PROVIDER.codex.id;
   if (codexMaybe.length) {
     out.push({ ...unverifiedCheck(codexId, 'subscription', `Whether Codex subscription routing (ChatGPT plan) applies here could not be read just now: ${codexMaybe.map((t) => `"${t.label}"`).join(', ')} may run on it. Until it can, dispatch retries these jobs rather than run them on CODEX_API_KEY.`), provider: 'codex' });
+  } else if (claudeOrCodex.length && !codexRouted.length) {
+    out.push({ ...unverifiedCheck(codexId, 'subscription', `Whether ${claudeOrCodex.map((t) => `"${t.label}"`).join(', ')} ${claudeOrCodex.length > 1 ? 'run' : 'runs'} on the Codex subscription (ChatGPT plan) could not be read just now: Claude subscription routing, which is decided first, could not be read, and may take ${claudeOrCodex.length > 1 ? 'them' : 'it'}.`), provider: 'codex' });
   } else if (!codexUnread && codexRouted.length) {
     const labels = `${codexRouted.map((t) => `"${t.label}"`).join(', ')} ${codexRouted.length > 1 ? 'run' : 'runs'} on the Codex subscription (ChatGPT plan).`;
     const c = bindings.codex?.unavailable ? codexUnsupportedCheck(bindings.codex.image)

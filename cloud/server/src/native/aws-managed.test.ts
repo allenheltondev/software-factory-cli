@@ -35,6 +35,7 @@ Object.assign(process.env, {
 });
 delete process.env.NATIVE_WORKER_ROUTE;
 const { nativeAws } = await import('./aws.js');
+const { codexUnsupportedCheck, nativeBindingOf } = await import('../tenants/readiness-service.js');
 
 const now = Date.now();
 const session = (patch: Partial<ManagedSession> = {}): ManagedSession => ({ generation: 'gen-a', imageVersion: '10', requestedAt: now - 60_000, startupDeadline: now - 60_000 + STARTUP_MS, ...patch });
@@ -120,6 +121,23 @@ describe('managed route to dispatch readiness', () => {
     expect((await aws.resolveCodex!(55))!.unavailable).toBeUndefined();
     expect(mocks.capability).toHaveBeenCalledWith('10');
     expect((await aws.resolveNative!(55))!.route.workerId).toBe('managed-55');
+  });
+  it('names the deployed image that failed the Codex check after a rollback, not the retained session\'s own (#200 review)', async () => {
+    // A session started on 11 (verified with Codex) is kept; the deployment rolled back to 10 (not verified).
+    mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000, imageVersion: '11' }));
+    mocks.worker.mockResolvedValue(worker({ workerId: 'managed-codex-55', imageVersion: '11' }));
+    mocks.capability.mockImplementation(async (version: string) => ({ codex: version === '11' }));
+    const codex = (await nativeAws({} as never).resolveCodex!(55))!;
+    expect(codex.route.imageVersion).toBe('11');
+    expect(codex.unavailable).toMatch(/does not support Codex yet/);
+    expect(codex.unavailableImage).toBe('10');
+    expect(mocks.capability).toHaveBeenCalledWith('10');
+    // Readiness reads the binding as dispatch resolves it, and names the image that was checked.
+    const binding = await nativeBindingOf(codex, 'codex');
+    expect(binding).toMatchObject({ unavailable: codex.unavailable, image: '10' });
+    const summary = codexUnsupportedCheck(binding.image).summary;
+    expect(summary).toContain('image (10) does not support Codex');
+    expect(summary).not.toContain('11');
   });
   it('refuses a worker message for a managed id it cannot route, Claude\'s or Codex\'s', async () => {
     mocks.session.mockResolvedValue(session());

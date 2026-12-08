@@ -114,7 +114,9 @@ export function nativeAws(store: Store, disabled?: () => Promise<boolean>) {
     // key, and no session is ever started for it.
     resolveCodex: managedCodex ? async (id: number): Promise<NativeLaunch> => {
       const launch = forLaunch(await managedCodex.route(id), managedCodex.imageVersion);
-      return (await managedCodex.available()) ? launch : { ...launch, unavailable: CODEX_IMAGE_UNSUPPORTED };
+      // The version the capability check judged (the deployed image), not a retained session's own.
+      const checked = managedCodex.imageVersion!;
+      return (await managedCodex.available(checked)) ? launch : { ...launch, unavailable: CODEX_IMAGE_UNSUPPORTED, unavailableImage: checked };
     } : undefined,
     managed,
     managedCodex,
