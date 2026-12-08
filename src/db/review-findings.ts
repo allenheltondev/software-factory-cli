@@ -39,6 +39,9 @@ export interface ReviewFinding {
   resolutionSha: string | null;
   resolutionRunId: string | null;
   threadResolvedAt: string | null;
+  /** Times in a row the resolve step did not find the thread on GitHub, and when it tries next. */
+  resolveMisses: number;
+  resolveRetryAt: string | null;
   settledAs: SettledAs | null;
   settledAt: string | null;
   settledIssue: number | null;
@@ -72,6 +75,8 @@ interface Row {
   resolution_sha: string | null;
   resolution_run_id: string | null;
   thread_resolved_at: string | null;
+  resolve_misses?: number;
+  resolve_retry_at?: string | null;
   settled_as?: SettledAs | null;
   settled_at?: string | null;
   settled_issue?: number | null;
@@ -105,6 +110,8 @@ const toFinding = (r: Row): ReviewFinding => ({
   resolutionSha: r.resolution_sha,
   resolutionRunId: r.resolution_run_id,
   threadResolvedAt: r.thread_resolved_at,
+  resolveMisses: r.resolve_misses ?? 0,
+  resolveRetryAt: r.resolve_retry_at ?? null,
   settledAs: r.settled_as ?? null,
   settledAt: r.settled_at ?? null,
   settledIssue: r.settled_issue ?? null,
@@ -187,8 +194,10 @@ export function openSuggestions(db: Db, repoId: number, prNumber: number, limit 
  * requests of `repoId` that are still open: what the resolve step of each poll
  * (src/publish/thread-resolve.ts) resolves. By pull request, oldest first, at most `perPr` of
  * each pull request and `limit` in all, so one pull request's stuck threads never crowd out another's.
+ * A thread waiting out its backoff (markThreadMissing) is left out before those caps apply, so
+ * waiting threads never crowd out a newer one.
  */
-export function verifiedUnresolvedThreads(db: Db, repoId: number, limit = 200, perPr = 20): ReviewFinding[] {
+export function verifiedUnresolvedThreads(db: Db, repoId: number, limit = 200, perPr = 20, now?: () => number): ReviewFinding[] {
   return (
     db
       .prepare(
@@ -196,10 +205,11 @@ export function verifiedUnresolvedThreads(db: Db, repoId: number, limit = 200, p
            SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.pr_number ORDER BY f.created_at, f.rowid) AS nth, f.rowid AS row_order
              FROM review_findings f JOIN revision_prs p ON p.repo_id = f.repo_id AND p.pr_number = f.pr_number
             WHERE f.repo_id = ? AND p.state = 'open' AND f.thread_key = f.finding_key AND f.status = 'verified'
-              AND f.comment_id IS NOT NULL AND f.thread_resolved_at IS NULL)
+              AND f.comment_id IS NOT NULL AND f.thread_resolved_at IS NULL
+              AND (f.resolve_retry_at IS NULL OR f.resolve_retry_at <= ?))
           WHERE nth <= ? ORDER BY pr_number, created_at, row_order LIMIT ?`,
       )
-      .all(repoId, perPr, limit) as unknown as Row[]
+      .all(repoId, iso(now), perPr, limit) as unknown as Row[]
   ).map(toFinding);
 }
 
@@ -360,6 +370,26 @@ export function markThreadResolved(db: Db, repoId: number, prNumber: number, thr
     prNumber,
     threadKey,
   );
+}
+
+/** The resolve step did not find this thread on GitHub: its next try is `waitMs` away; returns how many misses in a row. */
+export function markThreadMissing(db: Db, repoId: number, prNumber: number, threadKey: string, waitFor: (misses: number) => number, now?: () => number): number {
+  const row = db.prepare('SELECT resolve_misses AS n FROM review_findings WHERE repo_id = ? AND pr_number = ? AND finding_key = ?').get(repoId, prNumber, threadKey) as { n: number } | undefined;
+  const misses = (row?.n ?? 0) + 1;
+  const at = (now ?? Date.now)();
+  db.prepare('UPDATE review_findings SET resolve_misses = ?, resolve_retry_at = ? WHERE repo_id = ? AND pr_number = ? AND finding_key = ?').run(
+    misses,
+    new Date(at + waitFor(misses)).toISOString(),
+    repoId,
+    prNumber,
+    threadKey,
+  );
+  return misses;
+}
+
+/** The thread was found again: its backoff is forgotten. */
+export function clearThreadMissing(db: Db, repoId: number, prNumber: number, threadKey: string): void {
+  db.prepare('UPDATE review_findings SET resolve_misses = 0, resolve_retry_at = NULL WHERE repo_id = ? AND pr_number = ? AND finding_key = ? AND resolve_retry_at IS NOT NULL').run(repoId, prNumber, threadKey);
 }
 
 /** Which round of review a reviewer run is on its pull request: 1 for the first Updraft review, and so on. */

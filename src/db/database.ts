@@ -25,7 +25,7 @@ function loadSqlite(): typeof import('node:sqlite') {
   }
 }
 
-export const SCHEMA_VERSION = 23;
+export const SCHEMA_VERSION = 24;
 
 /** The schema version that records each publication's publisher (docs/github-app.md, "Publishing as a person"). */
 export const PUBLISHER_SCHEMA_VERSION = 23;
@@ -714,7 +714,20 @@ const MIGRATIONS: Record<number, Migration> = {
     const pubs = new Set((db.prepare('PRAGMA table_info(publications)').all() as { name: string }[]).map((c) => c.name));
     for (const [name, decl] of PUBLISHER_COLUMNS) if (!pubs.has(name)) db.exec(`ALTER TABLE publications ADD COLUMN ${name} ${decl}`);
   },
+  // The backoff of the resolve step (src/publish/thread-resolve.ts) for a verified thread that was
+  // not found among the pull request's threads: how often in a row, and when it is tried next, so
+  // that a restart or a single-event run keeps it. Each column only if missing.
+  24: (db) => {
+    const findings = new Set((db.prepare('PRAGMA table_info(review_findings)').all() as { name: string }[]).map((c) => c.name));
+    for (const [name, decl] of RESOLVE_RETRY_COLUMNS) if (!findings.has(name)) db.exec(`ALTER TABLE review_findings ADD COLUMN ${name} ${decl}`);
+  },
 };
+
+/** Migration 24's columns of review_findings. */
+const RESOLVE_RETRY_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['resolve_misses', 'INTEGER NOT NULL DEFAULT 0'],
+  ['resolve_retry_at', 'TEXT'],
+];
 
 /** Migration 23's columns of publications. */
 const PUBLISHER_COLUMNS: ReadonlyArray<readonly [string, string]> = [
