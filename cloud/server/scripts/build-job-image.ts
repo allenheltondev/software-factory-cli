@@ -45,11 +45,11 @@ import { GetParameterCommand, ParameterNotFound, PutParameterCommand } from '@aw
 import { createAdminClients } from './admin-clients.js';
 import { checkImageVersionIsolation } from './job-image-check.js';
 import { buildContext, IMAGE_DIR, NATIVE_BUILD_ENV, NATIVE_CODEX_VERSION, repoRoot } from './job-image-context.js';
-import { createImageCapabilities, recordCodexCapability } from '../src/native/image-policy.js';
+import { createImageCapabilities, recordCodexCapability, recordLoginsCapability } from '../src/native/image-policy.js';
 import { pruneImageVersions, pruneNativeImageVersions } from './job-image-prune.js';
 import { describeInputs, fingerprintOf, IMAGE_INPUTS, imageInputFiles, imageInputFingerprint, inputsFromDescription } from './job-image-inputs.js';
 import { checkNativeClaudeImage } from './native-claude-image-check.js';
-import { ensureCodexCapability } from './native-codex-capability.js';
+import { ensureCodexCapability, ensureLoginsCapability } from './native-codex-capability.js';
 import { zip } from './zip.js';
 
 const ARCHITECTURE = 'ARM_64';
@@ -136,6 +136,27 @@ async function main() {
       log: (line) => console.log(line),
       ...(process.env.GITHUB_STEP_SUMMARY ? { summary: (line: string) => appendFileSync(process.env.GITHUB_STEP_SUMMARY!, `${line}\n`) } : {}),
     }, version, NATIVE_CODEX_VERSION);
+    await ensureShared(version);
+  }
+
+  /**
+   * Codex on a subscription runs only on a session holding both logins
+   * (docs/shared-subscription-worker.md): recorded once that session starts on this version and
+   * serves each sign-in route on its own port. Like Codex's, a failure never fails the job.
+   */
+  async function ensureShared(version: string) {
+    await ensureLoginsCapability({
+      has: async (v) => {
+        if (!outputs.TableName) throw new Error('the stack has no TableName output');
+        const capabilities = await createImageCapabilities(outputs.TableName, clients.dynamo)(v);
+        // Both logins only on a version already verified with Codex.
+        return capabilities.logins || !capabilities.codex;
+      },
+      smoke: (v) => checkNativeClaudeImage(microvms, smokeImage(v), 'shared'),
+      record: (v) => recordLoginsCapability(clients.dynamo, outputs.TableName!, v),
+      log: (line) => console.log(line),
+      ...(process.env.GITHUB_STEP_SUMMARY ? { summary: (line: string) => appendFileSync(process.env.GITHUB_STEP_SUMMARY!, `${line}\n`) } : {}),
+    }, version);
   }
 
   function reportVersion(version: string) {

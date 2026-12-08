@@ -371,7 +371,16 @@ export interface Job {
   benchmarkAgent?: string;
   benchmarkWorkflow?: string;
   /** Opt-in persistent subscription worker; never dispatched to RunMicrovm. */
-  native?: { workerId: string; generation?: string; routingVersion?: number; notBefore?: number; retry?: boolean };
+  native?: {
+    workerId: string; generation?: string; routingVersion?: number; notBefore?: number; retry?: boolean;
+    /**
+     * The subscription logins the job runs on, on a shared session (docs/shared-subscription-worker.md):
+     * the broker never hands it those providers' keys. Absent: its worker's provider (provider.ts, jobLogins).
+     */
+    logins?: import('../native/provider.js').NativeProvider[];
+    /** With `logins` including Codex: the routing version of Codex's routing (its MODE row) this job was routed by. */
+    codexRoutingVersion?: number;
+  };
   jobId: string;
   /** sha256 hex of the job token; the token itself is only ever in the run-hook payload. */
   tokenHash: string;

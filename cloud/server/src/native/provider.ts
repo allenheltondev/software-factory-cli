@@ -1,7 +1,11 @@
 /**
- * The subscription CLI a managed session runs (#125): Claude Code on a Claude subscription, or
- * Codex on a ChatGPT plan. Each provider has its own session, worker, waiting jobs and console
- * page, so the two logins never share a VM and a Codex job never waits on a Claude sign-in.
+ * The subscription CLIs a managed session runs (#125): Claude Code on a Claude subscription, and
+ * Codex on a ChatGPT plan. One session per installation holds both logins, each under its own
+ * credential identity on the VM (docs/shared-subscription-worker.md): it is Claude's session
+ * record and worker (`CLAUDE_SESSION`, `managed-<id>`), with `logins` naming what it holds. Each
+ * provider keeps its own routing (its MODE row) and console card. A Codex-only session
+ * (`CODEX_SESSION`, `managed-codex-<id>`) is never started any more; one started before is left to
+ * end on its own, and only cleanup still reads it.
  *
  * Data compatibility: everything Claude stored before providers existed keeps its exact key
  * (`CLAUDE_SESSION`, `CLAUDE_WAIT#…`, `managed-<id>`, the `claude-wait` id salt, the shared
@@ -31,7 +35,7 @@ export interface ProviderKeys {
    * webhook's tagging permission already cover, and their ids never collide (another salt).
    */
   eventFolder: string;
-  /** The console page, under `/installations/<id>/`. */
+  /** The console page, under `/installations/<id>/`: one page for both logins. */
   consolePage: string;
   /** The worker's sign-in route on the private sign-in listener. */
   loginPath: '/claude-login' | '/codex-login';
@@ -45,12 +49,12 @@ const KEYS: Record<NativeProvider, ProviderKeys> = {
   claude: {
     provider: 'claude', name: 'Claude', account: 'Claude', apiKey: 'ANTHROPIC_API_KEY',
     sessionSk: 'CLAUDE_SESSION', waitPrefix: 'CLAUDE_WAIT#', waitSalt: 'claude-wait', eventFolder: 'claude-wait',
-    consolePage: 'claude', loginPath: '/claude-login', code: 'claude', logKey: 'claudeSession',
+    consolePage: 'subscriptions', loginPath: '/claude-login', code: 'claude', logKey: 'claudeSession',
   },
   codex: {
     provider: 'codex', name: 'Codex', account: 'ChatGPT', apiKey: 'CODEX_API_KEY',
     sessionSk: 'CODEX_SESSION', waitPrefix: 'CODEX_WAIT#', waitSalt: 'codex-wait', eventFolder: 'claude-wait',
-    consolePage: 'codex', loginPath: '/codex-login', code: 'codex', logKey: 'codexSession',
+    consolePage: 'subscriptions', loginPath: '/codex-login', code: 'codex', logKey: 'codexSession',
   },
 };
 
@@ -74,8 +78,21 @@ export const isManagedWorkerId = (workerId: unknown) => parseManagedWorkerId(wor
 /** The provider of a stored worker id or queue route: Codex only for a Codex managed worker. */
 export const providerOfWorker = (workerId: string | undefined): NativeProvider => parseManagedWorkerId(workerId)?.provider ?? 'claude';
 
+/** Logins in their fixed order, without repeats or unknown names. */
+export const orderLogins = (logins: readonly unknown[]): NativeProvider[] => NATIVE_PROVIDERS.filter((p) => logins.includes(p));
+
+/**
+ * The subscription logins a job runs on: the ones recorded for it, or, for a job recorded before a
+ * session could hold both, the provider of its worker. A job that is not a subscription job has none.
+ */
+export function jobLogins(native: { workerId: string; logins?: readonly NativeProvider[] } | undefined): NativeProvider[] {
+  if (!native) return [];
+  const recorded = native.logins ? orderLogins(native.logins) : [];
+  return recorded.length ? recorded : [providerOfWorker(native.workerId)];
+}
+
 /** What an owner is told when this deployment's worker image cannot run Codex yet (#125). */
-export const CODEX_UNAVAILABLE = "Connect ChatGPT is not available on this deployment's worker image yet. An operator needs to publish a subscription worker image verified with Codex.";
+export const CODEX_UNAVAILABLE = "Connect ChatGPT is not available on this deployment's worker image yet. An operator needs to publish a subscription worker image verified to hold both logins.";
 
 /** Why a Codex-routed delivery is not started while the deployed image cannot run Codex (#125). */
 export const CODEX_IMAGE_UNSUPPORTED = "This workflow runs Codex on the ChatGPT plan, and this deployment's subscription worker image does not support Codex yet. It is not run on an API key.";

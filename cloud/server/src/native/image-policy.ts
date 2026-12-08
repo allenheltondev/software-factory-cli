@@ -1,5 +1,5 @@
 import { ConditionalCheckFailedException, DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 /** Exact image approvals, never a version ordering. This control plane implements protocol 1. */
 export const WORKER_PROTOCOL = 'tenant-browser-1';
@@ -68,26 +68,41 @@ export function createImagePolicies(table: string, latest: string, db = DynamoDB
  * version without the record (every image built before Codex) runs Claude only.
  */
 export const imageCapabilityKey = (imageVersion: string) => ({ pk: `NATIVE_IMAGE#${imageVersion}`, sk: 'CAPABILITIES' });
-export interface ImageCapabilities { codex: boolean; codexVersion?: string }
+/**
+ * What an image version was verified to run: `codex`, a Codex-only session (#125); `logins`, a
+ * shared session holding both logins, each under its own credential identity
+ * (docs/shared-subscription-worker.md). Codex on a subscription runs only where `logins` is true.
+ */
+export interface ImageCapabilities { codex: boolean; codexVersion?: string; logins: boolean }
 
 export function createImageCapabilities(table: string, db = DynamoDBDocumentClient.from(new DynamoDBClient({})), options: { now?: () => number; cacheMs?: number } = {}) {
   const now = options.now ?? Date.now;
   const cacheMs = options.cacheMs ?? 60_000;
-  // Only a positive answer is cached: a capability is never taken back, and a missing one is
+  // Only a complete answer is cached: a capability is never taken back, and a missing one is
   // looked up again, so a freshly verified image is offered within a minute.
   const known = new Map<string, { at: number; value: ImageCapabilities }>();
   return async (imageVersion: string): Promise<ImageCapabilities> => {
     const hit = known.get(imageVersion);
     if (hit && now() - hit.at < cacheMs) return hit.value;
-    if (!table || !/^[\w.-]{1,64}$/.test(imageVersion)) return { codex: false };
+    if (!table || !/^[\w.-]{1,64}$/.test(imageVersion)) return { codex: false, logins: false };
     const { Item } = await db.send(new GetCommand({ TableName: table, Key: imageCapabilityKey(imageVersion), ConsistentRead: true }));
-    const value: ImageCapabilities = Item?.imageVersion === imageVersion && Item.codex === true
-      ? { codex: true, ...(typeof Item.codexVersion === 'string' ? { codexVersion: Item.codexVersion } : {}) } : { codex: false };
-    if (value.codex) known.set(imageVersion, { at: now(), value });
+    const own = Item?.imageVersion === imageVersion;
+    const value: ImageCapabilities = own && Item.codex === true
+      ? { codex: true, ...(typeof Item.codexVersion === 'string' ? { codexVersion: Item.codexVersion } : {}), logins: Item.logins === true } : { codex: false, logins: false };
+    if (value.codex && value.logins) known.set(imageVersion, { at: now(), value });
     return value;
   };
 }
 export type ImageCapabilityReader = ReturnType<typeof createImageCapabilities>;
+
+/** Records that a verified image version runs both logins in one session. Idempotent; needs Codex recorded first. */
+export async function recordLoginsCapability(db: DynamoDBDocumentClient, table: string, imageVersion: string, at = new Date()) {
+  if (!/^[\w.-]{1,64}$/.test(imageVersion)) throw new Error('Invalid image capability');
+  await db.send(new UpdateCommand({ TableName: table, Key: imageCapabilityKey(imageVersion),
+    UpdateExpression: 'SET logins = :yes, loginsRecordedAt = :at',
+    ConditionExpression: 'imageVersion = :version AND codex = :yes',
+    ExpressionAttributeValues: { ':yes': true, ':at': at.toISOString(), ':version': imageVersion } }));
+}
 
 /** Records that a verified image version runs Codex. Idempotent; never removes anything. */
 export async function recordCodexCapability(db: DynamoDBDocumentClient, table: string, imageVersion: string, codexVersion: string, at = new Date()) {

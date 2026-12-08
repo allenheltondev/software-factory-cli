@@ -204,7 +204,7 @@ export function createWorkflowReconciler(deps: WorkflowReconcilerDeps) {
           : `The job waited ${Math.round(SIGN_IN_LIMIT_MS / 3_600_000)} hours for a Claude subscription sign-in that did not happen.`,
         codex
           ? 'Sign in with ChatGPT on the Codex page of this installation, then apply the label again on GitHub.'
-          : 'Sign in on the Claude page of this installation, then apply the label again on GitHub.',
+          : 'Sign in on the Subscriptions page of this installation, then apply the label again on GitHub.',
         `sign-in-expired:${w.lastJobId ?? w.waitingSince}`,
       );
     }

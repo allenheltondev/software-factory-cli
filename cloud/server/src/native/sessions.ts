@@ -24,6 +24,12 @@ export interface ManagedSession {
    */
   retirementReason?: RetirementReason;
   admissionRequired?: boolean;
+  /**
+   * The logins this session's VM holds (docs/shared-subscription-worker.md): `['claude','codex']`
+   * on a shared session. Absent: Claude only (every session requested before), or Codex only on
+   * a `CODEX_SESSION` record.
+   */
+  logins?: NativeProvider[];
 }
 
 export interface WaitingClaudeJob {
@@ -40,6 +46,8 @@ export interface WaitingClaudeJob {
   noticeAt?: number;
   /** A Codex session's wait (#125); absent on Claude's, and on every record written before it. */
   provider?: 'codex';
+  /** A wait on a shared session: the logins the job runs on. Absent: the wait's provider. */
+  logins?: NativeProvider[];
 }
 
 export { managedWorkerId };
@@ -71,8 +79,8 @@ export function createManagedSessions(table: string, db = DynamoDBDocumentClient
   return {
     provider,
     session: (id: number) => read<ManagedSession>(sessionKey(id)),
-    async requestSession(id: number, previous: ManagedSession | undefined, imageVersion: string, now = Date.now()) {
-      const session: ManagedSession = { generation: randomUUID(), imageVersion, requestedAt: now, startupDeadline: now + STARTUP_MS, admissionRequired: true };
+    async requestSession(id: number, previous: ManagedSession | undefined, imageVersion: string, now = Date.now(), logins?: NativeProvider[]) {
+      const session: ManagedSession = { generation: randomUUID(), imageVersion, requestedAt: now, startupDeadline: now + STARTUP_MS, admissionRequired: true, ...(logins ? { logins } : {}) };
       const won = await putIf({ TableName: table, Item: { ...sessionKey(id), ...session },
         ConditionExpression: previous ? 'generation = :g' : 'attribute_not_exists(pk)',
         ...(previous ? { ExpressionAttributeValues: { ':g': previous.generation } } : {}) });
@@ -154,10 +162,10 @@ export function createManagedSessions(table: string, db = DynamoDBDocumentClient
       } while (cursor && ++pages < 10 && found.length < 25);
       return found.slice(0, 25);
     },
-    async park(request: WaitingClaudeJob['request'], eventKey: string, now = Date.now(), subject?: WaitingClaudeJob['subject']) {
+    async park(request: WaitingClaudeJob['request'], eventKey: string, now = Date.now(), subject?: WaitingClaudeJob['subject'], logins?: NativeProvider[]) {
       const id = waitingId(request.installationId, request.deliveryId, provider);
       const expiresAt = now + 24 * 60 * 60_000;
-      const item: WaitingClaudeJob = { id, request, eventKey, expiresAt, status: 'waiting', ...(subject ? { subject } : {}), ...(provider === 'codex' ? { provider } : {}) };
+      const item: WaitingClaudeJob = { id, request, eventKey, expiresAt, status: 'waiting', ...(subject ? { subject } : {}), ...(provider === 'codex' ? { provider } : {}), ...(logins ? { logins } : {}) };
       const created = await putIf({ TableName: table, Item: { ...waitKey(request.installationId, id), ...item, ttl: Math.ceil(expiresAt / 1000) },
         ConditionExpression: 'attribute_not_exists(pk)' });
       return { id, created };

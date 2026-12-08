@@ -8,12 +8,25 @@ import type { Job, Store } from '../store/store.js';
 import { effectiveRegistryHosts } from './registries.js';
 import { nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from './route.js';
 import type { AuthState, NativeStore, Worker } from './store.js';
+import { jobLogins, NATIVE_PROVIDERS, providerOfWorker, type NativeProvider } from './provider.js';
 
 export const WORKER_LEASE_MS = 60_000;
 const COMPLETE_ATTEMPTS = 3;
 const HANDLE_ATTEMPTS = 4;
 const RETRY = Symbol('retry');
 const AUTH = new Set(['connected', 'auth-required', 'expired', 'unavailable']);
+type LoginStates = Partial<Record<NativeProvider, AuthState>>;
+/**
+ * A shared session's per-login states (docs/shared-subscription-worker.md): only known logins,
+ * each from the fixed set, at least one; anything else refuses the message. Absent: undefined.
+ */
+function parseLogins(value: unknown): LoginStates | undefined | null {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (!entries.length || entries.some(([login, state]) => !(NATIVE_PROVIDERS as readonly string[]).includes(login) || !AUTH.has(String(state)))) return null;
+  return Object.fromEntries(entries) as LoginStates;
+}
 export interface NativeControlDeps {
   store: Store;
   workers: NativeStore;
@@ -180,10 +193,14 @@ export function createNativeControl(d: NativeControlDeps) {
     const secret = await d.secret();
     if (secret.length < 32 || !timingSafeEqual(Buffer.from(hashToken(secret), 'hex'), Buffer.from(hashToken(p.token), 'hex'))) return refused;
     // Only these scalar fields are persisted. Raw CLI output and arbitrary metadata are rejected.
-    if (Object.keys(p).some((k) => !['action', 'op', 'workerId', 'token', 'session', 'microvmId', 'auth', 'imageVersion', 'workerVersion', 'jobId'].includes(k))) return refused;
+    if (Object.keys(p).some((k) => !['action', 'op', 'workerId', 'token', 'session', 'microvmId', 'auth', 'logins', 'imageVersion', 'workerVersion', 'jobId'].includes(k))) return refused;
+    const logins = parseLogins(p.logins);
+    // Only the installation's own managed worker (`managed-<id>`) can hold both logins, and its
+    // `auth` is always its first one's (Claude's).
+    if (logins === null || (logins && (providerOfWorker(r.workerId) !== 'claude' || logins.claude !== p.auth))) return refused;
     if (p.op === 'status') {
       const w = await d.workers.get(r.installationId, r.workerId);
-      return { ok: true, worker: w ? { workerId: w.workerId, installationId: w.installationId, auth: w.auth, heartbeatAt: w.heartbeatAt,
+      return { ok: true, worker: w ? { workerId: w.workerId, installationId: w.installationId, auth: w.auth, ...(w.logins ? { logins: w.logins } : {}), heartbeatAt: w.heartbeatAt,
         busy: !!(w.active || w.settling), jobId: (w.active ?? w.settling)?.jobId, fenced: !!w.fenced, imageVersion: w.imageVersion, workerVersion: w.workerVersion } : null };
     }
     if (p.op === 'cancel') {
@@ -200,20 +217,24 @@ export function createNativeControl(d: NativeControlDeps) {
     // request) is answered from the state that won, read again, rather than refused: the
     // dispatcher stops for good on any refusal, which would strand a healthy session (#144).
     for (let attempt = 0; attempt < HANDLE_ATTEMPTS; attempt++) {
-      const result = await step(p as typeof p & { session: string; workerVersion: string }, r, secret);
+      const result = await step(p as typeof p & { session: string; workerVersion: string }, r, secret, logins);
       if (result !== RETRY) return result;
     }
     log({ nativeWorker: 'refuse', installationId: r.installationId, op: String(p.op), reason: 'write_contention' });
     return refused;
   }
-  async function step(p: Record<string, unknown> & { session: string; workerVersion: string }, r: NativeRoute, secret: string): Promise<Record<string, unknown> | typeof RETRY> {
+  async function step(p: Record<string, unknown> & { session: string; workerVersion: string }, r: NativeRoute, secret: string, logins?: LoginStates): Promise<Record<string, unknown> | typeof RETRY> {
+    // Each login's state: a shared worker reports them all; an older one only its provider's, as `auth`.
+    const states: LoginStates = logins ?? { [providerOfWorker(r.workerId)]: p.auth as AuthState };
+    const connected = (job: Job) => jobLogins(job.native).every((login) => states[login] === 'connected');
+    const reported = logins ? { logins } : {};
     let w: Worker | null = await d.workers.get(r.installationId, r.workerId);
     if (w && (w.session !== p.session || w.microvmId !== p.microvmId || w.fenced || (w.active && w.active.until <= now()))) {
       if (!await fence(w)) return refused;
       const old = (await d.workers.get(r.installationId, r.workerId))!;
       if (!old.fenced || old.session !== w.session) return refused;
       const replacement: Worker = { version: old.version + 1, installationId: r.installationId, workerId: r.workerId, session: p.session, microvmId: r.microvmId,
-        imageVersion: r.imageVersion, workerVersion: p.workerVersion, auth: p.auth as AuthState, heartbeatAt: now() };
+        imageVersion: r.imageVersion, workerVersion: p.workerVersion, auth: p.auth as AuthState, ...reported, heartbeatAt: now() };
       // A terminated session can never register itself again, even after losing its response.
       if (old.session === p.session || old.microvmId === p.microvmId || isTerminated(await d.microvmState(r.microvmId)) || !await d.workers.put(replacement, old.version)) return refused;
       w = replacement;
@@ -221,7 +242,7 @@ export function createNativeControl(d: NativeControlDeps) {
     if (!w) {
       if (p.op !== 'register' || isTerminated(await d.microvmState(r.microvmId))) return refused;
       const registered: Worker = { version: 1, installationId: r.installationId, workerId: r.workerId, session: p.session, microvmId: r.microvmId,
-        imageVersion: r.imageVersion, workerVersion: p.workerVersion, auth: p.auth as AuthState, heartbeatAt: now() };
+        imageVersion: r.imageVersion, workerVersion: p.workerVersion, auth: p.auth as AuthState, ...reported, heartbeatAt: now() };
       if (!await d.workers.put(registered, null)) return refused;
       w = registered;
     }
@@ -258,21 +279,26 @@ export function createNativeControl(d: NativeControlDeps) {
       }
       if (p.op === 'poll' || p.op === 'register') return refused;
       const job = await d.store.getJob(w.active.jobId);
-      const cancel = disabled || !job || job.stopRequestedAt !== undefined || job.expiresAt <= now() || p.auth !== 'connected';
+      // Only a login this job runs on ends it: Codex signing out never cancels a Claude job.
+      const lost = job ? jobLogins(job.native).find((login) => states[login] !== 'connected') : undefined;
+      const cancel = disabled || !job || job.stopRequestedAt !== undefined || job.expiresAt <= now() || lost !== undefined;
       // The worker stops for good on a cancel, so each one says why.
       if (cancel) log({ nativeWorker: 'cancel', installationId: r.installationId, jobId: w.active.jobId,
-        reason: disabled ? 'disabled' : !job ? 'job_missing' : job.stopRequestedAt !== undefined ? 'stop_requested' : job.expiresAt <= now() ? 'job_expired' : 'auth_' + String(p.auth) });
-      if (!await save(w, { heartbeatAt: now(), auth: p.auth as AuthState,
+        reason: disabled ? 'disabled' : !job ? 'job_missing' : job.stopRequestedAt !== undefined ? 'stop_requested' : job.expiresAt <= now() ? 'job_expired'
+          : logins ? `auth_${lost}_${String(states[lost!])}` : 'auth_' + String(p.auth) });
+      if (!await save(w, { heartbeatAt: now(), auth: p.auth as AuthState, ...reported,
         active: { ...w.active, until: cancel ? w.active.until : Math.min(job?.expiresAt ?? now(), now() + WORKER_LEASE_MS) } })) return RETRY;
       return { ok: true, busy: true, cancel };
     }
-    if (!await save(w, { heartbeatAt: now(), auth: p.auth as AuthState })) return RETRY;
-    w = { ...w, version: w.version + 1 };
-    if (p.op !== 'poll' || disabled || access === 'image-draining' || p.auth !== 'connected') return { ok: true, busy: false };
+    if (!await save(w, { heartbeatAt: now(), auth: p.auth as AuthState, ...reported })) return RETRY;
+    w = { ...w, version: w.version + 1, ...reported };
+    if (p.op !== 'poll' || disabled || access === 'image-draining' || !Object.values(states).includes('connected')) return { ok: true, busy: false };
     for (const id of await d.workers.queued(r.installationId, r.workerId)) {
       let job = await d.store.getJob(id);
       if (!job || job.status === 'finished' || job.stopRequestedAt !== undefined || job.expiresAt <= now()) { await d.workers.dequeue(r.installationId, r.workerId, id); continue; }
       if (await workflowIsPaused(d.store, job)) continue;
+      // A job waits for every login it runs on; another job in the queue may run meanwhile.
+      if (!connected(job)) continue;
       if (job.native?.workerId === r.workerId && job.native.generation && r.generation && job.native.generation !== r.generation && !job.microvmId && !job.startedAt) {
         const tokenHash = hashToken(nativeJobToken(secret, job.jobId));
         if (!await d.workers.rebindQueued?.(job, r, tokenHash)) continue;
@@ -295,7 +321,8 @@ export function createNativeControl(d: NativeControlDeps) {
       if (!await d.workers.assign(job, w, now(), Math.min(job.expiresAt, now() + WORKER_LEASE_MS), policy)) return RETRY;
       // Assignment is durable before it is handed out. A lost response fences this VM on expiry;
       // it never hands the task out a second time or falls back to BYOK.
-      return { ok: true, busy: true, egress, request: { microvmId: r.microvmId, payload: runHookPayload(d.settings, {
+      // A shared worker is told which of its logins this job runs on (cloud.mjs, assignmentLogins).
+      return { ok: true, busy: true, egress, ...(logins ? { logins: jobLogins(job.native) } : {}), request: { microvmId: r.microvmId, payload: runHookPayload(d.settings, {
         jobId: id, token, deliveryId: job.deliveryId, launchedAt: Date.parse(job.createdAt), eventName: job.eventName,
         notBefore: job.native.notBefore, retry: job.native.retry }) } };
     }

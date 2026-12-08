@@ -12,7 +12,7 @@ import { createKillSwitch, KILL_SWITCH_PARAMETER } from './jobs/kill-switch.js';
 import { throttleCommentPermissions, throttledComment, installationPage } from './jobs/quotas.js';
 import { createDynamoStore } from './store/dynamo.js';
 import { nativeAws } from './native/aws.js';
-import { parseManagedWorkerId } from './native/provider.js';
+import { parseManagedWorkerId, type NativeProvider } from './native/provider.js';
 
 /**
  * The job broker's Lambda entry point (dist/broker.mjs, BrokerFunction). Invoked directly
@@ -81,21 +81,28 @@ export async function handler(event: unknown) {
   try {
     if (event && typeof event === 'object' && (event as { action?: unknown }).action === 'worker') {
       const result = await native.handle(event);
-      const message = event as { workerId?: string; auth?: string; op?: string };
+      const message = event as { workerId?: string; auth?: string; op?: string; logins?: Record<string, unknown> };
       // A managed worker's id names its installation and provider (`managed-<id>`, `managed-codex-<id>`).
       const managedWorker = parseManagedWorkerId(message.workerId);
       const id = managedWorker?.installationId ?? NaN;
       const provider = managedWorker?.provider ?? 'claude';
-      const sessions = nativeWorker.managedOf(provider)?.sessions;
-      if (result.ok === true && message.op === 'poll' && message.auth === 'connected' && Number.isSafeInteger(id) &&
-          sessions && process.env.CLAUDE_WEBHOOK_PARAMETER) {
-        try {
-          if (!(await sessions.pending(id)).length) return result;
-          const name = (await ssm.send(new GetParameterCommand({ Name: process.env.CLAUDE_WEBHOOK_PARAMETER }))).Parameter?.Value;
-          // Claude's resume payload is unchanged; only Codex's names its provider.
-          if (name) await webhook.send(new InvokeCommand({ FunctionName: name, InvocationType: 'Event',
-            Payload: Buffer.from(JSON.stringify({ action: 'resumeClaude', installationId: id, ...(provider === 'codex' ? { provider } : {}) })) }));
-        } catch { console.error('Could not schedule a waiting subscription job; the next worker poll retries'); }
+      // A shared worker reports each login: its waits may be for either, and launch judges each
+      // job's own logins again. Codex waits parked on a Codex-only session before move here too.
+      const connected = (login: NativeProvider) => message.logins ? message.logins[login] === 'connected' : login === provider && message.auth === 'connected';
+      const waits: NativeProvider[] = provider === 'codex' ? (connected('codex') ? ['codex'] : [])
+        : [...(connected('claude') || connected('codex') ? ['claude' as const] : []), ...(connected('codex') ? ['codex' as const] : [])];
+      if (result.ok === true && message.op === 'poll' && waits.length && Number.isSafeInteger(id) && process.env.CLAUDE_WEBHOOK_PARAMETER) {
+        for (const wait of waits) {
+          const sessions = nativeWorker.managedOf(wait)?.sessions;
+          if (!sessions) continue;
+          try {
+            if (!(await sessions.pending(id)).length) continue;
+            const name = (await ssm.send(new GetParameterCommand({ Name: process.env.CLAUDE_WEBHOOK_PARAMETER }))).Parameter?.Value;
+            // Claude's resume payload is unchanged; only Codex's names its provider.
+            if (name) await webhook.send(new InvokeCommand({ FunctionName: name, InvocationType: 'Event',
+              Payload: Buffer.from(JSON.stringify({ action: 'resumeClaude', installationId: id, ...(wait === 'codex' ? { provider: wait } : {}) })) }));
+          } catch { console.error('Could not schedule a waiting subscription job; the next worker poll retries'); }
+        }
       }
       return result;
     }

@@ -5,7 +5,7 @@ import type { Store, Tenant } from '../store/store.js';
 import { routeWorkerVersion } from './readiness.js';
 import { legacyNativeTriggers, sameNativeTrigger, type NativeRoute, type NativeTrigger } from './route.js';
 import type { ClaudeSessions } from './sessions.js';
-import type { NativeHold, NativeModeStore, NativeStore } from './store.js';
+import { loginState, type NativeHold, type NativeModeStore, type NativeStore, type Worker } from './store.js';
 import { CODEX_UNAVAILABLE, providerKeys, type NativeProvider } from './provider.js';
 
 /** Per-installation UI state. Claude's native credentials never enter the application. */
@@ -26,6 +26,8 @@ export function createNativeSettingsService(d: {
     /** Whether the deployed image can run this provider (Codex: verified with Codex, #125). Absent: it can. */
     available?(): Promise<boolean>;
     sessions: Pick<ClaudeSessions, 'get'> & Partial<Pick<ClaudeSessions, 'pending' | 'session'>>;
+    /** Whether the installation's live session holds this page's login (a Claude-only one from before does not). */
+    holds?(id: number, login: NativeProvider): Promise<boolean>;
     grant(route: NativeRoute): (() => Promise<{ url: string; token: string; port: number; expiresAt?: string }>) | undefined;
   };
   mode: NativeModeStore;
@@ -44,6 +46,12 @@ export function createNativeSettingsService(d: {
   otherTriggers?(installationId: number): Promise<NativeHold>;
   /** Claude's page only: whether Connect ChatGPT can be offered on this deployment (#125). */
   codexAvailable?(): Promise<boolean>;
+  /**
+   * The worker id whose MODE row holds this page's routing. Absent: the route's own worker. Codex
+   * on the shared session (docs/shared-subscription-worker.md) keeps its routing where it was,
+   * under `managed-codex-<id>`, while its login, session and worker are the shared `managed-<id>`.
+   */
+  modeWorkerId?(installationId: number): string;
 }) {
   const now = d.now ?? Date.now;
   const provider = d.provider ?? 'claude';
@@ -53,6 +61,9 @@ export function createNativeSettingsService(d: {
   const replacementState = (vm: string | null | undefined) =>
     vm === null || vm === 'TERMINATED' ? 'stopped' as const : vm === 'TERMINATING' ? 'stopping' as const : 'required' as const;
   const route = (id: number) => d.route?.installationId === id ? Promise.resolve(d.route) : d.managed?.route(id);
+  const modeId = (r: NativeRoute) => r !== d.route && d.modeWorkerId ? d.modeWorkerId(r.installationId) : r.workerId;
+  /** This page's login on the worker: on a shared worker each login has its own state. */
+  const auth = (w: Worker) => loginState(w, provider);
   /** Published triggers whose workflows need this provider's key; `shared`: some also need the other's. */
   async function availableTriggers(tenant?: Tenant): Promise<(NativeTrigger & { shared: boolean })[]> {
     if (!d.store || tenant?.activeConfigVersion === undefined) return [];
@@ -116,7 +127,7 @@ export function createNativeSettingsService(d: {
         owner: membership?.summary?.role === 'owner' && membership?.tenant?.status === 'active' };
     }
     const [mode, worker, available] = await Promise.all([
-      d.mode.snapshot(r.installationId, r.workerId),
+      d.mode.snapshot(r.installationId, modeId(r)),
       d.workers.get(r.installationId, r.workerId),
       triggerChoices(membership?.tenant),
     ]);
@@ -128,8 +139,12 @@ export function createNativeSettingsService(d: {
     ]);
     const upgrade = imageUpdate?.optional ? undefined : imageUpdate;
     const lifecycle = await managed?.lifecycle?.(installationId, r.generation);
-    const recovering = lifecycle?.startupFailed || lifecycle?.retiring || !upgrade && managed && worker?.microvmId === r.microvmId && (worker.fenced || worker.auth === 'expired' || stale);
-    const awaitingWorker = !upgrade && !recovering && managed && session && (!worker || worker.microvmId !== r.microvmId || worker.auth === 'unavailable');
+    // A live session that does not hold this login (Claude-only, from before): the next one will.
+    const holdsLogin = managed?.holds && session && !session.retiring ? await managed.holds(installationId, provider) : true;
+    // An expired login is signed in again in place (review decision 3); only a lost or fenced
+    // worker needs a new environment.
+    const recovering = lifecycle?.startupFailed || lifecycle?.retiring || !upgrade && managed && worker?.microvmId === r.microvmId && (worker.fenced || stale);
+    const awaitingWorker = !upgrade && !recovering && holdsLogin && managed && session && (!worker || worker.microvmId !== r.microvmId || auth(worker) === 'unavailable');
     const vm = recovering || awaitingWorker ? await managed?.vmState?.(installationId) : undefined;
     const preparing = lifecycle?.preparing ?? Boolean(awaitingWorker && (!session.microvmId || (vm !== null && vm !== 'TERMINATED' && vm !== 'TERMINATING')));
     const recovery = recovering ? { state: lifecycle?.startupFailed && !lifecycle.retiring ? 'required' as const : lifecycle?.retiring && vm !== null && vm !== 'TERMINATED' ? 'stopping' as const : replacementState(vm) } : undefined;
@@ -147,6 +162,8 @@ export function createNativeSettingsService(d: {
       ...(lifecycle?.expiresAt && !lifecycle.retired ? { sessionExpiresAt: lifecycle.expiresAt } : !lifecycle?.retired && session?.microvmId === r.microvmId ? { sessionExpiresAt: new Date(session.requestedAt + 8 * 60 * 60_000).toISOString() } : {}),
       ...(upgrade ? { upgrade, upgradeBlocked: Boolean(worker?.active || worker?.settling) } : {}),
       ...(pending?.[0] ? { pendingRequest: pending[0].id } : {}),
+      // The live session holds Claude only: this login needs the next session, which holds both.
+      ...(!holdsLogin ? { sessionHoldsLogin: false, restartBlocked: Boolean(worker?.active || worker?.settling || queued.length > 0) } : {}),
       // Restarting and signing in are owner actions; members see the state, not the buttons.
       owner: membership?.summary?.role === 'owner' && membership?.tenant?.status === 'active',
       configured: true,
@@ -165,7 +182,7 @@ export function createNativeSettingsService(d: {
       repository: r.repository,
       labels: r.labels,
       worker: worker ? {
-        status: stale ? 'offline' : worker.auth,
+        status: stale ? 'offline' : !holdsLogin ? 'unavailable' : auth(worker),
         online: !stale,
         busy: !!(worker.active || worker.settling || queued.length > 0),
         lastHeartbeatAt: new Date(worker.heartbeatAt).toISOString(),
@@ -188,7 +205,7 @@ export function createNativeSettingsService(d: {
       const image = await d.managed?.imagePolicy?.(r.imageVersion);
       if (image && imageDecision(image, routeWorkerVersion(r, worker)) !== 'approved') throw new FlowError('invalid_settings', 409, `${name} image requires an update: ${image.reason}`);
       if (!worker || worker.microvmId !== r.microvmId || worker.imageVersion !== r.imageVersion || worker.fenced ||
-          worker.active || worker.settling || now() - worker.heartbeatAt > 60_000 || !['auth-required', 'expired'].includes(worker.auth)) {
+          (provider === 'claude' && (worker.active || worker.settling)) || now() - worker.heartbeatAt > 60_000 || !['auth-required', 'expired'].includes(auth(worker))) {
         throw new FlowError('invalid_settings', 409, 'Wait for the worker to be online and ready for sign-in');
       }
       return { ...await grant(), generation: r.generation ?? r.microvmId };
@@ -235,7 +252,9 @@ export function createNativeSettingsService(d: {
       const previous = await d.workers.get(r.installationId, r.workerId);
       const upgrade = await upgradeOf(r, routeWorkerVersion(r, previous));
       const lifecycle = await d.managed.lifecycle?.(installationId, session?.generation);
-      if (!upgrade && !lifecycle?.startupFailed && !lifecycle?.retiring && (!previous || previous.microvmId !== r.microvmId || (!previous.fenced && previous.auth !== 'expired' && now() - previous.heartbeatAt <= 60_000))) {
+      // Restarting to add this login: a live session that does not hold it (only when idle: retire refuses otherwise).
+      const addsLogin = !!session && !session.retiring && !!d.managed.holds && !await d.managed.holds(installationId, provider);
+      if (!addsLogin && !upgrade && !lifecycle?.startupFailed && !lifecycle?.retiring && (!previous || previous.microvmId !== r.microvmId || (!previous.fenced && auth(previous) !== 'expired' && now() - previous.heartbeatAt <= 60_000))) {
         throw new FlowError('invalid_settings', 409, `The ${name} worker is already up to date and healthy`);
       }
       if (d.managed.retire && session) {
@@ -279,7 +298,7 @@ export function createNativeSettingsService(d: {
         throw new FlowError('invalid_settings', 409, `No ${name} subscription worker is provisioned for this installation`);
       }
       // Read the dispatch revision first: any enqueue after this invalidates the commit.
-      const mode = await d.mode.snapshot(r.installationId, r.workerId);
+      const mode = await d.mode.snapshot(r.installationId, modeId(r));
       const unique = (list: NativeTrigger[]) => list.filter((item, index) => list.findIndex((trigger) => sameNativeTrigger(trigger, item)) === index);
       const firstChoice = provider === 'claude' && enabled && !selection && !everyWorkflow && !mode.all && mode.triggers === undefined && legacyNativeTriggers(r).length === 0;
       const all = everyWorkflow ? true : selection ? false : mode.all === true || firstChoice;
@@ -314,17 +333,20 @@ export function createNativeSettingsService(d: {
           throw new FlowError('invalid_settings', 409, `${clash.map((t) => `${t.repository} · ${t.label}`).join(', ')} ${clash.length > 1 ? 'are' : 'is'} also chosen on the ${other} page. Clear ${clash.length > 1 ? 'them' : 'it'} there or here, then turn this subscription on.`);
         }
       }
-      const worker = await d.workers.get(r.installationId, r.workerId);
+      // The worker beside the routing row: the change commits only if it is unchanged and idle. A
+      // shared session's Codex routing sits beside a Codex-only worker from before (or none); work
+      // routed by it is fenced by its routing version instead (store/dynamo.ts, putJob).
+      const worker = await d.workers.get(r.installationId, modeId(r));
       if (worker?.active || worker?.settling) {
         throw new FlowError('invalid_settings', 409, 'Wait for the current subscription job to finish before changing authentication mode');
       }
-      if ((!enabled || selection !== undefined || everyWorkflow !== undefined) && (await d.workers.queued(r.installationId, r.workerId)).length > 0) {
+      if ((!enabled || selection !== undefined || everyWorkflow !== undefined) && (await d.workers.queued(r.installationId, modeId(r))).length > 0) {
         throw new FlowError('invalid_settings', 409, 'Wait for queued subscription jobs to finish or expire before changing routing');
       }
       if (enabled && r === d.route && (!worker || worker.fenced || worker.auth !== 'connected' || now() - worker.heartbeatAt > 60_000)) {
         throw new FlowError('invalid_settings', 409, `Sign in directly to ${name} on the worker and ensure it is connected before enabling subscription jobs`);
       }
-      if (!await d.mode.setEnabled(r.installationId, r.workerId, enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(all ? { all: true, excluded } : triggers ? { triggers } : {}) })) {
+      if (!await d.mode.setEnabled(r.installationId, modeId(r), enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(all ? { all: true, excluded } : triggers ? { triggers } : {}) })) {
         throw new FlowError('invalid_settings', 409, 'Worker or queued jobs changed; refresh the status and try again');
       }
       return view(caller, installationId);

@@ -20,8 +20,12 @@ interface SmokeImage {
  * hook and starts, serves its private `/codex-login` route and refuses Claude's. The socket is
  * closed as soon as it opens, before the worker checks a login or asks OpenAI for a device code.
  */
-export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image: SmokeImage, provider: 'claude' | 'codex' = 'claude') {
-  const label = provider === 'codex' ? 'Codex' : 'Claude';
+/**
+ * `provider: 'shared'` (docs/shared-subscription-worker.md): the same image started as a session
+ * holding both logins. Each sign-in route answers only on its own port, through its own grant.
+ */
+export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image: SmokeImage, provider: 'claude' | 'codex' | 'shared' = 'claude') {
+  const label = provider === 'codex' ? 'Codex' : provider === 'shared' ? 'Shared subscription' : 'Claude';
   if (!image.brokerFunctionName) throw new Error('the stack has no BrokerFunctionName output');
   const connectors = `arn:${image.imageArn.split(':')[1]}:lambda:${image.region}:aws:network-connector:aws-network-connector:`;
   const vm = await client.send(new RunMicrovmCommand({
@@ -34,7 +38,7 @@ export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image
         region: image.region, brokerFunctionName: image.brokerFunctionName,
         workerId: 'signed-out-smoke', workerVersion: 'smoke', imageVersion: image.version,
         controlToken: randomBytes(32).toString('base64url'),
-        ...(provider === 'codex' ? { provider } : {}),
+        ...(provider === 'codex' ? { provider } : provider === 'shared' ? { logins: ['claude', 'codex'] } : {}),
       },
     }),
   }));
@@ -61,11 +65,15 @@ export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image
     }
     // Each CLI's sign-in listener has its own port (Claude 8081, Codex 8082), run as its own identity.
     const port = provider === 'codex' ? 8082 : 8081;
-    const grant = await client.send(new CreateMicrovmAuthTokenCommand({
-      microvmIdentifier: id, expirationInMinutes: 5, allowedPorts: [{ port }],
-    }), { abortSignal: signal });
-    const token = grant.authToken?.['X-aws-proxy-auth'];
-    if (!token) throw new Error('AWS returned no browser grant');
+    const grantFor = async (allowed: number) => {
+      const grant = await client.send(new CreateMicrovmAuthTokenCommand({
+        microvmIdentifier: id, expirationInMinutes: 5, allowedPorts: [{ port: allowed }],
+      }), { abortSignal: signal });
+      const granted = grant.authToken?.['X-aws-proxy-auth'];
+      if (!granted) throw new Error('AWS returned no browser grant');
+      return granted;
+    };
+    const token = await grantFor(port);
     const hook = await fetch(new URL('/aws/lambda-microvms/runtime/v1/run', endpoint), {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
       headers: { 'X-aws-proxy-auth': token, 'X-aws-proxy-port': '9000', 'Content-Type': 'application/json' },
@@ -76,6 +84,13 @@ export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image
     if (provider === 'codex') {
       if (!await routeOpens(endpoint, token, '/codex-login', port)) throw new Error('the Codex worker did not serve its sign-in route');
       if (await routeOpens(endpoint, token, '/claude-login', port)) throw new Error('the Codex worker served the Claude sign-in route');
+    } else if (provider === 'shared') {
+      // Both logins, each only on its own port: Claude's prompt on 8081, Codex's route on 8082.
+      const codexToken = await grantFor(8082);
+      if (!await routeOpens(endpoint, codexToken, '/codex-login', 8082)) throw new Error('the shared worker did not serve the Codex sign-in route on its port');
+      if (await routeOpens(endpoint, codexToken, '/claude-login', 8082)) throw new Error("the shared worker served Claude's sign-in route on Codex's port");
+      if (await routeOpens(endpoint, token, '/codex-login', 8081)) throw new Error("the shared worker served Codex's sign-in route on Claude's port");
+      await verifyLoginPrompt(endpoint, token);
     } else await verifyLoginPrompt(endpoint, token);
   } catch (error) {
     throw new Error(`${label} sign-in smoke failed for version ${image.version} (worker ${id}, logs ${image.logGroup}): ${error instanceof Error ? error.message : 'unknown error'}`, { cause: error });

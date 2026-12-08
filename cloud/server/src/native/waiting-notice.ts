@@ -41,6 +41,11 @@ export function createWaitingNotifier(deps: {
   tenants: Pick<Store, 'listTenants'>;
   sessions: Pick<ClaudeSessions, 'unnoticed' | 'claimNotice' | 'releaseNotice'>;
   resolveNative(installationId: number): Promise<NativeLaunch | undefined>;
+  /**
+   * The shared session judged for its Codex login (docs/shared-subscription-worker.md): a wait
+   * with `logins` is judged for each login it runs on, and asks for the first one missing.
+   */
+  resolveCodex?(installationId: number): Promise<NativeLaunch | undefined>;
   /** Posts the comment on the job's issue. */
   comment(job: WaitingClaudeJob & { subject: NonNullable<WaitingClaudeJob['subject']> }, body: string): Promise<void>;
   consoleOrigin?: string;
@@ -58,20 +63,36 @@ export function createWaitingNotifier(deps: {
   async function tenant(installationId: number, report: WaitingNoticeReport) {
     const jobs = (await deps.sessions.unnoticed(installationId, now())).filter((j): j is WaitingClaudeJob & { subject: NonNullable<WaitingClaudeJob['subject']> } => !!j.subject);
     if (!jobs.length) return;
-    const native = await deps.resolveNative(installationId);
-    // An image that cannot run this provider has no sign-in to ask for.
-    if (!native?.readiness || native.unavailable) return;
-    const readiness: NativeReadiness = await native.readiness();
-    const action = readinessAction(readiness);
-    if (action !== 'sign-in' && action !== 'reconnect') return;
-    const retirement = readiness === 'environment-retiring' ? await native.retirement?.().catch(() => undefined) : undefined;
+    // Each login judged once for the installation, as dispatch judges it.
+    const judged = new Map<NativeProvider, Promise<{ readiness: NativeReadiness; retirement?: string } | undefined>>();
+    const judge = (login: NativeProvider) => {
+      if (!judged.has(login)) judged.set(login, (async () => {
+        const native = await (login === provider ? deps.resolveNative(installationId) : deps.resolveCodex?.(installationId));
+        // An image that cannot run this login has no sign-in to ask for.
+        if (!native?.readiness || native.unavailable) return undefined;
+        const readiness: NativeReadiness = await native.readiness();
+        const retirement = readiness === 'environment-retiring' ? await native.retirement?.().catch(() => undefined) : undefined;
+        return { readiness, ...(retirement ? { retirement } : {}) };
+      })());
+      return judged.get(login)!;
+    };
     for (const job of jobs) {
+      // The first login this job runs on that only a person can bring back.
+      let missing: { login: NativeProvider; readiness: NativeReadiness; retirement?: string } | undefined;
+      for (const login of job.logins ?? [provider]) {
+        const state = await judge(login);
+        const act = state && readinessAction(state.readiness);
+        if (state && (act === 'sign-in' || act === 'reconnect')) { missing = { login, ...state }; break; }
+      }
+      if (!missing) continue;
+      const { readiness, retirement, login } = missing;
+      const action = readinessAction(readiness) as 'sign-in' | 'reconnect';
       const link = deps.consoleOrigin ? new URL(`/installations/${installationId}/${keys.consolePage}?request=${job.id}`, deps.consoleOrigin).href : undefined;
-      const body = link ? waitingComment(link, readiness, retirement, provider) : undefined;
+      const body = link ? waitingComment(link, readiness, retirement, login, job.logins) : undefined;
       if (!body) continue;
       const at = now();
       if (!await deps.sessions.claimNotice(installationId, job.id, at)) continue;
-      const wait = signInWait(action, { readiness, ...(retirement ? { retirement } : {}) }, provider);
+      const wait = signInWait(action, { readiness, ...(retirement ? { retirement } : {}) }, login);
       const record = (why: typeof wait) => deps.workflows?.waiting({
         installationId, repository: job.subject.repository, repositoryId: job.subject.repositoryId, issue: job.subject.issue,
         eventName: job.request.eventName ?? 'issues', deliveryId: job.request.deliveryId, jobId: job.id,

@@ -15,9 +15,10 @@ const tenant: Tenant = { installationId: 55, accountId: 900, accountLogin: 'acme
 
 function binding(provider: 'claude' | 'codex', opts: { enabled?: boolean; triggers?: typeof trigger[]; all?: boolean; excluded?: typeof trigger[]; readiness?: NativeReadiness } = {}): NativeLaunch {
   return {
-    route: { installationId: 55, workerId: provider === 'codex' ? 'managed-codex-55' : 'managed-55', microvmId: `mvm-${provider}`, imageVersion: '7', generation: `${provider}-gen`, controlSecretArn: SECRET_ARN },
+    // Both logins are on the installation's shared session (docs/shared-subscription-worker.md).
+    route: { installationId: 55, workerId: 'managed-55', microvmId: 'mvm-shared', imageVersion: '7', generation: 'shared-gen', controlSecretArn: SECRET_ARN },
     ...(provider === 'codex' ? { provider } : {}),
-    secret: async () => `${provider}-scoped-worker-secret-0123456789`,
+    secret: async () => 'shared-scoped-worker-secret-0123456789',
     mode: async () => opts.all ? { enabled: opts.enabled ?? true, revision: 1, routingVersion: 4, all: true, excluded: opts.excluded ?? [] } : { enabled: opts.enabled ?? true, revision: 1, routingVersion: 4, triggers: opts.triggers ?? [trigger] },
     readiness: vi.fn(async () => opts.readiness ?? 'ready'),
   };
@@ -105,13 +106,14 @@ describe('Claude subscription for every Claude workflow', () => {
     expect(runs).toHaveLength(1);
   });
 
-  it('yields a trigger the owner put on the ChatGPT plan, while Codex routing is on', async () => {
+  it('shares a trigger the owner also put on the ChatGPT plan: one job on both logins', async () => {
     await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
-    await anthropicKeySaved(); // the Claude reviewer's key, which the Codex job still needs
     deps.resolveNative = async () => binding('claude', { all: true });
     deps.resolveCodex = async () => binding('codex');
     const result = await createLauncher(deps)(request());
-    expect((await store.getJob(result.jobId!))!.native?.workerId).toBe('managed-codex-55');
+    const job = (await store.getJob(result.jobId!))!;
+    expect(job.native).toMatchObject({ workerId: 'managed-55', logins: ['claude', 'codex'] });
+    expect(job.agentKeys).toEqual([]);
   });
 
   it('keeps a Claude-only workflow whose label a stale Codex selection still names', async () => {

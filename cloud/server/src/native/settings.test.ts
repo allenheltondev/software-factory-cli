@@ -254,6 +254,56 @@ describe('Claude subscription mode in the installation app', () => {
     configContext.mockResolvedValue({});
   });
 
+  it("runs Codex's card on the shared session: Codex's own login state and routing row, and a restart to add it to a Claude-only session", async () => {
+    const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
+    member.mockResolvedValue({ tenant, summary: { role: 'owner' } });
+    configContext.mockResolvedValue({ tenant, repositories: [{ id: 9 }] });
+    const sharedRoute: NativeRoute = { installationId: 55, workerId: 'managed-55', microvmId: 'mvm-shared', imageVersion: '4', generation: 'g',
+      controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root' };
+    const shared: Worker = { ...worker!, workerId: 'managed-55', microvmId: 'mvm-shared', auth: 'connected', logins: { claude: 'connected', codex: 'expired' } };
+    const rows = new Map<string, Worker>([['managed-55', shared]]);
+    const reads: string[] = [];
+    const sharedWorkers: NativeStore = { ...workers, async get(_id, workerId) { reads.push(workerId); return rows.get(workerId) ?? null; } };
+    const snapshots: string[] = [];
+    const writes: string[] = [];
+    const sharedMode: NativeModeStore = { ...mode,
+      snapshot: async (_id, workerId) => { snapshots.push(workerId); return { enabled: false, revision: 0, routingVersion: 0 }; },
+      setEnabled: async (_id, workerId) => { writes.push(workerId); return true; } };
+    let holds = true;
+    const retire = vi.fn(async () => true);
+    const grant = vi.fn(() => async () => ({ url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8082 }));
+    const session = { generation: 'g', imageVersion: '4', requestedAt: now, microvmId: 'mvm-shared' };
+    const getConfigVersion = vi.fn().mockResolvedValue({ dispatch: { repositories: { 'acme/web': { id: 9, keys: ['CODEX_API_KEY'], triggers: [{ label: 'updraft' }] } } } });
+    const codex = createNativeSettingsService({ github, mode: sharedMode, workers: sharedWorkers, store: { getConfigVersion }, now: () => now, provider: 'codex',
+      modeWorkerId: (id) => `managed-codex-${id}`,
+      managed: { route: async () => sharedRoute, start: async () => {}, stop: async () => {}, retire, lifecycle: async () => ({ preparing: false, startupFailed: false, retiring: false }),
+        holds: async (_id, login) => login === 'claude' || holds, sessions: { get: async () => undefined, session: async () => session }, grant } });
+    // Codex's own state on the shared worker: expired, signed in again in place (review decision 3), no restart.
+    const view = await codex.view(caller, 55);
+    expect(view).toMatchObject({ provider: 'codex', worker: { status: 'expired', online: true } });
+    expect(view).not.toHaveProperty('recovery');
+    expect(view).not.toHaveProperty('sessionHoldsLogin');
+    expect(snapshots).toContain('managed-codex-55');
+    await expect(codex.login(caller, 55)).resolves.toMatchObject({ port: 8082 });
+    expect(grant).toHaveBeenCalledWith(sharedRoute);
+    // Codex's routing is written to its own row, checked against the (absent) worker beside it.
+    await codex.update(caller, 55, true, [{ repository: 'acme/web', repositoryId: 9, label: 'updraft' }]);
+    expect(writes).toEqual(['managed-codex-55']);
+    expect(reads).toContain('managed-codex-55');
+    // A healthy shared session that holds both, both connected: nothing to restart.
+    rows.set('managed-55', { ...shared, logins: { claude: 'connected', codex: 'connected' } });
+    await expect(codex.restart(caller, 55)).rejects.toThrow('already up to date and healthy');
+    // A live Claude-only session from before: Codex is unavailable on it, and an idle restart adds it.
+    holds = false;
+    rows.set('managed-55', { ...shared, logins: undefined });
+    expect(await codex.view(caller, 55)).toMatchObject({ sessionHoldsLogin: false, restartBlocked: false, worker: { status: 'unavailable' } });
+    await expect(codex.login(caller, 55)).rejects.toThrow('ready for sign-in');
+    await codex.restart(caller, 55);
+    expect(retire).toHaveBeenCalledWith(55, 'g');
+    member.mockResolvedValue(undefined);
+    configContext.mockResolvedValue({});
+  });
+
   it('offers Codex only where the deployed image can run it, and never starts one otherwise (#125)', async () => {
     const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
     member.mockResolvedValue({ tenant, summary: { role: 'owner' } });

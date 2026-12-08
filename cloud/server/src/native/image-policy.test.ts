@@ -88,22 +88,25 @@ describe('image capabilities (#125)', () => {
     let clock = 0;
     const read = createImageCapabilities('table', dbWith(send), { now: () => clock });
     // An image built before Codex: no record, Claude only. Looked up again each time.
-    expect(await read('9.0')).toEqual({ codex: false });
-    expect(await read('9.0')).toEqual({ codex: false });
+    expect(await read('9.0')).toEqual({ codex: false, logins: false });
+    expect(await read('9.0')).toEqual({ codex: false, logins: false });
     expect(send).toHaveBeenCalledTimes(2);
     await recordCodexCapability(dbWith(send), 'table', '10.0', '0.172.0', new Date(0));
     expect(rows.get('NATIVE_IMAGE#10.0|CAPABILITIES')).toMatchObject({ ...imageCapabilityKey('10.0'), imageVersion: '10.0', codex: true, codexVersion: '0.172.0' });
     expect(rows.has('NATIVE_IMAGE#10.0|POLICY')).toBe(false);
-    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0' });
+    // Codex verified, both logins not yet: not cached, so the shared session is offered once recorded.
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', logins: false });
+    rows.set('NATIVE_IMAGE#10.0|CAPABILITIES', { ...rows.get('NATIVE_IMAGE#10.0|CAPABILITIES'), logins: true });
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', logins: true });
     send.mockClear();
-    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0' });
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', logins: true });
     expect(send).not.toHaveBeenCalled();
     clock = 120_000;
     await read('10.0');
     expect(send).toHaveBeenCalledOnce();
     // A record for another version, or a malformed one, grants nothing.
     rows.set('NATIVE_IMAGE#11.0|CAPABILITIES', { pk: 'NATIVE_IMAGE#11.0', sk: 'CAPABILITIES', imageVersion: '10.0', codex: true });
-    expect(await read('11.0')).toEqual({ codex: false });
+    expect(await read('11.0')).toEqual({ codex: false, logins: false });
     await expect(recordCodexCapability(dbWith(send), 'table', '10.0', 'latest')).rejects.toThrow();
   });
 });

@@ -56,7 +56,7 @@ export type CheckProblem =
 export type Unverified = 'read_failed' | 'not_checked' | 'needs_run';
 export type ReadinessStage = 'installation' | 'config' | 'github' | 'credentials' | 'subscription' | 'review' | 'ci' | 'capacity' | 'pauses' | 'telemetry' | 'egress' | 'execution';
 /** Where a fix is made: a console page of the installation, or its settings on GitHub. */
-/** `job`: the repository's `lastJob`. `claude`, `codex`: the page of that subscription (Codex's is the ChatGPT page). */
+/** `job`: the repository's `lastJob`. `claude`, `codex`: the page of that subscription (both on the Subscriptions page). */
 export type FixTarget = 'config' | 'keys' | 'claude' | 'codex' | 'telemetry' | 'workflows' | 'job' | 'github';
 
 export interface ReadinessCheck {
@@ -226,7 +226,7 @@ const PROVIDER = {
 
 /**
  * The readiness of a subscription worker, as a check: what dispatch would do with a job now.
- * Claude's (the default) is as before; Codex's says Codex, and its fix is the ChatGPT page.
+ * Claude's (the default) is as before; Codex's says Codex, and its fix is the Subscriptions page.
  */
 export function subscriptionCheck(readiness: NativeReadiness, provider: NativeProvider = 'claude'): ReadinessCheck {
   const p = PROVIDER[provider];
@@ -394,14 +394,24 @@ const keysOf = (rule: Rule, t: Rule['triggers'][number]) => t.keys ?? rule.keys;
  * page, with Codex routing on. A Codex route on an image that cannot run Codex still takes it
  * (dispatch refuses it there, never moving it to an API key).
  */
-export function routedToSubscription(bindings: SubscriptionBindings, name: string, rule: Rule, t: Rule['triggers'][number]): NativeProvider | undefined {
+/**
+ * The subscriptions a trigger runs on, each decided on its own as dispatch does (jobs/launch.ts):
+ * Claude's by its routing, Codex's by a ChatGPT-plan pick. Both may take one trigger, and then its
+ * job runs on both logins of the shared session (docs/shared-subscription-worker.md).
+ */
+export function subscriptionsTaking(bindings: SubscriptionBindings, name: string, rule: Rule, t: Rule['triggers'][number]): NativeProvider[] {
   const at = { repositoryId: rule.id, repository: name, label: t.label };
   const keys = keysOf(rule, t);
   const { claude, codex } = bindings;
-  const codexHeld = codex?.enabled ? codex.triggers : [];
-  if (claude?.enabled && claudeTakes(claude.all ? claude : claude.explicitTriggers ? { triggers: claude.triggers } : undefined, claude.triggers, at, keys, codexHeld)) return 'claude';
-  if (codex?.enabled && keys?.includes('CODEX_API_KEY') && codex.triggers.some((n) => sameNativeTrigger(n, at))) return 'codex';
-  return undefined;
+  return [
+    ...(claude?.enabled && claudeTakes(claude.all ? claude : claude.explicitTriggers ? { triggers: claude.triggers } : undefined, claude.triggers, at, keys) ? ['claude' as const] : []),
+    ...(codex?.enabled && keys?.includes('CODEX_API_KEY') && codex.triggers.some((n) => sameNativeTrigger(n, at)) ? ['codex' as const] : []),
+  ];
+}
+
+/** The first subscription a trigger runs on (Claude's before Codex's), or undefined: the API-key route. */
+export function routedToSubscription(bindings: SubscriptionBindings, name: string, rule: Rule, t: Rule['triggers'][number]): NativeProvider | undefined {
+  return subscriptionsTaking(bindings, name, rule, t)[0];
 }
 
 interface RepositoryFacts {
@@ -445,45 +455,28 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
 
   // Agent keys, or the subscription, per trigger: what dispatch checks for the label it sees.
   const bindings: SubscriptionBindings = { claude: f.native?.ok ? f.native.value : undefined, codex: f.codex?.ok ? f.codex.value : undefined };
-  const route = new Map(rule.triggers.map((t) => [t, routedToSubscription(bindings, name, rule, t)]));
+  const takes = new Map(rule.triggers.map((t) => [t, subscriptionsTaking(bindings, name, rule, t)]));
   const claudeUnread = !!f.native && !f.native.ok;
   const codexUnread = !!f.codex && !f.codex.ok;
-  // Every Claude workflow (`all`) yields to a ChatGPT-plan trigger. With Codex's routing unread, a
-  // workflow that needs both keys may be either one's: dispatch fails it, retryably (jobs/launch.ts),
-  // so neither route, nor either provider's key, is certain here.
-  const either = new Set(codexUnread && bindings.claude?.all ? rule.triggers.filter((t) => route.get(t) === 'claude'
-    && !!keysOf(rule, t)?.includes('ANTHROPIC_API_KEY') && !!keysOf(rule, t)?.includes('CODEX_API_KEY')) : []);
-  const routed = rule.triggers.filter((t) => route.get(t) === 'claude' && !either.has(t));
-  // With Claude's routing unread, any Codex route may be Claude's instead (Claude is decided first,
-  // and dispatch retries the Claude lookup): owner-chosen Claude triggers take a workflow that needs
-  // the Anthropic key, and a legacy pinned route's labels take a matching workflow whatever its keys.
-  // Which of the two it is was part of what could not be read, so it is not known.
-  const codexRouted = claudeUnread ? [] : rule.triggers.filter((t) => route.get(t) === 'codex');
-  // With Codex's routing unread, a trigger Claude does not take whose workflow needs CODEX_API_KEY
-  // may be Codex's: dispatch fails it, retryably, rather than run it on the key (jobs/launch.ts).
-  const codexMaybe = codexUnread ? rule.triggers.filter((t) => (route.get(t) !== 'claude' || either.has(t)) && !!keysOf(rule, t)?.includes('CODEX_API_KEY')) : [];
-  const claudeOrCodex = claudeUnread ? rule.triggers.filter((t) => route.get(t) === 'codex') : [];
+  // Each subscription is decided on its own, so one unread routing leaves only its own provider's
+  // route (and key) unknown. With Codex's unread, a trigger whose workflow needs CODEX_API_KEY may
+  // be on the ChatGPT plan: dispatch fails it, retryably, rather than run it on the key (jobs/launch.ts).
+  const routed = rule.triggers.filter((t) => takes.get(t)!.includes('claude'));
+  const codexRouted = codexUnread ? [] : rule.triggers.filter((t) => takes.get(t)!.includes('codex'));
+  const codexMaybe = codexUnread ? rule.triggers.filter((t) => !!keysOf(rule, t)?.includes('CODEX_API_KEY')) : [];
   const unknownKeys = rule.triggers.some((t) => keysOf(rule, t) === undefined);
   // `needed`: every key a trigger here may need. `uncertain`: ones that may not be, because the
   // routing that decides it could not be read: one of them not being set is unknown, not missing.
   const needed = new Set<string>();
   const certain = new Set<string>();
   for (const t of rule.triggers) {
-    const r = route.get(t);
-    const keys = keysOf(rule, t) ?? [];
-    for (const k of keys) {
-      // A subscription job never needs its own provider's key; another agent's (a reviewer's) it does.
-      // Claude's or Codex's, unknown (`either`): it needs one of the two keys, and which is not known.
-      if (either.has(t)) {
-        needed.add(k);
-        if (k !== 'ANTHROPIC_API_KEY' && k !== 'CODEX_API_KEY') certain.add(k);
-        continue;
-      }
-      if (r === 'claude' && k === 'ANTHROPIC_API_KEY') continue;
-      // (Unless Claude's routing is unread: Claude may take it, and then it does need CODEX_API_KEY.)
-      if (r === 'codex' && k === 'CODEX_API_KEY' && !claudeUnread) continue;
+    const on = takes.get(t)!;
+    for (const k of keysOf(rule, t) ?? []) {
+      // A subscription job never needs the keys of the logins it runs on; another agent's it does.
+      if (k === 'ANTHROPIC_API_KEY' && on.includes('claude')) continue;
+      if (k === 'CODEX_API_KEY' && on.includes('codex')) continue;
       needed.add(k);
-      const unsure = (k === 'ANTHROPIC_API_KEY' && claudeUnread) || (k === 'CODEX_API_KEY' && (r === 'codex' || codexMaybe.includes(t)));
+      const unsure = (k === 'ANTHROPIC_API_KEY' && claudeUnread) || (k === 'CODEX_API_KEY' && codexUnread);
       if (!unsure) certain.add(k);
     }
   }
@@ -499,9 +492,7 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
   const codexId = PROVIDER.codex.id;
   if (codexMaybe.length) {
     out.push({ ...unverifiedCheck(codexId, 'subscription', `Whether Codex subscription routing (ChatGPT plan) applies here could not be read just now: ${codexMaybe.map((t) => `"${t.label}"`).join(', ')} may run on it. Until it can, dispatch retries these jobs rather than run them on CODEX_API_KEY.`), provider: 'codex' });
-  } else if (claudeOrCodex.length && !codexRouted.length) {
-    out.push({ ...unverifiedCheck(codexId, 'subscription', `Whether ${claudeOrCodex.map((t) => `"${t.label}"`).join(', ')} ${claudeOrCodex.length > 1 ? 'run' : 'runs'} on the Codex subscription (ChatGPT plan) could not be read just now: Claude subscription routing, which is decided first, could not be read, and may take ${claudeOrCodex.length > 1 ? 'them' : 'it'}.`), provider: 'codex' });
-  } else if (!codexUnread && codexRouted.length) {
+  } else if (codexRouted.length) {
     const labels = `${codexRouted.map((t) => `"${t.label}"`).join(', ')} ${codexRouted.length > 1 ? 'run' : 'runs'} on the Codex subscription (ChatGPT plan).`;
     const c = bindings.codex?.unavailable ? codexUnsupportedCheck(bindings.codex.image)
       : f.codexReadiness?.ok ? subscriptionCheck(f.codexReadiness.value, 'codex') : undefined;
@@ -658,14 +649,17 @@ export function createReadinessService(d: ReadinessServiceDeps) {
     const rules = version?.ok ? version.value?.dispatch : undefined;
     const bindings: SubscriptionBindings = { claude: native?.ok ? native.value : undefined, codex: codex?.ok ? codex.value : undefined };
     const names = Object.entries(rules?.repositories ?? {});
-    const routes = names.flatMap(([name, rule]) => rule.triggers.map((t) => ({ route: routedToSubscription(bindings, name, rule, t), codexKey: !!keysOf(rule, t)?.includes('CODEX_API_KEY') })));
+    const routes = names.flatMap(([name, rule]) => rule.triggers.map((t) => {
+      const on = subscriptionsTaking(bindings, name, rule, t);
+      return { route: on[0], on, codexKey: !!keysOf(rule, t)?.includes('CODEX_API_KEY') };
+    }));
     // Each worker's readiness is read once, and only when some trigger runs on its subscription
     // (never for a Codex route on an image that cannot run Codex: dispatch does not ask it either).
     const claudeBinding = bindings.claude;
     const codexBinding = bindings.codex;
     const [nativeReadiness, codexReadiness] = await Promise.all([
-      claudeBinding && routes.some((r) => r.route === 'claude') ? read(() => claudeBinding.readiness()) : Promise.resolve(null),
-      codexBinding && !codexBinding.unavailable && routes.some((r) => r.route === 'codex') ? read(() => codexBinding.readiness()) : Promise.resolve(null),
+      claudeBinding && routes.some((r) => r.on.includes('claude')) ? read(() => claudeBinding.readiness()) : Promise.resolve(null),
+      codexBinding && !codexBinding.unavailable && routes.some((r) => r.on.includes('codex')) ? read(() => codexBinding.readiness()) : Promise.resolve(null),
     ]);
     const allRouted = names.length > 0 && routes.every((r) => r.route !== undefined);
     // Codex's routing unread: a trigger that may be Codex's is not known to need the job image.

@@ -100,10 +100,12 @@ async function commentOnIssue(installationId: number, repositoryId: number, repo
 /** A parked Claude job whose wait came to need a sign-in gets its one comment then (#176). */
 const notifyWaitingClaude = nativeWorker.managed && nativeWorker.resolveNative ? createWaitingNotifier({
   tenants: store, sessions: nativeWorker.managed.sessions, resolveNative: nativeWorker.resolveNative, workflows,
+  // Waits on the shared session may be for Codex's login too.
+  ...(nativeWorker.resolveCodex ? { resolveCodex: nativeWorker.resolveCodex } : {}),
   ...(env.CLAUDE_CONSOLE_ORIGIN ? { consoleOrigin: env.CLAUDE_CONSOLE_ORIGIN } : {}),
   comment: (job, body) => commentOnIssue(job.request.installationId, job.subject.repositoryId, job.subject.repository, job.subject.issue, body),
 }) : undefined;
-/** The same for a parked Codex job (#125): its own waits, its own console page and words. */
+/** The same for a Codex job parked on a Codex-only session before sessions held both logins (#125). */
 const notifyWaitingCodex = nativeWorker.managedCodex && nativeWorker.resolveCodex ? createWaitingNotifier({
   provider: 'codex', tenants: store, sessions: nativeWorker.managedCodex.sessions, resolveNative: nativeWorker.resolveCodex, workflows,
   ...(env.CLAUDE_CONSOLE_ORIGIN ? { consoleOrigin: env.CLAUDE_CONSOLE_ORIGIN } : {}),
@@ -184,22 +186,24 @@ function launcher(): Launcher | undefined {
         const id = waitingId(request.installationId, request.deliveryId, provider);
         return (await managed.sessions.get(request.installationId, id))?.id;
       },
-      async waitForClaude(request, repository, repositoryId, issue, reason, retirement, provider = 'claude') {
-        const managed = nativeWorker.managedOf(provider);
+      async waitForClaude(request, repository, repositoryId, issue, reason, retirement, provider = 'claude', logins) {
+        // A job on the shared session parks on its waits (Claude's keys), with the logins it runs on.
+        const parkOn = logins ? 'claude' : provider;
+        const managed = nativeWorker.managedOf(parkOn);
         if (!managed) throw new Error('No managed session for this provider');
-        const keys = providerKeys(provider);
+        const keys = providerKeys(parkOn);
         const { installationId, deliveryId, eventName, appBot } = request;
-        const id = waitingId(installationId, deliveryId, provider);
+        const id = waitingId(installationId, deliveryId, parkOn);
         // One folder and retention tag for every provider's waiting events (provider.ts).
         const eventKey = `tenants/${installationId}/events/${keys.eventFolder}/${id}.json`;
         await s3.send(new PutObjectCommand({ Bucket: env.TENANT_BUCKET, Key: eventKey, Body: request.body, Tagging: 'updraft-retention=claude-wait' }));
         const sessions = managed.sessions;
-        const waiting = await sessions.park({ installationId, deliveryId, eventName, appBot }, eventKey, Date.now(), { repository, repositoryId, issue });
+        const waiting = await sessions.park({ installationId, deliveryId, eventName, appBot }, eventKey, Date.now(), { repository, repositoryId, issue }, logins);
         // Only a wait a person must end (a sign-in) is commented on now; one that ends by itself is
         // not, and gets its notice later only if it comes to need a sign-in (waiting-notice.ts, #176).
         let comment: string | undefined;
         try {
-          if (env.CLAUDE_CONSOLE_ORIGIN) comment = waitingComment(new URL(`/installations/${installationId}/${keys.consolePage}?request=${id}`, env.CLAUDE_CONSOLE_ORIGIN).href, reason, retirement, provider);
+          if (env.CLAUDE_CONSOLE_ORIGIN) comment = waitingComment(new URL(`/installations/${installationId}/${keys.consolePage}?request=${id}`, env.CLAUDE_CONSOLE_ORIGIN).href, reason, retirement, provider, logins);
         } catch { comment = undefined; }
         const at = Date.now();
         if (waiting.created && comment && await sessions.claimNotice(installationId, waiting.id, at)) {

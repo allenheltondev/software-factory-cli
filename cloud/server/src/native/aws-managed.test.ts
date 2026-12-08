@@ -24,7 +24,8 @@ vi.mock('./sessions.js', () => ({
   managedWorkerId: (id: number) => `managed-${id}`,
   createManagedSessions: () => ({ session: mocks.session }),
 }));
-vi.mock('./store.js', () => ({
+vi.mock('./store.js', async (original) => ({
+  loginState: (await original<typeof import('./store.js')>()).loginState,
   createNativeStore: () => ({ get: mocks.worker, queued: async () => [] }),
   createNativeModeStore: () => ({ snapshot: async () => ({ enabled: true, revision: 0 }), enabled: async () => true }),
 }));
@@ -45,7 +46,7 @@ const readiness = async () => (await nativeAws({} as never).resolveNative!(55))!
 const vmReads = () => mocks.vm.mock.calls.filter(([command]) => command instanceof GetMicrovmCommand).map(([command]) => command.input.microvmIdentifier);
 
 describe('managed route to dispatch readiness', () => {
-  beforeEach(() => { vi.clearAllMocks(); mocks.vm.mockResolvedValue({ state: 'RUNNING' }); mocks.worker.mockResolvedValue(null); mocks.capability.mockResolvedValue({ codex: true }); });
+  beforeEach(() => { vi.clearAllMocks(); mocks.vm.mockResolvedValue({ state: 'RUNNING' }); mocks.worker.mockResolvedValue(null); mocks.capability.mockResolvedValue({ codex: true, logins: true }); });
   it('asks a never-connected installation to sign in', async () => {
     mocks.session.mockResolvedValue(undefined);
     expect(await readiness()).toBe('not-connected');
@@ -93,40 +94,47 @@ describe('managed route to dispatch readiness', () => {
     expect(await launch.readiness!()).toBe('ready');
     expect(vmReads()).toEqual([]);
   });
-  it('resolves the Codex session beside Claude\'s, judged on its own worker row (#125)', async () => {
-    mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000 }));
-    mocks.worker.mockImplementation(async (_id: number, workerId: string) => workerId === 'managed-codex-55' ? worker({ workerId, auth: 'auth-required' }) : worker());
+  it('resolves Codex as a login of the shared session, judged on its own state (docs/shared-subscription-worker.md)', async () => {
+    mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000, logins: ['claude', 'codex'] }));
+    mocks.worker.mockResolvedValue(worker({ logins: { claude: 'connected', codex: 'auth-required' } }));
     const aws = nativeAws({} as never);
     const claude = (await aws.resolveNative!(55))!;
     const codex = (await aws.resolveCodex!(55))!;
     expect(claude.route.workerId).toBe('managed-55');
     expect(claude.provider).toBe('claude');
-    expect(codex.route.workerId).toBe('managed-codex-55');
+    expect(codex.route).toEqual(claude.route);
     expect(codex.provider).toBe('codex');
     expect(await claude.readiness!()).toBe('ready');
     expect(await codex.readiness!()).toBe('auth-required');
     expect(aws.managedOf('codex')).toBe(aws.managedCodex);
     expect(aws.managedOf('claude')).toBe(aws.managed);
   });
-  it('marks the Codex route unavailable, mode and triggers kept, while the deployed image is not verified with Codex', async () => {
+  it('reports Codex not connected on a live Claude-only session from before: the next session holds both', async () => {
     mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000 }));
     mocks.worker.mockResolvedValue(worker());
-    mocks.capability.mockResolvedValue({ codex: false });
+    const aws = nativeAws({} as never);
+    expect(await (await aws.resolveNative!(55))!.readiness!()).toBe('ready');
+    expect(await (await aws.resolveCodex!(55))!.readiness!()).toBe('not-connected');
+  });
+  it('marks the Codex route unavailable, mode and triggers kept, while the deployed image cannot hold both logins', async () => {
+    mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000 }));
+    mocks.worker.mockResolvedValue(worker());
+    mocks.capability.mockResolvedValue({ codex: true, logins: false });
     const aws = nativeAws({} as never);
     const codex = (await aws.resolveCodex!(55))!;
-    expect(codex.route.workerId).toBe('managed-codex-55');
+    expect(codex.route.workerId).toBe('managed-55');
     expect(codex.unavailable).toMatch(/does not support Codex yet/);
     expect(await codex.mode!()).toMatchObject({ enabled: true });
-    mocks.capability.mockResolvedValue({ codex: true });
+    mocks.capability.mockResolvedValue({ codex: true, logins: true });
     expect((await aws.resolveCodex!(55))!.unavailable).toBeUndefined();
     expect(mocks.capability).toHaveBeenCalledWith('10');
     expect((await aws.resolveNative!(55))!.route.workerId).toBe('managed-55');
   });
-  it('names the deployed image that failed the Codex check after a rollback, not the retained session\'s own (#200 review)', async () => {
-    // A session started on 11 (verified with Codex) is kept; the deployment rolled back to 10 (not verified).
-    mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000, imageVersion: '11' }));
-    mocks.worker.mockResolvedValue(worker({ workerId: 'managed-codex-55', imageVersion: '11' }));
-    mocks.capability.mockImplementation(async (version: string) => ({ codex: version === '11' }));
+  it("names the deployed image that failed the Codex check after a rollback, not the retained session's own (#200 review)", async () => {
+    // A session started on 11 (verified to hold both) is kept; the deployment rolled back to 10 (not verified).
+    mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000, imageVersion: '11', logins: ['claude', 'codex'] }));
+    mocks.worker.mockResolvedValue(worker({ imageVersion: '11' }));
+    mocks.capability.mockImplementation(async (version: string) => ({ codex: version === '11', logins: version === '11' }));
     const codex = (await nativeAws({} as never).resolveCodex!(55))!;
     expect(codex.route.imageVersion).toBe('11');
     expect(codex.unavailable).toMatch(/does not support Codex yet/);

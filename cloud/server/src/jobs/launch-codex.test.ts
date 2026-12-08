@@ -9,20 +9,24 @@ import { deliveryFromLaunch } from './deliveries.js';
 import { refusalComment, refusalMarker } from './notices.js';
 import { createLauncher, signInWait, waitingComment, type LaunchDeps, type LaunchRequest, type NativeLaunch, type NativeReadiness } from './launch.js';
 
-// Codex on a ChatGPT plan routes to its own managed session (#125): exclusive with Claude's session
-// and with the API-key path, one job per label, and never handed CODEX_API_KEY.
+// Codex on a ChatGPT plan is a login of the installation's shared session
+// (docs/shared-subscription-worker.md): decided on its own, beside Claude's; a job either takes runs
+// on the shared worker, on the logins that took it, and is never handed those providers' keys.
 
 const NOW = Date.now();
 const SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root';
 const trigger = { repositoryId: 9, repository: 'acme/web', label: 'updraft' };
 const tenant: Tenant = { installationId: 55, accountId: 900, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '2026-11-19T00:00:00.000Z', createdBy: 's' };
 
+/** One login of the shared session: the same route, its own routing (Codex's routing version 9) and its own readiness. */
 function binding(provider: 'claude' | 'codex', opts: { enabled?: boolean; triggers?: typeof trigger[]; readiness?: NativeReadiness } = {}): NativeLaunch {
   return {
-    route: { installationId: 55, workerId: provider === 'codex' ? 'managed-codex-55' : 'managed-55', microvmId: `mvm-${provider}`, imageVersion: '7', generation: `${provider}-gen`, controlSecretArn: SECRET_ARN },
-    ...(provider === 'codex' ? { provider } : {}),
-    secret: async () => `${provider}-scoped-worker-secret-0123456789`,
-    mode: async () => ({ enabled: opts.enabled ?? true, revision: 1, routingVersion: 4, triggers: opts.triggers ?? [trigger] }),
+    route: { installationId: 55, workerId: 'managed-55', microvmId: 'mvm-shared', imageVersion: '7', generation: 'shared-gen', controlSecretArn: SECRET_ARN },
+    provider,
+    secret: async () => 'shared-scoped-worker-secret-0123456789',
+    mode: async () => ({ enabled: opts.enabled ?? true, revision: 1, routingVersion: provider === 'codex' ? 9 : 4, triggers: opts.triggers ?? [trigger] }),
+    // The worker's own row, which fences the enqueue: Claude's routing row on `managed-55`.
+    workerMode: async () => ({ enabled: true, revision: 1, routingVersion: 4 }),
     readiness: vi.fn(async () => opts.readiness ?? 'ready'),
   };
 }
@@ -61,47 +65,75 @@ describe('Codex subscription routing', () => {
     };
   });
 
-  it('runs a Codex workflow on the Codex session with no Codex key set, and hands the job no CODEX_API_KEY', async () => {
+  it('runs a Codex workflow on the shared session with no Codex key set, and hands the job no CODEX_API_KEY', async () => {
     await publish(['CODEX_API_KEY', 'KIRO_API_KEY']);
     await store.putAgentKeyMeta(55, { name: 'KIRO_API_KEY', updatedAt: 't', updatedBy: 'pat' });
     deps.resolveNative = async () => binding('claude');
     deps.resolveCodex = async () => binding('codex');
     const result = await createLauncher(deps)(request());
-    expect(result).toMatchObject({ status: 202, disposition: 'launched', jobId: waitingId(55, 'delivery-1', 'codex') });
+    expect(result).toMatchObject({ status: 202, disposition: 'launched', jobId: waitingId(55, 'delivery-1') });
     const job = (await store.getJob(result.jobId!))!;
-    expect(job.native).toMatchObject({ workerId: 'managed-codex-55', generation: 'codex-gen', routingVersion: 4 });
+    expect(job.native).toEqual({ workerId: 'managed-55', generation: 'shared-gen', routingVersion: 4, logins: ['codex'], codexRoutingVersion: 9 });
     expect(job.agentKeys).toEqual(['KIRO_API_KEY']);
     expect(jobAgentKeys(job)).toEqual(['KIRO_API_KEY']);
     expect(runs).toEqual([]);
   });
 
-  it('decides Claude first: a workflow needing both keys on a trigger both chose is one Claude job, never two', async () => {
+  it('runs a workflow both subscriptions take as one job on both logins, with neither key set', async () => {
     await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
-    await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' });
     const codex = binding('codex');
     deps.resolveNative = async () => binding('claude');
     deps.resolveCodex = async () => codex;
     const launch = createLauncher(deps);
     const result = await launch(request());
     expect(result).toMatchObject({ disposition: 'launched', jobId: waitingId(55, 'delivery-1') });
-    expect((await store.getJob(result.jobId!))!.native?.workerId).toBe('managed-55');
-    // The Claude job keeps the Codex reviewer's key (BYOK); only its own provider's key is dropped.
-    expect((await store.getJob(result.jobId!))!.agentKeys).toEqual(['CODEX_API_KEY']);
-    expect(codex.readiness).not.toHaveBeenCalled();
+    const job = (await store.getJob(result.jobId!))!;
+    expect(job.native).toMatchObject({ workerId: 'managed-55', logins: ['claude', 'codex'], routingVersion: 4, codexRoutingVersion: 9 });
+    // Implement on one subscription, review on the other: neither key is handed to the job.
+    expect(jobAgentKeys(job)).toEqual([]);
+    expect(codex.readiness).toHaveBeenCalled();
     // A redelivery of the same label event starts nothing more.
     expect(await launch(request())).toMatchObject({ disposition: 'duplicate' });
     expect((await store.listActiveJobs()).map((j) => j.jobId)).toEqual([result.jobId]);
     expect(runs).toEqual([]);
   });
 
-  it('routes a Codex-only workflow to Codex even where the Claude session lists the same trigger', async () => {
+  it('routes a Codex-only workflow to the Codex login even where Claude\'s routing lists the same trigger', async () => {
     await publish(['CODEX_API_KEY']);
     const claude = binding('claude');
     deps.resolveNative = async () => claude;
     deps.resolveCodex = async () => binding('codex');
     const result = await createLauncher(deps)(request());
-    expect((await store.getJob(result.jobId!))!.native?.workerId).toBe('managed-codex-55');
+    expect((await store.getJob(result.jobId!))!.native).toMatchObject({ workerId: 'managed-55', logins: ['codex'] });
     expect(claude.readiness).not.toHaveBeenCalled();
+  });
+
+  it('runs a Claude job on the shared session while its Codex login is signed out, and keeps the Codex reviewer BYOK where Codex is not chosen', async () => {
+    await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
+    await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+    const codex = binding('codex', { triggers: [{ ...trigger, label: 'other' }], readiness: 'auth-required' });
+    deps.resolveNative = async () => binding('claude');
+    deps.resolveCodex = async () => codex;
+    const result = await createLauncher(deps)(request());
+    expect(result).toMatchObject({ disposition: 'launched' });
+    const job = (await store.getJob(result.jobId!))!;
+    expect(job.native?.workerId).toBe('managed-55');
+    expect(job.native).not.toHaveProperty('logins');
+    expect(jobAgentKeys(job)).toEqual(['CODEX_API_KEY']);
+    expect(codex.readiness).not.toHaveBeenCalled();
+  });
+
+  it('waits only for the login missing, and says so: Codex signed out on a job that needs both', async () => {
+    await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
+    const claude = binding('claude');
+    deps.resolveNative = async () => claude;
+    deps.resolveCodex = async () => binding('codex', { readiness: 'auth-required' });
+    deps.waitForClaude = vi.fn(async () => waitingId(55, 'delivery-1'));
+    const result = await createLauncher(deps)(request());
+    expect(result).toMatchObject({ reason: 'native_waiting_for_sign_in', provider: 'codex', jobId: waitingId(55, 'delivery-1') });
+    expect(deps.waitForClaude).toHaveBeenCalledWith(expect.anything(), 'acme/web', 9, 12, 'auth-required', undefined, 'codex', ['claude', 'codex']);
+    expect(claude.readiness).toHaveBeenCalled();
+    expect(await store.listActiveJobs()).toEqual([]);
   });
 
   it('keeps the API-key path when Codex routing is off or the trigger is not chosen, and never falls to Claude', async () => {
@@ -119,7 +151,7 @@ describe('Codex subscription routing', () => {
     expect(runs).toHaveLength(1);
   });
 
-  it('never moves work pinned to the Claude worker onto Codex, nor Codex work onto Claude', async () => {
+  it('never moves work pinned to the Claude login onto Codex, nor Codex work onto Claude', async () => {
     await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
     deps.resolveNative = async () => binding('claude', { enabled: false });
     deps.resolveCodex = async () => binding('codex');
@@ -129,27 +161,42 @@ describe('Codex subscription routing', () => {
     deps.resolveCodex = async () => binding('codex', { enabled: false });
     expect(await createLauncher(deps)(request('retry-codex', { retryRuntime: { workerId: 'managed-codex-55' } })))
       .toMatchObject({ reason: 'native_mode_disabled' });
+    expect(await createLauncher(deps)(request('retry-both', { retryRuntime: { workerId: 'managed-55', logins: ['claude', 'codex'] } })))
+      .toMatchObject({ reason: 'native_mode_disabled' });
     expect(await store.listActiveJobs()).toEqual([]);
+  });
+
+  it('moves work pinned to a Codex-only session from before onto the shared session, on Codex\'s login only', async () => {
+    await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
+    await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+    deps.resolveNative = async () => binding('claude', { enabled: false });
+    deps.resolveCodex = async () => binding('codex');
+    const result = await createLauncher(deps)(request('retry-old', { retryRuntime: { workerId: 'managed-codex-55' } }));
+    expect(result).toMatchObject({ disposition: 'launched' });
+    const job = (await store.getJob(result.jobId!))!;
+    expect(job.native).toMatchObject({ workerId: 'managed-55', logins: ['codex'] });
+    // Its Claude implementer (on the API key: it never ran on Claude's subscription) keeps its key.
+    expect(job.agentKeys).toEqual(['ANTHROPIC_API_KEY']);
   });
 
   it('parks a Codex job for a ChatGPT sign-in with Codex\'s words, and a redelivery finds that wait', async () => {
     await publish(['CODEX_API_KEY']);
-    const id = waitingId(55, 'delivery-1', 'codex');
+    const id = waitingId(55, 'delivery-1');
     let parked = false;
     deps.resolveNative = async () => binding('claude');
     deps.resolveCodex = async () => binding('codex', { readiness: 'not-connected' });
     deps.waitForClaude = vi.fn(async () => { parked = true; return id; });
-    deps.parkedClaude = vi.fn(async (_req: LaunchRequest, provider?: string) => (parked && provider === 'codex' ? id : undefined));
+    // Parked on the shared session's waits (Claude's keys).
+    deps.parkedClaude = vi.fn(async (_req: LaunchRequest, provider?: string) => (parked && provider === undefined ? id : undefined));
     const workflows = createMemoryWorkflowStore();
     deps.workflows = createWorkflowRecorder({ store: workflows, log: () => {} });
     const launch = createLauncher(deps);
     expect(await launch(request())).toMatchObject({ reason: 'native_waiting_for_sign_in', message: 'Waiting for Codex to be signed in with ChatGPT', jobId: id });
-    expect(deps.waitForClaude).toHaveBeenCalledWith(expect.anything(), 'acme/web', 9, 12, 'not-connected', undefined, 'codex');
+    expect(deps.waitForClaude).toHaveBeenCalledWith(expect.anything(), 'acme/web', 9, 12, 'not-connected', undefined, 'codex', ['codex']);
     expect(await workflows.getWorkflow(55, '9-i12')).toMatchObject({ stage: 'awaiting-sign-in', message: 'The job waits for Codex to be signed in with ChatGPT before it can start.' });
-    // Claude's wait is looked up exactly as before (no provider argument), then Codex's.
-    expect(await launch(request())).toMatchObject({ reason: 'native_waiting_for_sign_in', jobId: id, message: 'Open the Codex sign-in request for this delivery' });
+    // The shared wait is looked up exactly as Claude's was (no provider argument), and keeps Codex's words.
+    expect(await launch(request())).toMatchObject({ reason: 'native_waiting_for_sign_in', jobId: id, provider: 'codex', message: 'Open the Codex sign-in request for this delivery' });
     expect(deps.parkedClaude).toHaveBeenCalledWith(expect.anything());
-    expect(deps.parkedClaude).toHaveBeenCalledWith(expect.anything(), 'codex');
     expect(deps.waitForClaude).toHaveBeenCalledOnce();
   });
 
@@ -173,9 +220,15 @@ describe('per-provider waiting words', () => {
     expect(waitingComment(link, 'worker-starting', undefined, 'codex')).toBeUndefined();
     expect(waitingComment('L', 'auth-required')).toBe('Claude needs you to sign in before this job can start: [sign in from Updraft](L) and it starts on its own.');
   });
+  it('asks for both logins when a job on both needs a new session, and only the lapsed one otherwise', () => {
+    expect(waitingComment('L', 'not-connected', undefined, 'claude', ['claude', 'codex']))
+      .toBe('This job uses your Claude and ChatGPT subscriptions: [sign in to both from Updraft](L) and it starts on its own.');
+    expect(waitingComment('L', 'environment-retiring', 'idle', 'claude', ['claude', 'codex'])).toContain('the previous session ended (it was idle for its whole idle limit)');
+    expect(waitingComment('L', 'expired', undefined, 'codex', ['claude', 'codex'])).toMatch(/^Codex needs you to sign in with ChatGPT/);
+  });
   it('gives the timeline Codex codes and next steps', () => {
     expect(signInWait('reconnect', { readiness: 'environment-retiring', retirement: 'lifetime' }, 'codex')).toMatchObject({
-      reason: 'reconnect_required', code: 'codex_session_lifetime', nextAction: expect.stringContaining('Codex page'),
+      reason: 'reconnect_required', code: 'codex_session_lifetime', nextAction: expect.stringContaining('Subscriptions page'),
     });
     expect(signInWait('sign-in', { readiness: 'expired' }, 'codex')).toMatchObject({ code: 'codex_expired' });
     expect(signInWait('sign-in', { readiness: 'expired' })).toMatchObject({ code: 'claude_expired', message: 'The job waits for a Claude subscription sign-in before it can start.' });
@@ -183,13 +236,16 @@ describe('per-provider waiting words', () => {
 });
 
 describe('subscription key scoping', () => {
-  it('drops only the session provider\'s own key', () => {
+  it('drops the keys of the logins a job runs on, and only those', () => {
     const keys = ['ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'KIRO_API_KEY'];
     expect(jobAgentKeys({ native: { workerId: 'managed-55' }, agentKeys: keys })).toEqual(['CODEX_API_KEY', 'KIRO_API_KEY']);
     expect(jobAgentKeys({ native: { workerId: 'managed-codex-55' }, agentKeys: keys })).toEqual(['ANTHROPIC_API_KEY', 'KIRO_API_KEY']);
     // A pinned worker is Claude's, as before; a native job without recorded keys gets none.
     expect(jobAgentKeys({ native: { workerId: 'worker-1' }, agentKeys: keys })).toEqual(['CODEX_API_KEY', 'KIRO_API_KEY']);
     expect(jobAgentKeys({ native: { workerId: 'managed-codex-55' } })).toEqual([]);
+    // A shared session's job: its recorded logins.
+    expect(jobAgentKeys({ native: { workerId: 'managed-55', logins: ['codex'] }, agentKeys: keys })).toEqual(['ANTHROPIC_API_KEY', 'KIRO_API_KEY']);
+    expect(jobAgentKeys({ native: { workerId: 'managed-55', logins: ['claude', 'codex'] }, agentKeys: keys })).toEqual(['KIRO_API_KEY']);
   });
 });
 
@@ -249,17 +305,20 @@ describe('Codex routing failures and explicit providers', () => {
     // Nothing was claimed: the redelivery, once Codex routing reads again, starts it on Codex.
     deps.resolveCodex = async () => binding('codex');
     const result = await createLauncher(deps)(request('codex-1'));
-    expect((await store.getJob(result.jobId!))!.native?.workerId).toBe('managed-codex-55');
+    expect((await store.getJob(result.jobId!))!.native).toMatchObject({ workerId: 'managed-55', logins: ['codex'] });
   });
 
   it('keeps Claude work, and workflows that never need Codex\'s key, going while Codex routing cannot be read', async () => {
-    await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
+    await publish(['ANTHROPIC_API_KEY']);
     deps.resolveNative = async () => binding('claude');
     deps.resolveCodex = async () => { throw throttled(); };
-    // Claude takes it (decided first): Codex's routing does not matter. Its Codex reviewer stays BYOK.
-    await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' });
     const claude = await createLauncher(deps)(request('claude-1'));
     expect((await store.getJob(claude.jobId!))!.native?.workerId).toBe('managed-55');
+    // A Claude workflow with a Codex reviewer may also be on the ChatGPT plan: Codex is decided on
+    // its own, so it waits for Codex's routing rather than run the reviewer on its key.
+    await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
+    await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+    await expect(createLauncher(deps)(request('both-1'))).rejects.toThrow('throttled');
     // A Kiro-only workflow runs on its own key as before.
     await publish(['KIRO_API_KEY']);
     await store.putAgentKeyMeta(55, { name: 'KIRO_API_KEY', updatedAt: 't', updatedBy: 'pat' });
@@ -318,12 +377,12 @@ describe('Codex routing failures and explicit providers', () => {
 
   it('names Codex explicitly on a wait\'s result and workflow, and on the redelivery that finds it', async () => {
     await publish(['CODEX_API_KEY']);
-    const id = waitingId(55, 'delivery-1', 'codex');
+    const id = waitingId(55, 'delivery-1');
     let parked = false;
     deps.resolveNative = async () => binding('claude');
     deps.resolveCodex = async () => binding('codex', { readiness: 'auth-required' });
     deps.waitForClaude = vi.fn(async () => { parked = true; return id; });
-    deps.parkedClaude = vi.fn(async (_req: LaunchRequest, provider?: string) => (parked && provider === 'codex' ? id : undefined));
+    deps.parkedClaude = vi.fn(async (_req: LaunchRequest, provider?: string) => (parked && provider === undefined ? id : undefined));
     const workflows = createMemoryWorkflowStore();
     deps.workflows = createWorkflowRecorder({ store: workflows, log: () => {} });
     const launch = createLauncher(deps);

@@ -95,7 +95,7 @@ describe('managed connection reservation', () => {
     });
     mocks.queued.mockResolvedValue([]);
     mocks.session.mockImplementation(async () => (current ? { ...current } : undefined));
-    mocks.reserve.mockImplementation(async (_id, previous) => {
+    mocks.reserve.mockImplementation(async (_id, previous, _image, _now, logins) => {
       if (previous?.generation !== current?.generation) return undefined;
       current = {
         generation: 'fixture-generation-' + (current?.generation ?? 'initial'),
@@ -103,6 +103,7 @@ describe('managed connection reservation', () => {
         requestedAt: clock,
         startupDeadline: clock + STARTUP_MS,
         admissionRequired: true,
+        ...(logins ? { logins } : {}),
       };
       return { ...current };
     });
@@ -126,28 +127,42 @@ describe('managed connection reservation', () => {
     expect(Object.keys(claude.cloud).sort()).toEqual(['brokerFunctionName', 'controlToken', 'imageVersion', 'region', 'workerId', 'workerVersion']);
     expect(claude.cloud.workerId).toBe('managed-55');
     vi.clearAllMocks();
-    mocks.vm.mockImplementation(async (command) => command instanceof RunMicrovmCommand ? { microvmId: 'mvm-codex' } : { state: 'RUNNING' });
+    mocks.vm.mockImplementation(async (command) => command instanceof RunMicrovmCommand ? { microvmId: 'mvm-shared' } : { state: 'RUNNING' });
     mocks.secret.mockResolvedValue({ SecretString: 'fixture-control-root-'.repeat(3) });
     current = undefined;
-    const codexAdmission = createClaudeAdmission('test', admissionFixture(undefined, () => current).db, 'codex');
-    let capable = false;
-    const capabilities = vi.fn(async () => ({ codex: capable }));
+    // An image verified to hold both logins: the new session holds both, on Claude's keys.
+    const capabilities = vi.fn(async () => ({ codex: true, logins: true }));
+    const sharedAdmission = createClaudeAdmission('test', admissionFixture(undefined, () => current).db);
+    const shared = managedClaude(env, { admission: sharedAdmission, disabled: async () => false, now: () => clock, capabilities })!;
+    expect(await shared.shared()).toBe(true);
+    await shared.start(55);
+    const [both] = payloads();
+    expect(both).toMatchObject({ version: '10', storage: 'ephemeral', cloud: { workerId: 'managed-55', logins: ['claude', 'codex'], workerVersion: 'tenant-browser-1' } });
+    expect(both.cloud).not.toHaveProperty('provider');
+    expect(mocks.reserve).toHaveBeenCalledWith(55, undefined, '10', clock, ['claude', 'codex']);
+    expect(await shared.holds(55, 'codex')).toBe(true);
+    expect((await sharedAdmission.list()).map((lease) => lease.provider)).toEqual([undefined]);
+    // A Codex-only session is never started again (review decision 2): refused before any reservation or launch.
+    vi.clearAllMocks();
+    const codexAdmission = createClaudeAdmission('test', admissionFixture(undefined, () => undefined).db, 'codex');
     const codex = managedClaude(env, { admission: codexAdmission, provider: 'codex', disabled: async () => false, now: () => clock, capabilities })!;
     expect(codex.provider).toBe('codex');
-    // An image not verified with Codex: refused before any reservation, launch or slot.
-    expect(await codex.available()).toBe(false);
     await expect(codex.start(55)).rejects.toThrow("not available on this deployment's worker image yet");
     expect(payloads()).toEqual([]);
     expect(await codexAdmission.list()).toEqual([]);
     expect(mocks.reserve).not.toHaveBeenCalled();
-    expect(capabilities).toHaveBeenCalledWith('10');
-    capable = true;
-    await codex.start(55);
-    const [started] = payloads();
-    expect(started).toMatchObject({ image: env.NATIVE_MANAGED_IMAGE_ARN, version: '10', storage: 'ephemeral',
-      cloud: { workerId: 'managed-codex-55', provider: 'codex', workerVersion: 'tenant-browser-1' } });
-    expect((await codex.route(55)).workerId).toBe('managed-codex-55');
-    expect((await codexAdmission.list()).map((lease) => lease.provider)).toEqual(['codex']);
+  });
+  it('keeps a live Claude-only session from before as it is: it holds Claude only, and serves until it ends', async () => {
+    await managed().start(55);
+    expect(current?.logins).toBeUndefined();
+    const shared = managedClaude(env, { admission, disabled: async () => false, now: () => clock, capabilities: async () => ({ codex: true, logins: true }) })!;
+    expect(await shared.holds(55, 'claude')).toBe(true);
+    expect(await shared.holds(55, 'codex')).toBe(false);
+    // Starting again reuses the running VM rather than replace it.
+    vi.clearAllMocks();
+    await shared.start(55);
+    expect(mocks.vm.mock.calls.some(([command]) => command instanceof RunMicrovmCommand)).toBe(false);
+    expect(current?.logins).toBeUndefined();
   });
   it('never judges, seals or stops a live Claude session from Codex\'s cleanup (#125)', async () => {
     // One shared registry, as deployed. A Claude session started before Codex sessions existed.
@@ -160,23 +175,22 @@ describe('managed connection reservation', () => {
     vi.clearAllMocks();
     // Codex's cleanup, long past every idle and lifetime limit and with connections paused, sees none of it.
     clock += 9 * 60 * 60_000;
-    const codex = managedClaude(env, { admission: createClaudeAdmission('test', fixture.db, 'codex'), provider: 'codex', disabled: async () => true, now: () => clock, capabilities: async () => ({ codex: true }) })!;
+    const codex = managedClaude(env, { admission: createClaudeAdmission('test', fixture.db, 'codex'), provider: 'codex', disabled: async () => true, now: () => clock, capabilities: async () => ({ codex: true, logins: true }) })!;
     expect(await codex.reconcile()).toEqual({ released: 0, failed: 0 });
     expect(mocks.retire).not.toHaveBeenCalled();
     expect(mocks.vm).not.toHaveBeenCalled();
     expect((await claudeAdmission.list()).map((l) => l.generation)).toEqual([lease!.generation]);
     expect(current?.retiring).toBeUndefined();
   });
-  it('never launches a reserved Codex session on an image version not verified with Codex', async () => {
-    // The latest image is verified, but the session reserved earlier is on one that is not.
-    const capabilities = vi.fn(async (version: string) => ({ codex: version === '11' }));
-    const codex = managedClaude({ ...env, NATIVE_MANAGED_IMAGE_VERSION: '11' }, { admission: createClaudeAdmission('test', admissionFixture(undefined, () => current).db, 'codex'),
-      provider: 'codex', disabled: async () => false, now: () => clock, capabilities })!;
+  it('never asks a reserved session to hold Codex on an image version not verified to hold both logins', async () => {
+    // The latest image is verified, but the session reserved earlier for both logins is on one that is not.
+    const capabilities = vi.fn(async (version: string) => ({ codex: version === '11', logins: version === '11' }));
+    const shared = managedClaude({ ...env, NATIVE_MANAGED_IMAGE_VERSION: '11' }, { admission, disabled: async () => false, now: () => clock, capabilities })!;
     mocks.reserve.mockImplementation(async () => {
-      current = { generation: 'old-image-gen', imageVersion: '10', requestedAt: clock, startupDeadline: clock + STARTUP_MS, admissionRequired: true };
+      current = { generation: 'old-image-gen', imageVersion: '10', requestedAt: clock, startupDeadline: clock + STARTUP_MS, admissionRequired: true, logins: ['claude', 'codex'] };
       return { ...current };
     });
-    await expect(codex.start(55)).rejects.toThrow("not available on this deployment's worker image yet");
+    await expect(shared.start(55)).rejects.toThrow("not available on this deployment's worker image yet");
     expect(mocks.vm.mock.calls.some(([command]) => command instanceof RunMicrovmCommand)).toBe(false);
     expect(mocks.retire).toHaveBeenCalledWith(55, expect.objectContaining({ generation: 'old-image-gen' }), expect.anything(), null, 'image-blocked');
   });

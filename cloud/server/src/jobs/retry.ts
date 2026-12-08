@@ -172,7 +172,7 @@ export function createRetryHandler({ store, launch, readEvent, appBot, now = Dat
     let result;
     try {
       const bot = await appBot?.();
-      result = await launch({ installationId, deliveryId: retryDeliveryId(jobId), eventName: job.eventName, ...(bot ? { appBot: bot } : {}), body, payload, retry: true, retryRuntime: { ...(job.native ? { workerId: job.native.workerId } : {}), ...(job.stop ? { resumeOf: jobId } : {}) }, jobId: child });
+      result = await launch({ installationId, deliveryId: retryDeliveryId(jobId), eventName: job.eventName, ...(bot ? { appBot: bot } : {}), body, payload, retry: true, retryRuntime: { ...(job.native ? { workerId: job.native.workerId, ...(job.native.logins ? { logins: job.native.logins } : {}) } : {}), ...(job.stop ? { resumeOf: jobId } : {}) }, jobId: child });
     } catch (err) {
       log({ installationId, jobId, error: 'retry failed before launching', name: errorClassOf(err) });
       await giveBack();
