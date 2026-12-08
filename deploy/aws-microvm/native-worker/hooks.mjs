@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { loadConfig } from './policy.mjs';
 import { assertEphemeralHome, startService } from './service.mjs';
-import { startBrowserLogin } from './browser-login.mjs';
+import { LOGIN_PORTS, startBrowserLogin } from './browser-login.mjs';
+import { assertLoginPortsGuarded, installLoginPortGuard, workerIdentities } from './login-ports.mjs';
 import { startProbe } from './probe.mjs';
 import { cloudConfig, cloudLogins, startCloudWorker } from './cloud.mjs';
 
@@ -53,6 +54,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
           const lifecycle = JSON.parse(body);
           const { storage, fileSystemId, accessPointId, codexAccessPointId, cloud: cloudSettings } = bootPayload(lifecycle.runHookPayload);
           const ephemeral = storage === 'ephemeral';
+          // A Cloud session's sign-in listeners trust the gateway, so before any of them, or any
+          // CLI process, starts: no local identity but root may reach their ports (login-ports.mjs).
+          // Independent of the per-job filter and agent isolation; failing to install fails the boot.
+          const signIn = ephemeral && cloudSettings ? cloudLogins(cloudSettings) : [];
+          if (signIn.length) {
+            phase = 'sign-in-port-guard';
+            await installLoginPortGuard();
+          }
           const storageArgs = ephemeral ? ['--ephemeral'] : [fileSystemId, accessPointId, ...(codexAccessPointId ? [codexAccessPointId] : [])];
           phase = 'credential-storage';
           await new Promise((resolve, reject) => execFile('/bin/sh', ['/opt/updraft/native-worker/mount-home.sh', ...storageArgs],
@@ -71,9 +80,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
             phase = 'health-listener';
             probe = await startProbe(config);
             // One sign-in listener per login the session holds, each as its own CLI's identity.
-            if (ephemeral && cloudSettings) {
+            if (signIn.length) {
               phase = 'browser-login-listener';
-              for (const provider of cloudLogins(cloudSettings)) logins.push(await startBrowserLogin(config, provider));
+              for (const provider of signIn) logins.push(await startBrowserLogin(config, provider));
+              // Proved before registration, so before any assignment: every listener refuses the
+              // job's and each CLI's identity, in both directions.
+              phase = 'sign-in-port-check';
+              await assertLoginPortsGuarded(signIn.map((provider) => LOGIN_PORTS[provider]), workerIdentities(config));
             }
           } catch (error) { for (const login of logins) login.kill(); await probe?.close(); await service.close(); throw error; }
           if (cloudSettings) {

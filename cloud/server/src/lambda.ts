@@ -192,7 +192,7 @@ const app = createApp({
           codexAvailable: async () => (await managedCodexWorker?.available()) ?? false }),
         // Codex on a ChatGPT plan (#125): a managed session only, on the same image. No pinned route.
         ...(managedCodexWorker ? { nativeCodex: createNativeSettingsService({ github, store, provider: 'codex',
-          managed: { ...managedCodexWorker, grant: (route) => browserLoginGrant(managedCodexWorker.imageArn, route, '/codex-login') },
+          managed: { ...managedCodexWorker, grant: (route) => browserLoginGrant(managedCodexWorker.imageArn, route, '/codex-login', managedCodexWorker.loginPort) },
           mode: createNativeModeStore(tableName), workers: createNativeStore(tableName),
           otherTriggers: claudeTriggers }) } : {}),
         workflows: createWorkflowService({ store: createDynamoWorkflowStore(tableName), jobs: store, pauses: store, github }),

@@ -83,14 +83,25 @@ one cannot see the other's files through it.
   UID: Claude's on 8081 as today, Codex's on 8082. Cloud's grant (`browser-login.ts`) is scoped to
   the provider's port, so a Claude sign-in grant cannot open the Codex flow and the reverse. The
   frames check the port they were granted (`claudeLoginFrame.ts`: 8081, `codexLoginFrame.ts`: 8082).
+  A Codex VM on an image from before this split listens on 8081, and such a session may still be
+  live after the deploy. So Codex's grant port is the session image's, from its capability record:
+  the image build records `codexLoginPort: 8082` beside `codex: true` only after the smoke check
+  reached 8082, and a record without it means 8081. That grant is flagged `legacyPort`, and the
+  Codex frame accepts 8081 only with that flag.
   To verify live: the MicroVM application ingress serves a second port to a port-scoped token.
   Fallback if it does not: one root-owned front on 8081 that routes `/claude-login` and
   `/codex-login` to per-UID listeners on private Unix sockets.
 - **Local reach to the privileged ports.** Both CLIs have outbound network (they must reach their
-  providers). The boot-time packet filter drops connections from any non-root UID over loopback to
-  9000, 8081 and 8082, so a compromised CLI cannot drive the other provider's sign-in listener or the
-  lifecycle hook. This extends the hook-port rule the runner already installs (`isolation.mjs`) to
-  the supervisor's own startup, before any CLI starts.
+  providers). The boot-time packet filter (`login-ports.mjs`, its own nftables table
+  `updraft_login_ports`) drops connections from any non-root UID over loopback to 9000, 8081 and
+  8082, so a compromised CLI cannot drive the other provider's sign-in listener or the lifecycle
+  hook. `hooks.mjs` installs and lists it back before mounting storage or starting the service,
+  either listener or any CLI process, whether or not jobs run with agent isolation; it is never
+  removed while the VM lives. Once the listeners are up, and before the worker registers (so before
+  any assignment), the boot proves it: root reaches each listener, and the job's, Claude's and
+  Codex's UIDs are each refused on every listening port, on loopback and the VM's own addresses.
+  Any failure fails the boot, so the worker never registers. The runner's per-job filter
+  (`isolation.mjs`) keeps the same rules, in its own table.
 
 ### Threat model
 
@@ -139,9 +150,11 @@ CLIs. It gains a third identity and two homes, each with its own synthetic login
    `workRoot`; a Codex parent not private to `codexUid`.
 7. A leftover `<credential home>/codex` stops Codex with its fixed reason and leaves the directory
    untouched; Claude still runs.
-8. Loopback connections from 1001 and 1002 to 8081, 8082 and 9000 are dropped. This is the
-   runner's nftables filter, installed and listed back by its isolation self-test before each job;
-   its rules are unit-tested (`native-cloud.test.mjs`). `security-check.mjs` does not install
+8. Loopback connections from 1001 and 1002 to 8081, 8082 and 9000 are dropped from boot, before
+   any CLI starts (`login-ports.mjs`): every boot installs the table, lists it back and proves the
+   refusal with real connections as each UID, or fails. The image build's smoke check boots a real
+   VM, so a version whose guard does not hold is never recorded. Its rules, order and failure paths
+   are unit-tested (`native-login-ports.test.mjs`). `security-check.mjs` does not install
    nftables.
 9. One supervisor serves both: a Claude session and a Codex session each start only their own CLI,
    as their own UID, with their own login checked before each. (The supervisor runs one session at
