@@ -5,7 +5,7 @@ import type { Store, Tenant } from '../store/store.js';
 import { routeWorkerVersion } from './readiness.js';
 import { legacyNativeTriggers, sameNativeTrigger, type NativeRoute, type NativeTrigger } from './route.js';
 import type { ClaudeSessions } from './sessions.js';
-import type { NativeModeStore, NativeStore } from './store.js';
+import type { NativeHold, NativeModeStore, NativeStore } from './store.js';
 import { CODEX_UNAVAILABLE, providerKeys, type NativeProvider } from './provider.js';
 
 /** Per-installation UI state. Claude's native credentials never enter the application. */
@@ -36,33 +36,56 @@ export function createNativeSettingsService(d: {
   /** Whose page this is: Claude (the default, as before) or Codex on a ChatGPT plan (#125). */
   provider?: NativeProvider;
   /**
-   * The triggers the other provider's subscription has chosen. A trigger is the subscription
-   * route of one provider at most, so the console never offers one already taken by the other
-   * (dispatch decides Claude first regardless, so a label never starts two jobs).
+   * The triggers the other provider's subscription has chosen, kept while its routing is off, and
+   * whether it is on. A trigger is the list pick of one provider at most, so the console never
+   * offers one already taken by the other (dispatch decides Claude first regardless, so a label
+   * never starts two jobs), and turning a subscription back on never finds its picks taken.
    */
-  otherTriggers?(installationId: number): Promise<NativeTrigger[]>;
+  otherTriggers?(installationId: number): Promise<NativeHold>;
   /** Claude's page only: whether Connect ChatGPT can be offered on this deployment (#125). */
   codexAvailable?(): Promise<boolean>;
 }) {
   const now = d.now ?? Date.now;
   const provider = d.provider ?? 'claude';
   const keys = providerKeys(provider);
+  const otherKey = providerKeys(provider === 'claude' ? 'codex' : 'claude').apiKey;
   const name = keys.name;
   const replacementState = (vm: string | null | undefined) =>
     vm === null || vm === 'TERMINATED' ? 'stopped' as const : vm === 'TERMINATING' ? 'stopping' as const : 'required' as const;
   const route = (id: number) => d.route?.installationId === id ? Promise.resolve(d.route) : d.managed?.route(id);
-  async function availableTriggers(tenant?: Tenant): Promise<NativeTrigger[]> {
+  /** Published triggers whose workflows need this provider's key; `shared`: some also need the other's. */
+  async function availableTriggers(tenant?: Tenant): Promise<(NativeTrigger & { shared: boolean })[]> {
     if (!d.store || tenant?.activeConfigVersion === undefined) return [];
     const config = await d.store.getConfigVersion(tenant.installationId, tenant.activeConfigVersion, { consistent: true });
-    return Object.entries(config?.dispatch?.repositories ?? {}).flatMap(([repository, rule]) =>
-      rule.paused ? [] : [...new Set(rule.triggers.filter((t) => (t.keys ?? rule.keys)?.includes(keys.apiKey)).map((t) => t.label))].map((label) => ({ repository, repositoryId: rule.id, label })));
+    return Object.entries(config?.dispatch?.repositories ?? {}).flatMap(([repository, rule]) => {
+      if (rule.paused) return [];
+      const mine = rule.triggers.filter((t) => (t.keys ?? rule.keys)?.includes(keys.apiKey));
+      return [...new Set(mine.map((t) => t.label))].map((label) => ({ repository, repositoryId: rule.id, label,
+        shared: mine.some((t) => t.label === label && !!(t.keys ?? rule.keys)?.includes(otherKey)) }));
+    });
   }
-  /** Published triggers this provider may take: its workflows', less those the other provider's subscription holds. */
-  async function offeredTriggers(tenant?: Tenant): Promise<NativeTrigger[]> {
+  /**
+   * Published triggers this provider may take: its workflows', less those the other provider's
+   * subscription holds. A hold counts only where the other provider could take the trigger (its
+   * workflow needs that provider's key too); the holds are read only while that routing is on.
+   */
+  /**
+   * `offered`: what this provider's list of picks may choose: every trigger whose workflows need
+   * this provider's key, less those `reserved` (saved picks of the other subscription a workflow
+   * there could run on, kept while its routing is off). `eligible`: all of them: Claude's page may
+   * keep any on the API key, since a reserved label can also carry another actor's workflow only
+   * Claude can take (route.ts, claudeTakes; Codex still takes its own). `held`: the reserved ones
+   * that route to the other subscription today (its routing on).
+   */
+  async function triggerChoices(tenant?: Tenant): Promise<{ offered: NativeTrigger[]; eligible: NativeTrigger[]; reserved: NativeTrigger[]; held: NativeTrigger[] }> {
     const all = await availableTriggers(tenant);
-    if (!d.otherTriggers || !tenant) return all;
-    const taken = await d.otherTriggers(tenant.installationId).catch(() => [] as NativeTrigger[]);
-    return all.filter((t) => !taken.some((other) => sameNativeTrigger(other, t)));
+    const strip = (list: typeof all) => list.map(({ shared: _shared, ...t }) => t);
+    const none: NativeHold = { triggers: [], enabled: false };
+    // An unreadable hold reserves nothing, and its picks are checked again when it is turned on.
+    const hold = d.otherTriggers && tenant ? await d.otherTriggers(tenant.installationId).catch(() => none) : none;
+    const isReserved = (t: (typeof all)[number]) => t.shared && hold.triggers.some((other) => sameNativeTrigger(other, t));
+    const reserved = strip(all.filter(isReserved));
+    return { offered: strip(all.filter((t) => !isReserved(t))), eligible: strip(all), reserved, held: hold.enabled ? reserved : [] };
   }
 
   /**
@@ -95,7 +118,7 @@ export function createNativeSettingsService(d: {
     const [mode, worker, available] = await Promise.all([
       d.mode.snapshot(r.installationId, r.workerId),
       d.workers.get(r.installationId, r.workerId),
-      offeredTriggers(membership?.tenant),
+      triggerChoices(membership?.tenant),
     ]);
     const stale = !worker || worker.microvmId !== r.microvmId || worker.imageVersion !== r.imageVersion || worker.fenced === true || now() - worker.heartbeatAt > 60_000;
     const managed = r !== d.route ? d.managed : undefined;
@@ -131,7 +154,14 @@ export function createNativeSettingsService(d: {
       managed: Boolean(d.managed && r !== d.route),
       browserLogin: Boolean(r === d.route ? d.loginGrant : d.managed) && membership?.summary?.role === 'owner' && membership?.tenant?.status === 'active',
       triggers: mode.triggers ?? legacyNativeTriggers(r),
-      availableTriggers: available,
+      // Claude's page: every Claude workflow uses the subscription, less these (route.ts, claudeTakes).
+      ...(provider === 'claude' ? { all: mode.all === true, excluded: mode.excluded ?? [] } : {}),
+      // Claude's page lists every Claude trigger, marking those whose Codex workflows the ChatGPT
+      // plan takes; its list of picks may still choose only the others (`update`).
+      availableTriggers: provider === 'claude' ? available.eligible : available.offered,
+      // `codexHeld`: Codex's workflows there run on the ChatGPT plan now; `codexSaved`: chosen on the
+      // ChatGPT page, held for it even while its routing is off, so Claude's picks cannot take them.
+      ...(provider === 'claude' ? { codexHeld: available.held, codexSaved: available.reserved } : {}),
       repository: r.repository,
       labels: r.labels,
       worker: worker ? {
@@ -235,7 +265,14 @@ export function createNativeSettingsService(d: {
       }
       return view(caller, installationId);
     },
-    async update(caller: Caller, installationId: number, enabled: boolean, selection?: NativeTrigger[]) {
+    /**
+     * `selection`: only these triggers. `everyWorkflow` (Claude only): every Claude workflow, less
+     * its `excluded`. Neither: the stored routing; a first Claude enable with nothing chosen yet is
+     * every Claude workflow, so choosing the subscription is the whole setup.
+     */
+    async update(caller: Caller, installationId: number, enabled: boolean, selection?: NativeTrigger[], everyWorkflow?: { excluded: NativeTrigger[] }) {
+      if (everyWorkflow && selection) throw new FlowError('invalid_settings', 409, 'Choose either every workflow or a list of triggers, not both');
+      if (everyWorkflow && provider !== 'claude') throw new FlowError('invalid_settings', 409, `${name} subscription routing uses the triggers you choose`);
       const context = await d.github.configContext(caller, installationId);
       const r = await route(installationId);
       if (!r || r.installationId !== installationId) {
@@ -243,29 +280,51 @@ export function createNativeSettingsService(d: {
       }
       // Read the dispatch revision first: any enqueue after this invalidates the commit.
       const mode = await d.mode.snapshot(r.installationId, r.workerId);
-      const triggers = selection?.filter((item, index) =>
-        selection.findIndex((trigger) => sameNativeTrigger(trigger, item)) === index) ?? mode.triggers;
-      if (selection) {
-        const available = await offeredTriggers(context.tenant);
+      const unique = (list: NativeTrigger[]) => list.filter((item, index) => list.findIndex((trigger) => sameNativeTrigger(trigger, item)) === index);
+      const firstChoice = provider === 'claude' && enabled && !selection && !everyWorkflow && !mode.all && mode.triggers === undefined && legacyNativeTriggers(r).length === 0;
+      const all = everyWorkflow ? true : selection ? false : mode.all === true || firstChoice;
+      const triggers = all ? undefined : selection ? unique(selection) : mode.triggers;
+      const excluded = everyWorkflow ? unique(everyWorkflow.excluded) : mode.excluded ?? [];
+      if (selection || everyWorkflow) {
+        const choices = await triggerChoices(context.tenant);
         const reachable = new Set(context.repositories.map((repo) => repo.id));
-        if (selection.some((item) => !reachable.has(item.repositoryId) || !available.some((trigger) => sameNativeTrigger(trigger, item)))) {
+        const within = (list: NativeTrigger[]) => (item: NativeTrigger) => reachable.has(item.repositoryId) && list.some((trigger) => sameNativeTrigger(trigger, item));
+        const offered = within(choices.offered);
+        // Any Claude trigger may be kept on the API key, a held one included (triggerChoices).
+        const excludable = within(choices.eligible);
+        if (selection?.some((item) => !offered(item))) {
           throw new FlowError('invalid_settings', 409, 'Choose triggers from reachable repositories in the active configuration');
         }
+        // An exclusion already saved may name a trigger since unpublished: it is kept, never refused.
+        if (everyWorkflow?.excluded.some((item) => !excludable(item) && !(mode.excluded ?? []).some((kept) => sameNativeTrigger(kept, item)))) {
+          throw new FlowError('invalid_settings', 409, 'Keep on the API key only triggers from reachable repositories in the active configuration');
+        }
       }
-      if (enabled && (triggers ?? legacyNativeTriggers(r)).length === 0) {
+      if (enabled && !all && (triggers ?? legacyNativeTriggers(r)).length === 0) {
         throw new FlowError('invalid_settings', 409, 'Choose at least one published workflow trigger for subscription jobs');
+      }
+      // Turning routing on with saved picks (no new list): the other subscription may have chosen
+      // some of them since (an earlier deployment, or while this one was off). Both would claim the
+      // label, and only Claude's would run, so say which and how to settle it rather than enable.
+      if (enabled && !selection && !all && triggers?.length) {
+        const { reserved } = await triggerChoices(context.tenant);
+        const clash = triggers.filter((t) => reserved.some((other) => sameNativeTrigger(other, t)));
+        if (clash.length) {
+          const other = provider === 'claude' ? 'ChatGPT' : 'Claude';
+          throw new FlowError('invalid_settings', 409, `${clash.map((t) => `${t.repository} · ${t.label}`).join(', ')} ${clash.length > 1 ? 'are' : 'is'} also chosen on the ${other} page. Clear ${clash.length > 1 ? 'them' : 'it'} there or here, then turn this subscription on.`);
+        }
       }
       const worker = await d.workers.get(r.installationId, r.workerId);
       if (worker?.active || worker?.settling) {
         throw new FlowError('invalid_settings', 409, 'Wait for the current subscription job to finish before changing authentication mode');
       }
-      if ((!enabled || selection !== undefined) && (await d.workers.queued(r.installationId, r.workerId)).length > 0) {
+      if ((!enabled || selection !== undefined || everyWorkflow !== undefined) && (await d.workers.queued(r.installationId, r.workerId)).length > 0) {
         throw new FlowError('invalid_settings', 409, 'Wait for queued subscription jobs to finish or expire before changing routing');
       }
       if (enabled && r === d.route && (!worker || worker.fenced || worker.auth !== 'connected' || now() - worker.heartbeatAt > 60_000)) {
         throw new FlowError('invalid_settings', 409, `Sign in directly to ${name} on the worker and ensure it is connected before enabling subscription jobs`);
       }
-      if (!await d.mode.setEnabled(r.installationId, r.workerId, enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(triggers ? { triggers } : {}) })) {
+      if (!await d.mode.setEnabled(r.installationId, r.workerId, enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(all ? { all: true, excluded } : triggers ? { triggers } : {}) })) {
         throw new FlowError('invalid_settings', 409, 'Worker or queued jobs changed; refresh the status and try again');
       }
       return view(caller, installationId);

@@ -85,14 +85,58 @@ describe('guided Claude connection', () => {
     );
     expect(setNativeClaudeMode).not.toHaveBeenCalled();
   });
-  it('saves routing separately without enabling subscription billing', async () => {
+  it('defaults to every Claude workflow, so choosing the subscription is the whole setup', async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const setNativeClaudeMode = vi.fn().mockResolvedValue({ ...ready, enabled: true, all: true, excluded: [] });
+    show(fakeApi({ nativeClaude: async () => ({ ...ready, triggers: [] }), setNativeClaudeMode }));
+    expect(await screen.findByRole('radio', { name: /Every Claude workflow/ })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: /acme\/test-repo/ })).toBeChecked();
+    await user.click(screen.getByRole('button', { name: 'Use subscription' }));
+    expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/every Claude workflow/));
+    await waitFor(() => expect(setNativeClaudeMode).toHaveBeenCalledWith(55, true, { all: true, excluded: [] }));
+    confirm.mockRestore();
+  });
+  it('keeps a cleared workflow on the API key, without enabling subscription billing', async () => {
     const user = userEvent.setup();
     const setNativeClaudeMode = vi.fn().mockResolvedValue(ready);
-    show(fakeApi({ nativeClaude: async () => ({ ...ready, triggers: [] }), setNativeClaudeMode }));
-    expect(await screen.findByRole('button', { name: 'Use subscription' })).toBeDisabled();
-    await user.click(screen.getByRole('checkbox'));
-    await user.click(screen.getByRole('button', { name: 'Save workflow triggers' }));
-    await waitFor(() => expect(setNativeClaudeMode).toHaveBeenCalledWith(55, false, [trigger]));
+    show(fakeApi({ nativeClaude: async () => ({ ...ready, triggers: [], all: true, excluded: [] }), setNativeClaudeMode }));
+    await user.click(await screen.findByRole('checkbox', { name: /acme\/test-repo/ }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(setNativeClaudeMode).toHaveBeenCalledWith(55, false, { all: true, excluded: [trigger] }));
+  });
+  it('keeps an earlier list of picked triggers, and can switch it to every Claude workflow', async () => {
+    const user = userEvent.setup();
+    const setNativeClaudeMode = vi.fn().mockResolvedValue(ready);
+    show(fakeApi({ nativeClaude: async () => ready, setNativeClaudeMode }));
+    expect(await screen.findByRole('radio', { name: /Only the ones I pick/ })).toBeChecked();
+    await user.click(screen.getByRole('checkbox', { name: /acme\/test-repo/ }));
+    expect(screen.getByRole('button', { name: 'Use subscription' })).toBeDisabled();
+    await user.click(screen.getByRole('radio', { name: /Every Claude workflow/ }));
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(setNativeClaudeMode).toHaveBeenCalledWith(55, false, { all: true, excluded: [] }));
+  });
+  it('marks a label whose Codex workflows use the ChatGPT plan, and still lets it be kept on the API key', async () => {
+    const user = userEvent.setup();
+    const held: NativeClaudeView = { ...ready, triggers: [], all: true, excluded: [], codexHeld: [trigger] };
+    const setNativeClaudeMode = vi.fn().mockResolvedValue({ ...held, excluded: [trigger] });
+    show(fakeApi({ nativeClaude: async () => held, setNativeClaudeMode }));
+    const box = await screen.findByRole('checkbox', { name: /its Codex workflows use the ChatGPT plan/ });
+    expect(box).toBeEnabled();
+    await user.click(box);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(setNativeClaudeMode).toHaveBeenCalledWith(55, false, { all: true, excluded: [trigger] }));
+    // A list of picks cannot take it from Codex.
+    await user.click(screen.getByRole('radio', { name: /Only the ones I pick/ }));
+    expect(screen.getByRole('checkbox', { name: /on the ChatGPT plan/ })).toBeDisabled();
+  });
+  it('keeps a label chosen on the ChatGPT page out of a list of picks while Codex is off', async () => {
+    const user = userEvent.setup();
+    show(fakeApi({ nativeClaude: async () => ({ ...ready, triggers: [], all: true, excluded: [], codexHeld: [], codexSaved: [trigger] }) }));
+    // Every Claude workflow: it runs on Claude while Codex is off, so it is not marked and can be cleared.
+    expect(await screen.findByRole('checkbox', { name: 'acme/test-repo · updraft-native-test' })).toBeEnabled();
+    await user.click(screen.getByRole('radio', { name: /Only the ones I pick/ }));
+    expect(screen.getByRole('checkbox', { name: /chosen on the ChatGPT page, which is off/ })).toBeDisabled();
   });
   it('requires confirmation before enabling billing', async () => {
     const user = userEvent.setup();

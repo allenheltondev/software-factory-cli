@@ -407,15 +407,20 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
     app.put(`/v1/installations/:id/${path}`, async (c) => {
       const id = positive(c.req.param('id'));
       if (!id) return c.json({ error: 'not_found' }, 404);
-      const input = (await c.req.json().catch(() => null)) as { enabled?: unknown; triggers?: unknown } | null;
-      if (!input || typeof input.enabled !== 'boolean' || Object.keys(input).some((key) => key !== 'enabled' && key !== 'triggers')) return c.json({ error: 'bad_request' }, 400);
-      const triggers = input.triggers;
-      if (triggers !== undefined && (!Array.isArray(triggers) || triggers.length > 200 || triggers.some((t) =>
+      const input = (await c.req.json().catch(() => null)) as { enabled?: unknown; triggers?: unknown; all?: unknown; excluded?: unknown } | null;
+      // `triggers`: only these. `all: true` (with any `excluded` kept on the API key): every Claude workflow.
+      if (!input || typeof input.enabled !== 'boolean' || Object.keys(input).some((key) => !['enabled', 'triggers', 'all', 'excluded'].includes(key))) return c.json({ error: 'bad_request' }, 400);
+      if (input.all !== undefined && input.all !== true) return c.json({ error: 'bad_request' }, 400);
+      if (input.excluded !== undefined && input.all !== true) return c.json({ error: 'bad_request' }, 400);
+      if (input.all === true && input.triggers !== undefined) return c.json({ error: 'bad_request' }, 400);
+      const validList = (list: unknown) => list === undefined || (Array.isArray(list) && list.length <= 200 && !list.some((t) =>
         !t || typeof t !== 'object' || Object.keys(t).sort().join(',') !== 'label,repository,repositoryId' ||
         !Number.isSafeInteger(t.repositoryId) || t.repositoryId <= 0 ||
         typeof t.repository !== 'string' || t.repository.length > 256 || !/^[\w.-]+\/[\w.-]+$/.test(t.repository) ||
-        typeof t.label !== 'string' || !t.label.trim() || t.label.length > 100))) return c.json({ error: 'bad_request' }, 400);
-      return c.json(await service.update(c.get('caller'), id, input.enabled, triggers as NativeTrigger[] | undefined));
+        typeof t.label !== 'string' || !t.label.trim() || t.label.length > 100));
+      if (!validList(input.triggers) || !validList(input.excluded)) return c.json({ error: 'bad_request' }, 400);
+      return c.json(await service.update(c.get('caller'), id, input.enabled, input.triggers as NativeTrigger[] | undefined,
+        input.all === true ? { excluded: (input.excluded ?? []) as NativeTrigger[] } : undefined));
     });
   }
 

@@ -6,7 +6,7 @@ import { workflowIsPaused } from './stop.js';
 import { WorkflowPausedError } from './workflow-gate.js';
 import type { NativeMode } from '../native/store.js';
 import { randomBytes } from 'node:crypto';
-import { legacyNativeTriggers, sameNativeRepository, sameNativeTrigger, nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from '../native/route.js';
+import { claudeTakes, legacyNativeTriggers, sameNativeRepository, sameNativeTrigger, nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from '../native/route.js';
 import { hashToken, jobPaths } from '../broker/broker.js';
 import { NativeEnqueueRejectedError, type Job, type QuotaLimit, type Quotas, type Store } from '../store/store.js';
 import { decideDispatch, decidePullRequestDispatch, PULL_REQUEST_ACTIONS, pullRequestOfPayload } from '../tenants/dispatch.js';
@@ -483,7 +483,7 @@ export function createLauncher(deps: LaunchDeps) {
         // A failed read is retryable; a missing record is unknown, never evidence of API origin.
         // With Codex's routing unreadable, an unknown origin could be Codex's: fail, retryably.
         if (!originJob && codexFailure !== undefined) throw codexFailure;
-        if (!originJob && (mode?.triggers !== undefined || triggers.some((t) => sameNativeRepository(t, d)) || codexTriggers.some((t) => sameNativeRepository(t, d)))) {
+        if (!originJob && (mode?.all || mode?.triggers !== undefined || triggers.some((t) => sameNativeRepository(t, d)) || codexTriggers.some((t) => sameNativeRepository(t, d)))) {
           return skip('not_dispatched', { reason: 'native_workflow_unknown', message: 'No kept job identifies this pull request runtime' });
         }
         workerId = originJob?.native?.workerId ?? workerId;
@@ -525,12 +525,33 @@ export function createLauncher(deps: LaunchDeps) {
 
     // Pinned to the Codex worker while its routing could not be read: retry, never reroute.
     if (codexFailure !== undefined && parseManagedWorkerId(workerId)?.provider === 'codex') throw codexFailure;
-    const selected = isIssue && !req.retryRuntime && (mode?.triggers === undefined || decision.keys?.includes('ANTHROPIC_API_KEY')) && triggers.some((t) => sameNativeTrigger(t, decision));
+    // The keys this delivery's workflow needs. A version published before keys were recorded has
+    // them read from its bundle (bundleKeys) here, before the route is chosen, so that a legacy
+    // workflow routes on what it really runs, as a newer one does, rather than fall to an API key.
+    // The same keys are checked and handed to the job below.
+    let workflowKeys = decision.keys;
+    if (workflowKeys === null && isIssue) {
+      workflowKeys = deps.bundleKeys
+        ? await deps.bundleKeys.forEvent(req.installationId, configVersion, {
+            repositoryFullName: req.payload.repository?.full_name,
+            repositoryId: req.payload.repository?.id,
+            label: req.payload.label?.name,
+            sender: req.payload.sender?.login,
+          })
+        : null;
+    }
+    // Claude's subscription for every Claude workflow (`all`) yields a trigger the owner put on the
+    // ChatGPT plan, while Codex's routing is on. With Codex's routing unreadable, a workflow that
+    // needs both keys may be one: it fails retryably rather than take a route it may not have.
+    const issueWork = isIssue && !req.retryRuntime;
+    if (issueWork && mode?.all && codexFailure !== undefined && workflowKeys?.includes('ANTHROPIC_API_KEY') && workflowKeys.includes('CODEX_API_KEY')) throw codexFailure;
+    const codexHeld = issueWork && mode?.all && codexBinding && codexTriggers.length > 0 && (codexMode?.enabled ?? await codexBinding.enabled?.() ?? false) ? codexTriggers : [];
+    const selected = issueWork && claudeTakes(mode, binding ? legacyNativeTriggers(binding.route) : [], decision, workflowKeys, codexHeld);
     const candidate = binding && (selected || workerId === binding.route.workerId) ? binding : undefined;
     const claudeNative = candidate && (mode?.enabled ?? await candidate.enabled?.() ?? true) ? candidate : undefined;
     // Codex's routing unreadable, for an issue Claude does not take whose workflow needs Codex's
     // key: it may be a ChatGPT-plan trigger, so it fails retryably rather than run on the API key.
-    if (codexFailure !== undefined && !claudeNative && isIssue && decision.keys?.includes('CODEX_API_KEY')) throw codexFailure;
+    if (codexFailure !== undefined && !claudeNative && isIssue && workflowKeys?.includes('CODEX_API_KEY')) throw codexFailure;
     // One route per delivery, never two jobs: Claude's subscription is decided first, exactly as
     // before. Only when it does not take the delivery may Codex's: a workflow that needs Codex's
     // key, on a trigger the owner chose for the ChatGPT plan, or work whose runtime (a pull
@@ -538,7 +559,7 @@ export function createLauncher(deps: LaunchDeps) {
     // never moves to Codex, and nothing falls back from Codex to an API key or back.
     const codexWanted = !!codexBinding && !claudeNative && (workerId !== undefined
       ? workerId === codexBinding.route.workerId
-      : isIssue && !req.retryRuntime && !!decision.keys?.includes('CODEX_API_KEY') && codexTriggers.some((t) => sameNativeTrigger(t, decision)));
+      : isIssue && !req.retryRuntime && !!workflowKeys?.includes('CODEX_API_KEY') && codexTriggers.some((t) => sameNativeTrigger(t, decision)));
     const codexNative = codexWanted && (codexMode?.enabled ?? await codexBinding!.enabled?.() ?? false) ? codexBinding : undefined;
     const native = claudeNative ?? codexNative;
     const nativeMode = claudeNative ? mode : codexNative ? codexMode : undefined;
@@ -624,18 +645,9 @@ export function createLauncher(deps: LaunchDeps) {
     // Refused here, with the reason recorded for the console, rather than failing in a microVM
     // we pay for. Only the matched trigger's keys: a Codex workflow on another label does not
     // hold up this one. A version published before keys were recorded has them read from its
-    // bundle; one whose bundle cannot tell is refused, not run without its keys checked.
-    let needed = decision.keys;
-    if (needed === null && isIssue) {
-      needed = deps.bundleKeys
-        ? await deps.bundleKeys.forEvent(req.installationId, configVersion, {
-            repositoryFullName: req.payload.repository?.full_name,
-            repositoryId: req.payload.repository?.id,
-            label: req.payload.label?.name,
-            sender: req.payload.sender?.login,
-          })
-        : null;
-    }
+    // bundle (above, before routing); one whose bundle cannot tell is refused, not run without its
+    // keys checked.
+    let needed = workflowKeys;
     const issueNumber = number;
     const refuse = async (reason: string, detail: Record<string, unknown>) => {
       log({ delivery: req.deliveryId, installationId: req.installationId, repository: decision.repository, refused: 'missing_key', ...detail });

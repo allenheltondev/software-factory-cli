@@ -112,14 +112,26 @@ export interface NativeMode {
   revision: number;
   routingVersion?: number;
   triggers?: NativeTrigger[];
+  /** Claude only: every Claude workflow uses the subscription, except `excluded` (route.ts, claudeTakes). */
+  all?: boolean;
+  excluded?: NativeTrigger[];
 }
+
+/**
+ * What one subscription holds against the other's page (settings.ts, otherTriggers): its saved
+ * list of picks, kept even while its routing is off (so the other's list never takes them, and
+ * turning it back on never finds them taken), and whether that routing is on now (whether those
+ * picks route anywhere today). Every Claude workflow (`all`) yields to Codex's picks, so it holds none.
+ */
+export interface NativeHold { triggers: NativeTrigger[]; enabled: boolean }
+export const subscriptionHold = (mode: NativeMode): NativeHold => ({ triggers: mode.all ? [] : mode.triggers ?? [], enabled: mode.enabled });
 
 /** Per-installation API key/subscription choice, not part of the worker's heartbeat row. */
 export interface NativeModeStore {
   enabled(installationId: number, workerId: string): Promise<boolean>;
   snapshot(installationId: number, workerId: string): Promise<NativeMode>;
   /** Commit only if neither dispatch nor the worker changed since the idle checks. */
-  setEnabled(installationId: number, workerId: string, enabled: boolean, expected: { revision: number; workerVersion: number | null; routingVersion?: number; triggers?: NativeTrigger[] }): Promise<boolean>;
+  setEnabled(installationId: number, workerId: string, enabled: boolean, expected: { revision: number; workerVersion: number | null; routingVersion?: number; triggers?: NativeTrigger[]; all?: boolean; excluded?: NativeTrigger[] }): Promise<boolean>;
   /**
    * Fence an idle worker before an owner's restart stops its VM, in one transaction: the worker
    * row (exactly this VM, unchanged since the idle checks, nothing active or settling) is fenced,
@@ -140,6 +152,7 @@ export function createNativeModeStore(
       enabled: Item?.enabled === true, revision: Number(Item?.revision ?? 0),
       routingVersion: Number(Item?.routingVersion ?? 0),
       ...(Array.isArray(Item?.triggers) ? { triggers: Item.triggers as NativeTrigger[] } : {}),
+      ...(Item?.all === true ? { all: true, excluded: Array.isArray(Item.excluded) ? Item.excluded as NativeTrigger[] : [] } : {}),
     };
   }
   return {
@@ -152,7 +165,7 @@ export function createNativeModeStore(
             TableName: table,
             Item: { ...key(installationId, workerId), enabled, revision: expected.revision + 1,
               routingVersion: (expected.routingVersion ?? 0) + 1,
-              ...(expected.triggers ? { triggers: expected.triggers } : {}), updatedAt: new Date().toISOString() },
+              ...(expected.all ? { all: true, excluded: expected.excluded ?? [] } : expected.triggers ? { triggers: expected.triggers } : {}), updatedAt: new Date().toISOString() },
             ConditionExpression: expected.revision === 0 ? 'attribute_not_exists(revision) OR revision = :revision' : 'revision = :revision',
             ExpressionAttributeValues: { ':revision': expected.revision },
           } },
