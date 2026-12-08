@@ -19,6 +19,7 @@
 // publication's (openPushTarget), as are the lease and attempt fence around every write.
 import { isLatestHead, noteStatus, quietFor, shortSha } from './status-comment.js';
 import { STATUS_STAGE } from './status-marker.js';
+import { startOf } from './assignment-comment.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -682,10 +683,48 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
       return null;
     };
 
+    /** Where the PR branch is on the remote now: its git ref, which moves with a push itself (GitHub's pull request can lag behind it, #197). */
+    const remoteRef = `refs/heads/${prBranch}`;
+    const readRemoteSha = async (): Promise<string | null> => {
+      const listed = (await run1(['ls-remote', pushUrl, remoteRef], net)).stdout;
+      return (
+        listed
+          .split(/\r?\n/)
+          .map((l) => l.trim().split(/\s+/))
+          .find(([, ref]) => ref === remoteRef)?.[0] ?? null
+      );
+    };
+
     if (localSha === baseSha) {
       // 3a. Nothing to push; the reviewer is still owed an answer (one, from whichever run gets there first).
       const first = await answeredElsewhere(null);
       if (first) throw new Superseded(first);
+      const needsPerson = noChangeNeedsPerson(request.trigger);
+      if (needsPerson) {
+        // Before a person is asked to act on this review (#207): is it still about the pull
+        // request as it is? Closed or merged comes from the pull request; a move from the branch's
+        // ref, as for a push (GitHub's pull request may not show a push yet, #197). A result that
+        // is out of date is recorded, and nothing is said: the new head gets its own review.
+        hold();
+        const live = await deps.api.getPullRequest(repoRef, prNumber);
+        hold(); // the read may have outlived the lease
+        const at = live.state === 'open' && !live.merged ? await readRemoteSha() : baseSha;
+        const stale =
+          live.state !== 'open' || live.merged
+            ? `pull request #${prNumber} was ${live.merged ? 'merged' : 'closed'} while the revision ran`
+            : at !== baseSha
+              ? at
+                ? `the branch moved from ${short(baseSha)} to ${short(at)} while the revision ran; the new head gets its own review`
+                : 'the branch was deleted while the revision ran'
+              : null;
+        if (stale) {
+          const reason = `${NO_COMMITS_PREFIX} on top of ${short(baseSha)}, and ${stale}; nothing was pushed or said`;
+          const done = finish({ state: 'skipped', error: reason });
+          await runLog([`skipped: ${reason}`]);
+          log.info('revision not pushed', { reason });
+          return { status: 'skipped', reason, revision: done };
+        }
+      }
       if (!mute) {
         await comment(
           () => renderNoChangeReply({ runId, agent: run.agent, review: request.review, summary: run.summary, selection: selectionOf(run), trigger: request.trigger, ...(request.findings ? { findings: request.findings } : {}) }),
@@ -699,7 +738,9 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
       // A change request whose revision changed nothing: the loop rests here until a person acts
       // (#207). The reply above is the one please-act comment; the status comment says so too.
       // Nothing is queued again for this head: only a new commit or a new change request moves it on.
-      if (noChangeNeedsPerson(request.trigger) && quietFor(deps.config, job)) {
+      // Ordered by when this attempt started, like the run's own "Revising": a newer revision of
+      // the same head, started after this one, is not overwritten by this late completion.
+      if (needsPerson && quietFor(deps.config, job)) {
         await noteStatus(
           { api: deps.api, log },
           {
@@ -709,7 +750,7 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
             ...noChangeStatus(prNumber, baseSha, request.findings),
             sha: baseSha,
             latest: isLatestHead(deps.db, job.repoId, prNumber, baseSha),
-            at: now(),
+            ...(startOf(run) !== undefined ? { at: startOf(run) } : {}),
           },
         );
       }
@@ -725,16 +766,6 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
     }
 
     // 3b. Fast-forward the PR branch, unless it already has exactly this commit.
-    const remoteRef = `refs/heads/${prBranch}`;
-    const readRemoteSha = async (): Promise<string | null> => {
-      const listed = (await run1(['ls-remote', pushUrl, remoteRef], net)).stdout;
-      return (
-        listed
-          .split(/\r?\n/)
-          .map((l) => l.trim().split(/\s+/))
-          .find(([, ref]) => ref === remoteRef)?.[0] ?? null
-      );
-    };
     const movedTo = (sha: string | null) =>
       new NotPushed(
         `${remoteRef} on ${remote} ${sha ? `is at ${short(sha)}` : 'no longer exists'}, not at ${short(baseSha)} where the run started; ` +

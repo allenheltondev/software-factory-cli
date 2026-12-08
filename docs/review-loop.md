@@ -425,7 +425,13 @@ Through the same path as every live run: the agent's container if it has one, th
   requests changes, or close the pull request. With quiet notifications the issue's status comment
   moves to "Waiting for a person". Nothing is retried and nothing is merged: only a new commit or
   a new change request moves the loop on. On Updraft Cloud the workflow is blocked as
-  `needs_human`. A CI fix that changes nothing says so in its own words
+  `needs_human`. Before it asks, the revision checks that the review is still about the pull
+  request as it is: open on GitHub, and its branch's git ref still at the commit the run started
+  from (the ref, not GitHub's pull request, which can lag behind a push). A pull request closed or
+  merged, or a branch that moved (a person pushed a fix), while the agent ran is recorded and
+  nothing is said; the new head gets its own review. The status line is ordered by when the
+  revision started, so a late completion never replaces the "Revising" of a newer revision of the
+  same head. A CI fix that changes nothing says so in its own words
   ([CI in the review loop](ci-fix.md)), and a [suggestion revision](#suggestions) that changes
   nothing goes back to ready to merge, as before.
 - **`maxRevisions` bounds all of it.** Revisions asked for by the reviewer and by people count

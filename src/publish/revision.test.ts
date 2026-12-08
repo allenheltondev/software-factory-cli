@@ -79,6 +79,16 @@ class FakeCommentsApi {
     return c;
   }
 
+  /** The pull request as GitHub shows it (state only: a no-commit change request checks it before asking a person to act). */
+  pull = { state: 'open' as 'open' | 'closed', merged: false };
+  readonly pullReads: string[] = [];
+
+  async getPullRequest(repo: RepoRef, n: number): Promise<{ number: number; state: 'open' | 'closed'; merged: boolean }> {
+    // Not in `calls`, which lists the comment traffic (the push path's merge-sentence restatement reads it too).
+    this.pullReads.push(`${repo.id} #${n}`);
+    return { number: n, ...this.pull };
+  }
+
   /** Who the worker is: its comments carry this login (`allen`, as createIssueComment writes it). */
   async getWorkerIdentity(): Promise<{ kind: 'user'; login: string; id: number }> {
     return { kind: 'user', login: 'allen', id: 1 };
@@ -645,6 +655,57 @@ describe('reviseRun', { timeout: 120_000 }, () => {
     expect(await reviseRun(deps(s, api, { config: quiet }), s.runId)).toMatchObject({ status: 'skipped' });
     expect(api.calls.filter((c) => c.startsWith('createComment') || c.startsWith('updateComment'))).toHaveLength(writes);
     expect(getRevision(s.db, s.runId)).toMatchObject({ state: 'skipped', retryable: false, nextAttemptAt: null });
+  });
+
+  /** A #207 scenario: a no-commit revision of Updraft's change request with one blocker, and the issue's status comment showing `status`. */
+  async function noOpBlocker(status: { title: string; text: string; at: number }) {
+    const p = await published();
+    const head = remoteSha(p)!;
+    const findings = [{ key: 'run_rev#F1', severity: 'blocker' as const, title: 'Hosted publication is not implemented', problem: 'p', suggestion: null, path: null, line: null, threadUrl: null }];
+    const s = await revised(p, { commits: 0, req: { ...request(p), trigger: 'updraft_review', reviewedSha: head, findings } });
+    const api = new FakeCommentsApi();
+    await api.createIssueComment({ id: REPO_ID, fullName: FULL }, 7, renderStatusComment({ title: status.title, text: status.text, mark: { key: 'job_1', stage: STATUS_STAGE.loop, pr: PR, sha: head, at: status.at } }));
+    const statusBody = api.comments[0]!.body;
+    return { p, s, api, head, statusBody, quiet: makeConfig(s.f, { notifications: 'quiet', review: true }) };
+  }
+
+  it('#207 review: a head that moved during a no-op revision (a person pushed a fix) is recorded, and no person is asked to act on the old review', async () => {
+    const { p, s, api, head, statusBody, quiet } = await noOpBlocker({ title: 'Revising', text: `Revising PR #${PR} for review round 2.`, at: Math.floor(T0 / 1000) });
+    const fix = p.f.pushCommit(p.prBranch, 'fix.txt', 'a person fixed the blocker\n');
+    const r = await reviseRun(deps(s, api, { config: quiet }), s.runId);
+    expect(r).toMatchObject({ status: 'skipped', reason: expect.stringContaining(`the branch moved from ${head.slice(0, 12)} to ${fix.slice(0, 12)} while the revision ran`) });
+    // Nothing on the pull request, and the status comment is as it was.
+    expect(api.comments.filter((c) => c.issue === PR)).toEqual([]);
+    expect(api.comments.filter((c) => c.issue === 7).map((c) => c.body)).toEqual([statusBody]);
+    expect(getRevision(s.db, s.runId)).toMatchObject({ state: 'skipped', retryable: false, nextAttemptAt: null });
+    expect(remoteSha(p)).toBe(fix);
+  });
+
+  it.each([['closed', false], ['merged', true]] as const)('#207 review: a pull request %s during a no-op revision is recorded, and nothing is said', async (_, merged) => {
+    const { s, api, statusBody, quiet } = await noOpBlocker({ title: 'Revising', text: `Revising PR #${PR} for review round 2.`, at: Math.floor(T0 / 1000) });
+    api.pull = { state: 'closed', merged };
+    const r = await reviseRun(deps(s, api, { config: quiet }), s.runId);
+    expect(r).toMatchObject({ status: 'skipped', reason: expect.stringContaining(`pull request #${PR} was ${merged ? 'merged' : 'closed'} while the revision ran`) });
+    expect(api.pullReads).toEqual([`${REPO_ID} #${PR}`]);
+    expect(api.comments.filter((c) => c.issue === PR)).toEqual([]);
+    expect(api.comments.filter((c) => c.issue === 7).map((c) => c.body)).toEqual([statusBody]);
+  });
+
+  it('#207 review: a late no-op completion does not overwrite the "Revising" of a newer revision of the same head', async () => {
+    // A newer change request on the same head started a minute after this run did, and shows "Revising".
+    const { s, api, quiet } = await noOpBlocker({ title: 'Revising', text: `Revising PR #${PR} for review round 3.`, at: Math.floor(T0 / 1000) + 60 });
+    expect(await reviseRun(deps(s, api, { config: quiet, now: () => T0 + 10 * 60_000 }), s.runId)).toMatchObject({ status: 'skipped' });
+    // Its own reply is posted (the review it answers did end this way), but the status stays with the newer revision.
+    expect(api.comments.filter((c) => c.issue === PR)).toHaveLength(1);
+    const status = api.comments.find((c) => c.issue === 7)!.body;
+    expect(status).toContain('**Updraft · Revising**');
+    expect(status).toContain('review round 3');
+    expect(status).not.toContain('Waiting for a person');
+
+    // The run's own "Revising" (written when this attempt started) is replaced, however late the completion.
+    const own = await noOpBlocker({ title: 'Revising', text: `Revising PR #${PR} for review round 2.`, at: Math.floor(T0 / 1000) });
+    expect(await reviseRun(deps(own.s, own.api, { config: own.quiet, now: () => T0 + 10 * 60_000 }), own.s.runId)).toMatchObject({ status: 'skipped' });
+    expect(own.api.comments.find((c) => c.issue === 7)!.body).toContain('**Updraft · Waiting for a person**');
   });
 
   it('#207: a person\'s change request that changed nothing gets the same please-act reply; verbose leaves the issue alone', async () => {
