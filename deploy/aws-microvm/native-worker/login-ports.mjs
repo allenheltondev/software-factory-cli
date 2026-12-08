@@ -10,6 +10,7 @@
 // registers: every non-root identity is refused on every listening port, both directions, while
 // root still reaches each (so the refusal is the filter's, not a listener that is not up). If
 // any of that fails, the boot fails: the worker never registers and gets no work.
+import { existsSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
@@ -22,10 +23,18 @@ const PORTS = Object.values(LOGIN_PORTS);
 export const HOOK_PORT = 9000;
 const CONNECT_MS = 1500;
 
+/**
+ * `nft` by its absolute path: the boot hook's PATH has no sbin directories, and Amazon Linux 2023
+ * installs it as /usr/sbin/nft (the runner, which sets its own PATH, finds it there too).
+ */
+export function nftPath(exists = existsSync) {
+  return ['/usr/sbin/nft', '/sbin/nft', '/usr/bin/nft'].find((candidate) => exists(candidate)) ?? '/usr/sbin/nft';
+}
+
 /** Installs and checks the guard (the sign-in ports and the hook port). Throws, failing the boot, if it is not in place. */
-export async function installLoginPortGuard({ load = () => import('/opt/updraft/runner/isolation.mjs') } = {}) {
+export async function installLoginPortGuard({ load = () => import('/opt/updraft/runner/isolation.mjs'), nft = nftPath() } = {}) {
   const { createNftFilter } = await load();
-  const filter = createNftFilter({ endpoints: [], hookPort: HOOK_PORT, localPorts: PORTS, table: LOGIN_PORT_TABLE });
+  const filter = createNftFilter({ endpoints: [], hookPort: HOOK_PORT, localPorts: PORTS, table: LOGIN_PORT_TABLE, nft });
   const installed = filter.install();
   if (!installed.ok) throw new Error(`the sign-in port guard could not be installed: ${installed.problem}`);
   const checked = filter.check();
