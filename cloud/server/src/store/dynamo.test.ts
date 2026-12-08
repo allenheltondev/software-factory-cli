@@ -1540,6 +1540,20 @@ describe('native mode changes and dispatch transactions', () => {
     expect(await mode.enabled(55, route.workerId)).toBe(true);
     expect(await query(55, route.workerId)).toEqual([job.jobId]);
   });
+  it("fences the shared worker too when Codex's routing changes: a job it took since the read refuses the switch", async () => {
+    const { workers, mode, worker } = await setup();
+    // Codex's routing row sits beside its own (absent) worker; its work runs on the shared worker.
+    const shared: Worker = { ...worker, workerId: 'managed-55', version: 1 };
+    await workers.put(shared, null);
+    const fence = [{ workerId: 'managed-55', workerVersion: 1 }];
+    expect(await mode.setEnabled(55, 'managed-codex-55', true, { revision: 0, workerVersion: null, triggers: [], fence })).toBe(true);
+    // A poll assigns the shared worker a job after the settings read it.
+    await workers.put({ ...shared, version: 2, active: { jobId: job.jobId, until: DEADLINE } }, 1);
+    expect(await mode.setEnabled(55, 'managed-codex-55', false, { revision: 1, workerVersion: null, triggers: [], fence })).toBe(false);
+    expect(await mode.enabled(55, 'managed-codex-55')).toBe(true);
+    // Read again while it is active: still refused, as the worker beside a row is.
+    expect(await mode.setEnabled(55, 'managed-codex-55', false, { revision: 1, workerVersion: null, triggers: [], fence: [{ workerId: 'managed-55', workerVersion: 2 }] })).toBe(false);
+  });
   describe('an owner restarting a worker on an older image', () => {
     const owner = { member: async () => ({ tenant: { status: 'active' }, summary: { role: 'owner' } }), configContext: async () => ({}) } as unknown as Pick<GitHubFlows, 'member' | 'configContext'>;
     async function restartable() {

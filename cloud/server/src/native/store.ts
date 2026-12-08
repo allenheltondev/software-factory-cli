@@ -144,7 +144,7 @@ export interface NativeModeStore {
   enabled(installationId: number, workerId: string): Promise<boolean>;
   snapshot(installationId: number, workerId: string): Promise<NativeMode>;
   /** Commit only if neither dispatch nor the worker changed since the idle checks. */
-  setEnabled(installationId: number, workerId: string, enabled: boolean, expected: { revision: number; workerVersion: number | null; routingVersion?: number; triggers?: NativeTrigger[]; all?: boolean; excluded?: NativeTrigger[] }): Promise<boolean>;
+  setEnabled(installationId: number, workerId: string, enabled: boolean, expected: { revision: number; workerVersion: number | null; routingVersion?: number; triggers?: NativeTrigger[]; all?: boolean; excluded?: NativeTrigger[]; fence?: { workerId: string; workerVersion: number | null }[] }): Promise<boolean>;
   /**
    * Fence an idle worker before an owner's restart stops its VM, in one transaction: the worker
    * row (exactly this VM, unchanged since the idle checks, nothing active or settling) is fenced,
@@ -182,13 +182,15 @@ export function createNativeModeStore(
             ConditionExpression: expected.revision === 0 ? 'attribute_not_exists(revision) OR revision = :revision' : 'revision = :revision',
             ExpressionAttributeValues: { ':revision': expected.revision },
           } },
-          { ConditionCheck: {
-            TableName: table, Key: { pk: nativePartition(installationId, workerId), sk: 'WORKER' },
-            ConditionExpression: expected.workerVersion === null ? 'attribute_not_exists(pk)' : '#v = :v AND attribute_not_exists(active) AND attribute_not_exists(settling)',
-            ...(expected.workerVersion === null ? {} : {
-              ExpressionAttributeNames: { '#v': 'version' }, ExpressionAttributeValues: { ':v': expected.workerVersion },
+          // The worker beside the row, and any other worker its routing sends work to (`fence`):
+          // each unchanged since it was read, and idle.
+          ...[{ workerId, workerVersion: expected.workerVersion }, ...(expected.fence ?? [])].map((w) => ({ ConditionCheck: {
+            TableName: table, Key: { pk: nativePartition(installationId, w.workerId), sk: 'WORKER' },
+            ConditionExpression: w.workerVersion === null ? 'attribute_not_exists(pk)' : '#v = :v AND attribute_not_exists(active) AND attribute_not_exists(settling)',
+            ...(w.workerVersion === null ? {} : {
+              ExpressionAttributeNames: { '#v': 'version' }, ExpressionAttributeValues: { ':v': w.workerVersion },
             }),
-          } },
+          } })),
         ] }));
         return true;
       } catch (e) {

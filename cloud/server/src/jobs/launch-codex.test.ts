@@ -208,6 +208,76 @@ describe('Codex subscription routing', () => {
     expect(await createLauncher(deps)(request())).toMatchObject({ reason: 'native_waiting_for_sign_in', message: 'Waiting for Claude subscription sign-in' });
     expect(deps.waitForClaude).toHaveBeenCalledWith(expect.anything(), 'acme/web', 9, 12, 'auth-required', undefined);
   });
+
+  // A queued or parked job keeps the exact subscriptions it was queued or parked for: one worker
+  // holds both logins, so its route no longer says how it is billed (#219 review).
+  describe('a job keeps the subscriptions it waited for', () => {
+    async function withFallbackKeys() {
+      await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
+      // Both API keys saved: a job moved off a subscription would have one to fall back to.
+      await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+      await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+    }
+
+    it('refuses a job queued for both logins once Codex is turned off, never using the Codex API key', async () => {
+      await withFallbackKeys();
+      deps.resolveNative = async () => binding('claude');
+      deps.resolveCodex = async () => binding('codex', { enabled: false });
+      const result = await createLauncher(deps)(request('delivery-q1', { queued: { route: 'managed-55', logins: ['claude', 'codex'] } }));
+      expect(result).toMatchObject({ disposition: 'not_dispatched', reason: 'route_changed' });
+      expect(await store.listActiveJobs()).toEqual([]);
+      expect(runs).toEqual([]);
+    });
+
+    it('refuses a job queued for Claude alone once Codex takes it too, never moving its Codex agent onto the subscription', async () => {
+      await withFallbackKeys();
+      deps.resolveNative = async () => binding('claude');
+      deps.resolveCodex = async () => binding('codex');
+      const result = await createLauncher(deps)(request('delivery-q2', { queued: { route: 'managed-55', logins: ['claude'] } }));
+      expect(result).toMatchObject({ disposition: 'not_dispatched', reason: 'route_changed' });
+      expect(runs).toEqual([]);
+    });
+
+    it('admits a job whose logins are unchanged', async () => {
+      await withFallbackKeys();
+      deps.resolveNative = async () => binding('claude');
+      deps.resolveCodex = async () => binding('codex');
+      const result = await createLauncher(deps)(request('delivery-q3', { queued: { route: 'managed-55', logins: ['codex', 'claude'] } }));
+      expect(result).toMatchObject({ disposition: 'launched' });
+      expect((await store.getJob(result.jobId!))!.native).toMatchObject({ logins: ['claude', 'codex'] });
+    });
+
+    it("reads an entry queued before the shared session as its route's one provider", async () => {
+      await withFallbackKeys();
+      deps.resolveNative = async () => binding('claude');
+      deps.resolveCodex = async () => binding('codex', { enabled: false });
+      expect(await createLauncher(deps)(request('delivery-q4', { queued: { route: 'managed-55' } }))).toMatchObject({ disposition: 'launched' });
+      deps.resolveNative = async () => binding('claude', { enabled: false });
+      deps.resolveCodex = async () => binding('codex');
+      const codex = await createLauncher(deps)(request('delivery-q5', { queued: { route: 'managed-codex-55' } }));
+      expect(codex).toMatchObject({ disposition: 'launched' });
+      expect((await store.getJob(codex.jobId!))!.native).toMatchObject({ workerId: 'managed-55', logins: ['codex'] });
+      // ...and refuses it where the route now takes another provider as well.
+      deps.resolveNative = async () => binding('claude');
+      expect(await createLauncher(deps)(request('delivery-q6', { queued: { route: 'managed-codex-55' } }))).toMatchObject({ disposition: 'not_dispatched', reason: 'route_changed' });
+    });
+
+    it('refuses a sign-in resume whose logins changed while it waited, and resumes an unchanged one', async () => {
+      await withFallbackKeys();
+      deps.resolveNative = async () => binding('claude');
+      deps.resolveCodex = async () => binding('codex', { enabled: false });
+      const launch = createLauncher(deps);
+      expect(await launch(request('delivery-r1', { resumeClaude: true, resumeLogins: ['claude', 'codex'], jobId: waitingId(55, 'delivery-r1') })))
+        .toMatchObject({ disposition: 'not_dispatched', reason: 'route_changed' });
+      expect(runs).toEqual([]);
+      deps.resolveNative = async () => binding('claude', { enabled: false });
+      deps.resolveCodex = async () => binding('codex');
+      // A Codex wait from before the shared session resumes as Codex's alone.
+      const resumed = await createLauncher(deps)(request('delivery-r2', { resumeClaude: true, resumeLogins: ['codex'], jobId: waitingId(55, 'delivery-r2', 'codex') }));
+      expect(resumed).toMatchObject({ disposition: 'launched' });
+      expect((await store.getJob(resumed.jobId!))!.native).toMatchObject({ logins: ['codex'] });
+    });
+  });
 });
 
 describe('per-provider waiting words', () => {

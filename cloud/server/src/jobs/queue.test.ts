@@ -367,6 +367,8 @@ describe('the admission queue', () => {
     const b = await first(request(2, 'delivery-b'));
     expect(b).toMatchObject({ disposition: 'queued' });
     expect((await queue.get(55, b.jobId!))?.route).toBe('worker-1');
+    // The subscriptions it was queued for, compared again at admission (#219 review).
+    expect((await queue.get(55, b.jobId!))?.logins).toEqual(['claude']);
     await finish(a.jobId!);
     // The session was replaced meanwhile (a compatible image rollout, #155): same worker, new generation.
     await dispatcherFor(createLauncher(deps({ native: native('g2') }))).dispatch();
@@ -381,6 +383,7 @@ describe('the admission queue', () => {
     await finish(a.jobId!);
     const e = (await queue.get(55, b.jobId!))!;
     expect(e.route).toBe('standard');
+    expect(e).not.toHaveProperty('logins');
     await queue.update({ ...e, route: 'worker-1' }, e);
     await dispatcherFor(launch).dispatch();
     expect(await queue.get(55, b.jobId!)).toMatchObject({ state: 'refused', outcome: { reason: 'route_changed' } });

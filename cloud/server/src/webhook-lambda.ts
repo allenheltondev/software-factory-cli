@@ -420,7 +420,8 @@ async function resumeClaude(installationId: number, provider: NativeProvider = '
       await sessions.finish(installationId, pending.id, 'canceled', 'The issue was closed or its start label was removed.');
       continue;
     }
-    const result = await launch({ ...pending.request, body, payload, jobId: pending.id, resumeClaude: true });
+    // The logins it was parked for; a wait from before the shared session, its store's provider.
+    const result = await launch({ ...pending.request, body, payload, jobId: pending.id, resumeClaude: true, resumeLogins: pending.logins ?? [provider] });
     if (result.disposition === 'launched' && result.jobId) await sessions.finish(installationId, pending.id, 'started', result.jobId);
     else if (['not_dispatched', 'tenant_inactive', 'no_config', 'missing_key'].includes(result.disposition) &&
       result.reason !== 'native_worker_unavailable') {

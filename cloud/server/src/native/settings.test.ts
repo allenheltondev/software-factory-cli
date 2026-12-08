@@ -263,12 +263,15 @@ describe('Claude subscription mode in the installation app', () => {
     const shared: Worker = { ...worker!, workerId: 'managed-55', microvmId: 'mvm-shared', auth: 'connected', logins: { claude: 'connected', codex: 'expired' } };
     const rows = new Map<string, Worker>([['managed-55', shared]]);
     const reads: string[] = [];
-    const sharedWorkers: NativeStore = { ...workers, async get(_id, workerId) { reads.push(workerId); return rows.get(workerId) ?? null; } };
+    const queuedOn = new Map<string, unknown[]>();
+    const sharedWorkers: NativeStore = { ...workers, async get(_id, workerId) { reads.push(workerId); return rows.get(workerId) ?? null; },
+      queued: (async (_id: number, workerId: string) => queuedOn.get(workerId) ?? []) as NativeStore['queued'] };
+    const expectations: unknown[] = [];
     const snapshots: string[] = [];
     const writes: string[] = [];
     const sharedMode: NativeModeStore = { ...mode,
       snapshot: async (_id, workerId) => { snapshots.push(workerId); return { enabled: false, revision: 0, routingVersion: 0 }; },
-      setEnabled: async (_id, workerId) => { writes.push(workerId); return true; } };
+      setEnabled: async (_id, workerId, _enabled, expected) => { writes.push(workerId); expectations.push(expected); return true; } };
     let holds = true;
     const retire = vi.fn(async () => true);
     const grant = vi.fn(() => async () => ({ url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8082 }));
@@ -290,6 +293,17 @@ describe('Claude subscription mode in the installation app', () => {
     await codex.update(caller, 55, true, [{ repository: 'acme/web', repositoryId: 9, label: 'updraft' }]);
     expect(writes).toEqual(['managed-codex-55']);
     expect(reads).toContain('managed-codex-55');
+    // ...and the shared worker Codex's work runs on is fenced too: unchanged since read, and idle (#219 review).
+    expect(expectations[0]).toMatchObject({ workerVersion: null, fence: [{ workerId: 'managed-55', workerVersion: shared.version }] });
+    const trigger = [{ repository: 'acme/web', repositoryId: 9, label: 'updraft' }];
+    rows.set('managed-55', { ...shared, active: { jobId: 'job-on-shared' } } as unknown as Worker);
+    await expect(codex.update(caller, 55, false)).rejects.toThrow('Wait for the current subscription job to finish');
+    rows.set('managed-55', shared);
+    queuedOn.set('managed-55', [{ jobId: 'queued-on-shared' }]);
+    await expect(codex.update(caller, 55, false)).rejects.toThrow('Wait for queued subscription jobs');
+    await expect(codex.update(caller, 55, true, trigger)).rejects.toThrow('Wait for queued subscription jobs');
+    queuedOn.clear();
+    expect(writes).toEqual(['managed-codex-55']);
     // A healthy shared session that holds both, both connected: nothing to restart.
     rows.set('managed-55', { ...shared, logins: { claude: 'connected', codex: 'connected' } });
     await expect(codex.restart(caller, 55)).rejects.toThrow('already up to date and healthy');

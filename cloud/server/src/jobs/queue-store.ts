@@ -17,6 +17,7 @@
  */
 import { ConditionalCheckFailedException, DynamoDBClient, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
+import type { NativeProvider } from '../native/provider.js';
 
 /** Waiting: `queued` (for the dispatcher) or `admitting` (a dispatcher holds it). The rest are ends. */
 export type QueueState = 'queued' | 'admitting' | 'admitted' | 'canceled' | 'refused' | 'expired';
@@ -53,6 +54,11 @@ export interface QueueEntry {
   /** The config version active at enqueue (provenance); admission checks the version active then. */
   configVersion: number;
   reason: QueueWaitReason;
+  /**
+   * The subscriptions the job was queued to run on, ordered. Absent: an entry queued before the
+   * shared session, whose route names its one provider (`standard`: none).
+   */
+  logins?: NativeProvider[];
   state: QueueState;
   /** Epoch ms. */
   enqueuedAt: number;

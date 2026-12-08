@@ -6,7 +6,7 @@ import type { Quotas, Store } from '../store/store.js';
 import type { WorkflowRecorder } from '../workflows/recorder.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
 import type { LaunchRequest, LaunchResult } from './launch.js';
-import { providerOfWorker } from '../native/provider.js';
+import { providerOfWorker, type NativeProvider } from '../native/provider.js';
 import { isWaiting, type QueueEntry, type QueueState, type QueueStore, type QueueWaitReason } from './queue-store.js';
 import { mayReplace, parseStatusMarker, renderStatusComment, STATUS_STAGE, statusLinkLine } from '../../../../src/publish/status-marker.js';
 
@@ -250,6 +250,8 @@ export interface EnqueueInput {
   workflowIssue?: number;
   label?: string;
   route: string;
+  /** The subscriptions the job runs on (ordered), compared again at admission. Empty or absent: API keys. */
+  logins?: NativeProvider[];
   configVersion: number;
   reason: QueueWaitReason;
   /** repositories.R.notifications at enqueue (#173). Absent: verbose, as before. */
@@ -321,6 +323,7 @@ export function createAdmissionQueue(deps: {
         ...(req.appBot ? { appBot: req.appBot } : {}),
         ...(headSha ? { headSha } : {}),
         route: input.route,
+        ...(input.logins?.length ? { logins: input.logins } : {}),
         configVersion: input.configVersion,
         ...(input.notifications ? { notifications: input.notifications } : {}),
         reason: input.reason,
@@ -702,7 +705,7 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
       result = await deps.launch({
         installationId: e.installationId, deliveryId: e.deliveryId, eventName: e.eventName, ...(e.appBot ? { appBot: e.appBot } : {}),
         body, payload, jobId: e.jobId, ...(e.workflowIssue !== undefined ? { workflowIssue: e.workflowIssue } : {}),
-        queued: { route: e.route },
+        queued: { route: e.route, ...(e.logins ? { logins: e.logins } : {}) },
       });
     } catch (err) {
       log({ installationId: e.installationId, jobId: e.jobId, warning: 'queued launch failed', name: (err as Error)?.name });

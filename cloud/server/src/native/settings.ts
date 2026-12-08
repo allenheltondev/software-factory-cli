@@ -333,20 +333,28 @@ export function createNativeSettingsService(d: {
           throw new FlowError('invalid_settings', 409, `${clash.map((t) => `${t.repository} · ${t.label}`).join(', ')} ${clash.length > 1 ? 'are' : 'is'} also chosen on the ${other} page. Clear ${clash.length > 1 ? 'them' : 'it'} there or here, then turn this subscription on.`);
         }
       }
-      // The worker beside the routing row: the change commits only if it is unchanged and idle. A
-      // shared session's Codex routing sits beside a Codex-only worker from before (or none); work
-      // routed by it is fenced by its routing version instead (store/dynamo.ts, putJob).
-      const worker = await d.workers.get(r.installationId, modeId(r));
-      if (worker?.active || worker?.settling) {
+      // The workers this routing sends work to: the change commits only if each is unchanged and
+      // idle, with nothing queued for it. Claude's routing row sits beside its own worker. A shared
+      // session's Codex routing sits beside a Codex-only worker from before (or none), but sends its
+      // work to the shared worker (`r.workerId`), so that worker and its queue are fenced too: a
+      // Codex job queued or running there must not outlive Codex being turned off. A job enqueued
+      // between this check and the commit is refused at admission, where its logins are compared
+      // (jobs/launch.ts); one put after the commit fails the routing version fence (store/dynamo.ts).
+      const fenceIds = [...new Set([modeId(r), r.workerId])];
+      const fenced = await Promise.all(fenceIds.map((id) => d.workers.get(r.installationId, id)));
+      const worker = fenced[0];
+      if (fenced.some((w) => w?.active || w?.settling)) {
         throw new FlowError('invalid_settings', 409, 'Wait for the current subscription job to finish before changing authentication mode');
       }
-      if ((!enabled || selection !== undefined || everyWorkflow !== undefined) && (await d.workers.queued(r.installationId, modeId(r))).length > 0) {
+      if ((!enabled || selection !== undefined || everyWorkflow !== undefined) &&
+          (await Promise.all(fenceIds.map((id) => d.workers.queued(r.installationId, id)))).some((q) => q.length > 0)) {
         throw new FlowError('invalid_settings', 409, 'Wait for queued subscription jobs to finish or expire before changing routing');
       }
       if (enabled && r === d.route && (!worker || worker.fenced || worker.auth !== 'connected' || now() - worker.heartbeatAt > 60_000)) {
         throw new FlowError('invalid_settings', 409, `Sign in directly to ${name} on the worker and ensure it is connected before enabling subscription jobs`);
       }
-      if (!await d.mode.setEnabled(r.installationId, modeId(r), enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(all ? { all: true, excluded } : triggers ? { triggers } : {}) })) {
+      const also = fenceIds.slice(1).map((workerId, i) => ({ workerId, workerVersion: fenced[i + 1]?.version ?? null }));
+      if (!await d.mode.setEnabled(r.installationId, modeId(r), enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(all ? { all: true, excluded } : triggers ? { triggers } : {}), ...(also.length ? { fence: also } : {}) })) {
         throw new FlowError('invalid_settings', 409, 'Worker or queued jobs changed; refresh the status and try again');
       }
       return view(caller, installationId);

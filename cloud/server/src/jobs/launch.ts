@@ -295,6 +295,11 @@ export interface LaunchDeps {
   coalescePollMs?: number;
 }
 
+/** Whether two ordered login lists are the same subscriptions. */
+const sameLogins = (a: readonly NativeProvider[], b: readonly NativeProvider[]) => a.length === b.length && a.every((l, i) => l === b[i]);
+/** The logins of a queue entry from before the shared session: its route's one provider, or none on API keys. */
+const loginsOfRoute = (route: string): NativeProvider[] => (route === 'standard' ? [] : [providerOfWorker(route)]);
+
 export interface LaunchRequest {
   /** Server-owned workflow provenance, used by durable recovery after job retention expires. */
   workflowIssue?: number;
@@ -316,7 +321,10 @@ export interface LaunchRequest {
    * capacity wait answers `capacity_wait`), and refused when the execution route chosen at
    * enqueue (`standard`, or the subscription worker's id) is no longer the one that applies.
    */
-  queued?: { route: string };
+  /** An admitted queue entry: the route and the logins it was queued for (absent: its route's provider). */
+  queued?: { route: string; logins?: NativeProvider[] };
+  /** A parked sign-in wait resuming: the logins it waited for. */
+  resumeLogins?: NativeProvider[];
   /**
    * The id the job is to have (newJobId), for a caller that must record it before the launch, to
    * find the job again if it never hears how the launch ended. Absent: the launcher chooses.
@@ -596,6 +604,15 @@ export function createLauncher(deps: LaunchDeps) {
     if (req.queued && queuedRoute !== (native?.route.workerId ?? 'standard')) {
       return skip('not_dispatched', { reason: 'route_changed', message: 'The execution route for this workflow changed while the job was queued (Claude or Codex subscription, or API key)' });
     }
+    // One worker now holds both logins, so the route alone no longer says how a job is billed: it
+    // keeps the exact subscriptions it was queued or parked for. Never one of them moved to an API
+    // key, nor an API-key agent moved onto a subscription.
+    if (req.queued && !sameLogins(orderLogins(req.queued.logins ?? loginsOfRoute(req.queued.route)), logins)) {
+      return skip('not_dispatched', { reason: 'route_changed', message: 'The subscriptions this workflow runs on changed while the job was queued (Claude or ChatGPT plan, or API key)' });
+    }
+    if (req.resumeLogins && !sameLogins(orderLogins(req.resumeLogins), logins)) {
+      return skip('not_dispatched', { reason: 'route_changed', message: 'The subscriptions this workflow runs on changed while the job waited for a sign-in (Claude or ChatGPT plan, or API key)' });
+    }
     if (req.resumeClaude && !native) return skip('not_dispatched', { reason: 'native_mode_disabled', message: 'This workflow no longer uses subscription routing' });
     // Pinned work runs on every login its origin did, or not at all: never one of them on an API key.
     if (workerId && (!native || (pinnedHas('claude') && !claudeNative) || (pinnedHas('codex') && !codexNative))) {
@@ -812,7 +829,7 @@ export function createLauncher(deps: LaunchDeps) {
           ...(decision.pullRequest !== undefined ? { pullRequest: decision.pullRequest } : {}),
           ...(workflowIssue !== undefined ? { workflowIssue } : {}),
           ...(decision.label ? { label: decision.label } : {}),
-          route: native?.route.workerId ?? 'standard', configVersion, reason,
+          route: native?.route.workerId ?? 'standard', ...(native ? { logins } : {}), configVersion, reason,
           notifications: config?.dispatch?.repositories[decision.repository.toLowerCase()]?.verbose ? 'verbose' : 'quiet',
           persisted: releaseOnce,
         });
