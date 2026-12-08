@@ -1,10 +1,10 @@
 import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import { fakeApi } from '../test/fakeApi';
 import type { NativeClaudeView } from '../api/client';
-import { NativeClaudePage, NativeCodexPage } from './NativeClaudePage';
+import { NativeClaudePage, NativeCodexPage, SubscriptionsPage } from './NativeClaudePage';
 import { codexLoginFrame } from './codexLoginFrame';
 import { reasonLabel } from '../components/workflows';
 
@@ -69,21 +69,8 @@ describe('Connect ChatGPT', () => {
     expect(await screen.findByText('Connected')).toBeInTheDocument();
     expect(screen.getByText('ChatGPT plan')).toBeInTheDocument();
     expect(screen.getByText('OpenAI API key')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Claude account →' })).toHaveAttribute('href', '/installations/55/claude');
-  });
-
-  it('puts a Connect ChatGPT card on the Claude page only where the worker image can run Codex', async () => {
-    const { unmount } = show(fakeApi({ nativeClaude: async () => ({ ...signedOut, codexAvailable: true }) }), '/installations/55/claude');
-    expect(await screen.findByText('Connect ChatGPT')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'ChatGPT account →' })).toHaveAttribute('href', '/installations/55/codex');
-    unmount();
-    for (const codexAvailable of [false, undefined]) {
-      const view = show(fakeApi({ nativeClaude: async () => ({ ...signedOut, ...(codexAvailable === undefined ? {} : { codexAvailable }) }) }), '/installations/55/claude');
-      expect(await screen.findByRole('heading', { name: 'Claude account' })).toBeInTheDocument();
-      expect(screen.queryByText('Connect ChatGPT')).not.toBeInTheDocument();
-      expect(screen.queryByRole('link', { name: 'ChatGPT account →' })).not.toBeInTheDocument();
-      view.unmount();
-    }
+    // Both providers are on the Subscriptions page now: no cross links.
+    expect(screen.queryByRole('link', { name: 'Claude account →' })).not.toBeInTheDocument();
   });
 
   it('offers nothing to connect while the deployment\'s image cannot run Codex', async () => {
@@ -134,5 +121,97 @@ describe('Codex wait codes on the timeline', () => {
     expect(reasonLabel('codex_sign_in')).toBeUndefined();
     expect(reasonLabel('claude_auth_required')).toBe('Claude needs a sign-in');
     expect(reasonLabel('kiro_auth_required')).toBeUndefined();
+  });
+});
+
+// One Subscriptions page (#123): both logins of the installation's shared session, each on its own.
+function Redirect() {
+  const { search, state } = useLocation();
+  return <Navigate replace to={{ pathname: '/installations/55/subscriptions', search }} state={state} />;
+}
+function Where() {
+  const { pathname, search } = useLocation();
+  return <output data-testid="where">{pathname + search}</output>;
+}
+function showAll(api: ReturnType<typeof fakeApi>, path = '/installations/55/subscriptions') {
+  return render(
+    <MemoryRouter initialEntries={[path]}>
+      <Routes>
+        <Route path="/installations/:id/subscriptions" element={<><SubscriptionsPage api={api} /><Where /></>} />
+        <Route path="/installations/:id/codex" element={<Redirect />} />
+        <Route path="/installations/:id/claude" element={<Redirect />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+}
+const connectedWorker = { status: 'connected', online: true, busy: false, lastHeartbeatAt: '2026-11-26T10:00:00Z', workerVersion: 'tenant-browser-1', generation: 'one' } as const;
+
+describe('Subscriptions page', () => {
+  it('shows the Claude and ChatGPT logins together, each with its own status and routing', async () => {
+    showAll(fakeApi({
+      nativeClaude: async () => ({ ...signedOut, worker: connectedWorker }),
+      nativeCodex: async () => ({ ...signedOut, provider: 'codex', worker: { ...connectedWorker, status: 'expired' } }),
+    }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Subscriptions' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 2, name: 'Claude account' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 2, name: 'ChatGPT account' })).toBeInTheDocument();
+    expect(await screen.findByText('Connected')).toBeInTheDocument();
+    expect(screen.getByText('Connection required')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reconnect ChatGPT' })).toBeInTheDocument();
+    expect(screen.getByText('Anthropic API key')).toBeInTheDocument();
+    expect(screen.getByText('OpenAI API key')).toBeInTheDocument();
+  });
+
+  it.each(['claude', 'codex'])('sends an old /%s link, its sign-in request included, to the Subscriptions page', async (old) => {
+    const nativeClaudeWaiting = vi.fn().mockResolvedValue({ status: 'waiting', expiresAt: '2026-11-26T12:00:00Z' });
+    const nativeCodexWaiting = vi.fn().mockResolvedValue({ status: 'waiting', expiresAt: '2026-11-26T12:00:00Z' });
+    showAll(fakeApi({ nativeClaude: async () => signedOut, nativeCodex: async () => ({ ...signedOut, provider: 'codex' }), nativeClaudeWaiting, nativeCodexWaiting }),
+      `/installations/55/${old}?request=job_1`);
+    expect(await screen.findByTestId('where')).toHaveTextContent('/installations/55/subscriptions?request=job_1');
+    expect(await screen.findAllByText('Your GitHub job will resume automatically when eligible.')).not.toHaveLength(0);
+  });
+
+  it('says once that a sign-in request is missing only when neither login has it', async () => {
+    const { ApiError } = await import('../api/client');
+    const gone = () => Promise.reject(new ApiError(404, 'not_found'));
+    const { unmount } = showAll(fakeApi({ nativeClaude: async () => signedOut, nativeCodex: async () => ({ ...signedOut, provider: 'codex' }),
+      nativeClaudeWaiting: vi.fn().mockResolvedValue({ status: 'waiting', expiresAt: '2026-11-26T12:00:00Z' }), nativeCodexWaiting: vi.fn(gone) }),
+      '/installations/55/subscriptions?request=job_1');
+    expect(await screen.findByText('Your GitHub job will resume automatically when eligible.')).toBeInTheDocument();
+    expect(screen.queryByText(/Could not load the waiting job/)).not.toBeInTheDocument();
+    unmount();
+    showAll(fakeApi({ nativeClaude: async () => signedOut, nativeCodex: async () => ({ ...signedOut, provider: 'codex' }),
+      nativeClaudeWaiting: vi.fn(gone), nativeCodexWaiting: vi.fn(gone) }), '/installations/55/subscriptions?request=job_1');
+    expect(await screen.findAllByText('Could not load the waiting job. You can still connect your accounts.')).toHaveLength(1);
+  });
+
+  it('restarts a session that holds only the Claude login, so the next one holds both', async () => {
+    const user = userEvent.setup();
+    const nativeCodexRestart = vi.fn(async () => ({ ...signedOut, provider: 'codex' as const }));
+    const nativeCodexStart = vi.fn();
+    const claudeOnly: NativeClaudeView = { ...signedOut, provider: 'codex', sessionHoldsLogin: false, restartBlocked: false,
+      worker: { ...connectedWorker, status: 'unavailable' } };
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    showAll(fakeApi({ nativeClaude: async () => ({ ...signedOut, worker: connectedWorker }), nativeCodex: async () => claudeOnly, nativeCodexRestart, nativeCodexStart }));
+    expect(await screen.findByText(/started before it could hold both sign-ins/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Reconnect ChatGPT' }));
+    expect(nativeCodexRestart).toHaveBeenCalledWith(55);
+    expect(nativeCodexStart).not.toHaveBeenCalled();
+  });
+
+  it('waits for the job on that session before restarting it', async () => {
+    showAll(fakeApi({ nativeClaude: async () => signedOut,
+      nativeCodex: async () => ({ ...signedOut, provider: 'codex', sessionHoldsLogin: false, restartBlocked: true, worker: { ...connectedWorker, status: 'unavailable' } }) }));
+    expect(await screen.findByRole('button', { name: 'Reconnect ChatGPT' })).toBeDisabled();
+    expect(screen.getByText('Wait for the current job to finish before reconnecting.')).toBeInTheDocument();
+  });
+
+  it('shows only Claude where the deployment has no ChatGPT endpoints', async () => {
+    const { ApiError } = await import('../api/client');
+    showAll(fakeApi({ nativeClaude: async () => signedOut, nativeCodex: () => Promise.reject(new ApiError(404, 'not_found')) }));
+    expect(await screen.findByRole('heading', { level: 2, name: 'Claude account' })).toBeInTheDocument();
+    await focus();
+    expect(screen.queryByRole('heading', { name: 'ChatGPT account' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Check your installation access/)).not.toBeInTheDocument();
   });
 });

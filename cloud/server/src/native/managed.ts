@@ -51,12 +51,16 @@ export function managedClaude(
   const capabilities = options.capabilities ?? createImageCapabilities(env.TABLE_NAME ?? '');
   /**
    * Whether this provider can run on an image version (the deployed latest by default). Claude
-   * always can. Codex only on a version the image build verified with Codex (#125): an older image
-   * would refuse the Codex run hook and never register, spending a launch and a slot for nothing.
+   * always can. Codex only on a version the image build verified to hold both logins in one
+   * session (docs/shared-subscription-worker.md): Codex runs only on the shared session now.
    */
   async function available(version = imageVersion!): Promise<boolean> {
     if (provider !== 'codex') return true;
-    return (await capabilities(version)).codex;
+    return shared(version);
+  }
+  /** Whether a new session on this image version holds both logins. */
+  async function shared(version = imageVersion!): Promise<boolean> {
+    return (await capabilities(version)).logins;
   }
   /**
    * The sign-in listener's port on a VM of this image version: Claude's is 8081 on every image;
@@ -166,8 +170,9 @@ export function managedClaude(
             imageVersion: session.imageVersion,
             workerVersion: 'tenant-browser-1',
             controlToken: token,
-            // Claude's payload is unchanged; only a Codex session names its provider.
-            ...(provider === 'codex' ? { provider } : {}),
+            // A shared session names its logins; a Claude-only payload is unchanged, and a
+            // Codex-only one (left from before, only ever replayed for recovery) names its provider.
+            ...(session.logins ? { logins: session.logins } : provider === 'codex' ? { provider } : {}),
           },
         }),
       }),
@@ -302,7 +307,9 @@ export function managedClaude(
   }
 
   async function start(id: number) {
-    if (!(await available())) throw new FlowError('invalid_settings', 409, CODEX_UNAVAILABLE);
+    // Codex signs in on the installation's shared session (Claude's record); no Codex-only
+    // session is ever started again (docs/shared-subscription-worker.md, review decision 2).
+    if (provider === 'codex') throw new FlowError('invalid_settings', 409, CODEX_UNAVAILABLE);
     const image = await imagePolicy(imageVersion!);
     if (imageDecision(image) !== 'approved') throw new FlowError('invalid_settings', 409, `${name} image cannot start: ${image.reason}`);
     if (await disabled())
@@ -353,7 +360,9 @@ export function managedClaude(
       await admission.release(session.generation, now());
     }
     if (!session || session.microvmId || session.retiring) {
-      const reserved = await sessions.requestSession(id, session, imageVersion!, now());
+      // Both logins where the deployed image was verified to hold them; otherwise Claude's, as before.
+      const logins = await shared().catch(() => false) ? ['claude', 'codex'] as NativeProvider[] : undefined;
+      const reserved = await sessions.requestSession(id, session, imageVersion!, now(), logins);
       session = reserved ?? (await sessions.session(id));
       if (!session || session.microvmId || session.retiring) return;
     }
@@ -362,8 +371,8 @@ export function managedClaude(
       await retire(id, session.generation, reservedImage.state === 'revoked' ? 'image-revoked' : 'image-blocked');
       throw new FlowError('invalid_settings', 409, `Reserved ${name} image cannot start: ${reservedImage.reason}`);
     }
-    // The reserved session's own image, too: never launch Codex on a version not verified for it.
-    if (!(await available(session.imageVersion))) {
+    // The reserved session's own image, too: never ask a version to hold a login it was not verified with.
+    if (session.logins?.includes('codex') && !(await shared(session.imageVersion))) {
       await retire(id, session.generation, 'image-blocked');
       throw new FlowError('invalid_settings', 409, CODEX_UNAVAILABLE);
     }
@@ -493,9 +502,18 @@ export function managedClaude(
     }
   }
 
+  /** Whether the installation's current session holds a login (a session from before holds only its own provider's). */
+  async function holds(id: number, login: NativeProvider): Promise<boolean> {
+    const session = await sessions.session(id);
+    if (!session) return false;
+    return (session.logins ?? [provider]).includes(login);
+  }
+
   return {
     provider,
     available,
+    shared,
+    holds,
     loginPort,
     route,
     start,

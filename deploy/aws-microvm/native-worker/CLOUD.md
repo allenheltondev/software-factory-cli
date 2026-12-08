@@ -34,7 +34,7 @@ authorizes the action. Waiting requests expire in 24 hours and hold no worker sl
 runtime quota. A new worker receives a different control credential and has to sign in again.
 
 A deploy that changes `ManagedClaudeImageVersion` leaves a running worker on its old image.
-Cloud sends it no new jobs: they wait (`image-unapproved`), and the issue comment asks for a reconnect. The console's Claude page shows a
+Cloud sends it no new jobs: they wait (`image-unapproved`), and the issue comment asks for a reconnect. The console's Subscriptions page shows a
 **restart required** banner with the steps; members see it too, but only an owner can act.
 **Restart worker** refuses a worker with an active, settling or queued job. Otherwise one
 transaction fences the worker row (that exact VM, unchanged since the checks) and advances the

@@ -7,9 +7,17 @@ that already runs Claude Code on a Claude subscription
 [native worker](../deploy/aws-microvm/native-worker/README.md)), generalized by provider.
 
 **Status:** the sign-in, the status checks before every run, the worker's isolated Codex
-session, Cloud's Codex sessions and routing, the per-provider waiting notice and the console's
-Connect ChatGPT page are built and checked in CI with a synthetic Codex CLI. Nothing here has
-run against a real ChatGPT account yet (see the end).
+identity, Cloud's routing, the per-provider waiting notice and the console's ChatGPT card are
+built and checked in CI with a synthetic Codex CLI. Nothing here has run against a real ChatGPT
+account yet (see the end).
+
+**Superseded in Cloud (2026-12-08):** Codex no longer gets a session of its own. The ChatGPT login
+is a second login of the installation's shared subscription session (`managed-<id>`), routed on its
+own, and both accounts are on one console page, *Subscriptions*
+([shared-subscription-worker.md](shared-subscription-worker.md)). Where the sections below
+describe a Codex-only session (`managed-codex-<id>`, `CODEX_SESSION`), the session, the routing
+exclusion between the two pages or the `/codex` page, that is the earlier design: a Codex-only
+session left from before still drains, and `/codex` redirects to `/subscriptions`.
 
 ## The rule
 
@@ -323,8 +331,8 @@ when a person must act: "Codex needs you to sign in with ChatGPT before this job
 link to the installation's ChatGPT page. A retirement says which Codex session ended and why; the
 timeline records it as `codex_session_<reason>` or `codex_<readiness>`.
 
-**Console.** *Connect ChatGPT* (`/installations/<id>/codex`, linked from the Claude page and Agent
-keys) starts the Codex session and opens the worker's private `/codex-login` frame, which shows only
+**Console.** The ChatGPT card of the Subscriptions page (`/installations/<id>/subscriptions`;
+`/codex` redirects there; linked from Agent keys) starts the Codex session and opens the worker's private `/codex-login` frame, which shows only
 OpenAI's verification page and the one-time code. The frame sends nothing to the worker, and the
 page gets only a status. The page shows the session's sanitized state (connected, needs sign-in,
 offline) and the routing choices.
@@ -343,8 +351,8 @@ longer knows can never ship.
 
 The readiness checklist reports Codex's session as its own check (`codex-subscription`, #200).
 
-Still to do: one subscription session holding both logins, and a connected-account page shared
-with Claude's (#123); see [shared-subscription-worker.md](shared-subscription-worker.md).
+One subscription session holding both logins, and the Subscriptions page shared with Claude's
+(#123), are built: [shared-subscription-worker.md](shared-subscription-worker.md).
 
 ## Verify live, with a real ChatGPT account
 

@@ -51,7 +51,7 @@ function FixLink({ check, base, tenant, lastJob }: { check: ReadinessCheck; base
       </a>
     );
   }
-  const to = fix.target === 'job' ? (lastJob ? `${base}/jobs/${lastJob.jobId}` : null) : fix.target === 'workflows' ? `${base}?tab=workflows` : `${base}/${fix.target}`;
+  const to = fix.target === 'job' ? (lastJob ? `${base}/jobs/${lastJob.jobId}` : null) : fix.target === 'workflows' ? `${base}?tab=workflows` : fix.target === 'claude' || fix.target === 'codex' ? `${base}/subscriptions` : `${base}/${fix.target}`;
   return to ? <Link className="auth-link text-sm" to={to}>{fix.text}</Link> : null;
 }
 

@@ -56,6 +56,9 @@ function fakeTable() {
       return item?.enabled === values[':enabled'] && (item?.routingVersion === undefined || item.routingVersion === values[':routingVersion']);
     }
     if (expr === '#enabled = :enabled') return item?.enabled === values[':enabled'];
+    if (expr === 'routingVersion = :routingVersion') return item?.routingVersion === values[':routingVersion'];
+    if (expr === '(attribute_not_exists(routingVersion) OR routingVersion = :routingVersion)') return item?.routingVersion === undefined || item.routingVersion === values[':routingVersion'];
+    if (expr === 'attribute_not_exists(pk) OR attribute_exists(pk)') return true;
     if (expr === 'revision = :revision AND #state = :approved') return item?.revision === values[':revision'] && item?.state === values[':approved'];
     if (expr === 'revision = :revision') return item?.revision === values[':revision'];
     if (expr === 'attribute_not_exists(revision) OR revision = :revision') return item?.revision === undefined || item.revision === values[':revision'];
@@ -1537,6 +1540,20 @@ describe('native mode changes and dispatch transactions', () => {
     expect(await mode.enabled(55, route.workerId)).toBe(true);
     expect(await query(55, route.workerId)).toEqual([job.jobId]);
   });
+  it("fences the shared worker too when Codex's routing changes: a job it took since the read refuses the switch", async () => {
+    const { workers, mode, worker } = await setup();
+    // Codex's routing row sits beside its own (absent) worker; its work runs on the shared worker.
+    const shared: Worker = { ...worker, workerId: 'managed-55', version: 1 };
+    await workers.put(shared, null);
+    const fence = [{ workerId: 'managed-55', workerVersion: 1 }];
+    expect(await mode.setEnabled(55, 'managed-codex-55', true, { revision: 0, workerVersion: null, triggers: [], fence })).toBe(true);
+    // A poll assigns the shared worker a job after the settings read it.
+    await workers.put({ ...shared, version: 2, active: { jobId: job.jobId, until: DEADLINE } }, 1);
+    expect(await mode.setEnabled(55, 'managed-codex-55', false, { revision: 1, workerVersion: null, triggers: [], fence })).toBe(false);
+    expect(await mode.enabled(55, 'managed-codex-55')).toBe(true);
+    // Read again while it is active: still refused, as the worker beside a row is.
+    expect(await mode.setEnabled(55, 'managed-codex-55', false, { revision: 1, workerVersion: null, triggers: [], fence: [{ workerId: 'managed-55', workerVersion: 2 }] })).toBe(false);
+  });
   describe('an owner restarting a worker on an older image', () => {
     const owner = { member: async () => ({ tenant: { status: 'active' }, summary: { role: 'owner' } }), configContext: async () => ({}) } as unknown as Pick<GitHubFlows, 'member' | 'configContext'>;
     async function restartable() {
@@ -1610,6 +1627,69 @@ describe('native mode changes and dispatch transactions', () => {
       await expect(api.restart({ sub: 'owner' }, 55)).rejects.toThrow('changed');
       expect(stopped).toEqual([route.microvmId]);
       expect(await workers.get(55, route.workerId)).toMatchObject({ fenced: true, version: 2 });
+    });
+  });
+
+  describe('a job on the shared session (docs/shared-subscription-worker.md)', () => {
+    const shared = (logins: ('claude' | 'codex')[], extra: Partial<NonNullable<Job['native']>> = {}): Job =>
+      ({ ...job, jobId: `job_shared${logins.join('')}`.slice(0, 24), native: { workerId: 'managed-55', routingVersion: 4, logins, codexRoutingVersion: 9, ...extra } });
+    function seed(claude: { enabled: boolean; routingVersion: number }, codex: { enabled: boolean; routingVersion: number }) {
+      const table = fakeTable();
+      table.items.set('NATIVE#55#managed-55|MODE', { pk: 'NATIVE#55#managed-55', sk: 'MODE', revision: 1, ...claude });
+      table.items.set('NATIVE#55#managed-codex-55|MODE', { pk: 'NATIVE#55#managed-codex-55', sk: 'MODE', revision: 1, ...codex });
+      return { table, store: createDynamoStore('T', table.client) };
+    }
+    it("queues a Codex-only job by Codex's routing, fenced by the worker's own routing version, whatever Claude's routing is", async () => {
+      const { store, table } = seed({ enabled: false, routingVersion: 4 }, { enabled: true, routingVersion: 9 });
+      await store.putJob(shared(['codex']));
+      expect(table.items.get('NATIVE#55#managed-55|MODE')).toMatchObject({ revision: 2, enabled: false });
+      // Codex's routing row is moved on too, so Codex's settings cannot commit on the revision they read.
+      expect(table.items.get('NATIVE#55#managed-codex-55|MODE')).toMatchObject({ revision: 2, enabled: true, routingVersion: 9 });
+      expect(table.items.has(`NATIVE#55#managed-55|QUEUE#${shared(['codex']).jobId}`)).toBe(true);
+    });
+    it("refuses turning Codex off when a Codex job is enqueued on the shared worker between the settings' empty-queue read and their write", async () => {
+      const { store, table } = seed({ enabled: true, routingVersion: 4 }, { enabled: true, routingVersion: 9 });
+      const workers = createNativeStore('T', table.client);
+      const mode = createNativeModeStore('T', table.client);
+      const owner = { member: async () => ({ tenant: { installationId: 55, status: 'active' }, summary: { role: 'owner' } }), configContext: async () => ({}) } as unknown as Pick<GitHubFlows, 'member' | 'configContext'>;
+      const sharedRoute: NativeRoute = { ...route, workerId: 'managed-55', generation: 'g' };
+      const api = createNativeSettingsService({ github: owner, mode, workers, provider: 'codex', modeWorkerId: (id) => `managed-codex-${id}`,
+        managed: { route: async () => sharedRoute, start: async () => {}, sessions: { get: async () => undefined }, grant: () => undefined } });
+      // A launch commits its native putJob right after the shared worker's queue read came back
+      // empty, and nothing polls in between (#219 review).
+      const query = workers.queued;
+      let raced = false;
+      workers.queued = async (...args) => {
+        const ids = await query(...args);
+        if (!raced && args[1] === 'managed-55') { raced = true; await store.putJob(shared(['codex'])); }
+        return ids;
+      };
+      await expect(api.update({ sub: 'owner' }, 55, false)).rejects.toThrow('changed');
+      expect(raced).toBe(true);
+      expect(await mode.enabled(55, 'managed-codex-55')).toBe(true);
+      expect(await query(55, 'managed-55')).toEqual([shared(['codex']).jobId]);
+    });
+    it("refuses a Codex job once Codex's routing is off or changed, or the worker was fenced (its routing version moved on)", async () => {
+      for (const [claude, codex] of [
+        [{ enabled: true, routingVersion: 4 }, { enabled: false, routingVersion: 9 }],
+        [{ enabled: true, routingVersion: 4 }, { enabled: true, routingVersion: 10 }],
+        [{ enabled: true, routingVersion: 5 }, { enabled: true, routingVersion: 9 }],
+      ] as const) {
+        const { store } = seed(claude, codex);
+        await expect(store.putJob(shared(['codex']))).rejects.toBeInstanceOf(NativeEnqueueRejectedError);
+        expect(await store.getJob(shared(['codex']).jobId)).toBeNull();
+      }
+    });
+    it("needs both routings on for a job on both logins, and only Claude's for a Claude job", async () => {
+      const off = seed({ enabled: false, routingVersion: 4 }, { enabled: true, routingVersion: 9 });
+      await expect(off.store.putJob(shared(['claude', 'codex']))).rejects.toBeInstanceOf(NativeEnqueueRejectedError);
+      const on = seed({ enabled: true, routingVersion: 4 }, { enabled: true, routingVersion: 9 });
+      await on.store.putJob(shared(['claude', 'codex']));
+      expect(await on.store.getJob(shared(['claude', 'codex']).jobId)).toMatchObject({ native: { logins: ['claude', 'codex'] } });
+      // A Claude job ignores Codex's routing.
+      const claudeOnly = seed({ enabled: true, routingVersion: 4 }, { enabled: false, routingVersion: 1 });
+      await claudeOnly.store.putJob({ ...job, native: { workerId: 'managed-55', routingVersion: 4 } });
+      expect(await claudeOnly.store.getJob(job.jobId)).not.toBeNull();
     });
   });
 

@@ -187,7 +187,7 @@ function Retry({ job, api, installationId }: { job: JobView; api: JobApi; instal
       </div>
       {job.executionMode !== 'subscription' && (
         <p className="text-sm">To test Claude subscription routing, use a new labeled issue.{' '}
-          <Link className="auth-link" to={`/installations/${installationId}/claude`}>Claude subscription settings</Link>
+          <Link className="auth-link" to={`/installations/${installationId}/subscriptions`}>Subscription settings</Link>
         </p>
       )}
       {error && (

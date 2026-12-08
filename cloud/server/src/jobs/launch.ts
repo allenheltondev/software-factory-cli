@@ -1,5 +1,5 @@
 import { waitingId } from '../native/sessions.js';
-import { isManagedWorkerId, parseManagedWorkerId, providerKeys, providerOfWorker, type NativeProvider } from '../native/provider.js';
+import { isManagedWorkerId, jobLogins, managedWorkerId, orderLogins, parseManagedWorkerId, providerKeys, providerOfWorker, type NativeProvider } from '../native/provider.js';
 import type { RefusalNotice } from './notices.js';
 import { retirementCode, retirementWords } from '../native/retirement.js';
 import { workflowIsPaused } from './stop.js';
@@ -121,7 +121,10 @@ export interface NativeLaunch {
   provider?: NativeProvider;
   secret(): Promise<string>;
   enabled?(): Promise<boolean>;
+  /** The routing this login's subscription follows (a shared session's Codex login: Codex's own). */
   mode?(): Promise<NativeMode>;
+  /** The MODE row of the worker itself, whose routing version fences every enqueue on it. Absent: mode(). */
+  workerMode?(): Promise<NativeMode>;
   ready?(): Promise<boolean>;
   /** Why the worker cannot take a job now (or 'ready'); preferred over ready() when present. */
   readiness?(): Promise<NativeReadiness>;
@@ -187,7 +190,7 @@ export function signInWait(action: 'sign-in' | 'reconnect', why?: { readiness: N
       ? {
           reason: 'sign_in_required',
           message: 'The job waits for Codex to be signed in with ChatGPT before it can start.',
-          nextAction: 'Open the Codex page of this installation and sign in with ChatGPT; the job then starts on its own.',
+          nextAction: 'Open the Subscriptions page of this installation and sign in with ChatGPT; the job then starts on its own.',
           provider: 'codex' as const,
           ...code,
         }
@@ -196,7 +199,7 @@ export function signInWait(action: 'sign-in' | 'reconnect', why?: { readiness: N
           message: why
             ? `The job waits for a new Codex session: the previous one ended because ${endedWords(why.readiness, why.retirement, provider)}. A new session needs a ChatGPT sign-in.`
             : 'The job waits for Codex to be reconnected to ChatGPT before it can start.',
-          nextAction: 'Open the Codex page of this installation and sign in with ChatGPT again; the job then starts on its own.',
+          nextAction: 'Open the Subscriptions page of this installation and sign in with ChatGPT again; the job then starts on its own.',
           provider: 'codex' as const,
           ...code,
         };
@@ -205,7 +208,7 @@ export function signInWait(action: 'sign-in' | 'reconnect', why?: { readiness: N
     ? {
         reason: 'sign_in_required',
         message: 'The job waits for a Claude subscription sign-in before it can start.',
-        nextAction: 'Open the Claude page of this installation and sign in; the job then starts on its own.',
+        nextAction: 'Open the Subscriptions page of this installation and sign in to Claude; the job then starts on its own.',
         ...code,
       }
     : {
@@ -214,7 +217,7 @@ export function signInWait(action: 'sign-in' | 'reconnect', why?: { readiness: N
         message: why
           ? `The job waits for a new Claude session: the previous one ended because ${endedWords(why.readiness, why.retirement)}. A new session needs a sign-in.`
           : 'The job waits for the Claude subscription to be reconnected before it can start.',
-        nextAction: 'Open the Claude page of this installation and sign in again; the job then starts on its own.',
+        nextAction: 'Open the Subscriptions page of this installation and sign in to Claude again; the job then starts on its own.',
         ...code,
       };
 }
@@ -227,10 +230,15 @@ export function signInWait(action: 'sign-in' | 'reconnect', why?: { readiness: N
  * at park: the job starts on its own, and should that wait turn into one for a sign-in (the
  * session is sealed, the login lapses), native/waiting-notice.ts posts this comment then, once.
  */
-export function waitingComment(link: string, reason?: NativeReadiness, retirement?: string, provider: NativeProvider = 'claude'): string | undefined {
+export function waitingComment(link: string, reason?: NativeReadiness, retirement?: string, provider: NativeProvider = 'claude', logins?: readonly NativeProvider[]): string | undefined {
   const action = reason === undefined ? 'sign-in' : readinessAction(reason);
   // A please-act comment (#173): one sentence, what to do, the console link.
   if (action === 'wait' || action === 'none') return undefined;
+  // A job on both subscriptions: a new session needs both logins; a lapsed login only its own.
+  if (logins?.includes('claude') && logins.includes('codex') && (action === 'reconnect' || reason === undefined || reason === 'not-connected')) {
+    if (action === 'reconnect') return `This job uses your Claude and ChatGPT subscriptions, and the previous session ended (${endedWords(reason!, retirement)}): [sign in to both from Updraft](${link}) and it starts on its own.`;
+    return `This job uses your Claude and ChatGPT subscriptions: [sign in to both from Updraft](${link}) and it starts on its own.`;
+  }
   if (provider === 'codex') {
     if (action === 'reconnect') return `Codex needs you to sign in with ChatGPT again because the previous Codex session ended (${endedWords(reason!, retirement, provider)}): [sign in from Updraft](${link}) and this job starts on its own.`;
     return `Codex needs you to sign in with ChatGPT before this job can start: [sign in from Updraft](${link}) and it starts on its own.`;
@@ -249,7 +257,11 @@ export interface LaunchDeps {
   resolveCodex?(installationId: number): Promise<NativeLaunch | undefined>;
   /** A job already parked for this delivery on the provider's wait (Claude when absent). */
   parkedClaude?(request: LaunchRequest, provider?: NativeProvider): Promise<string | undefined>;
-  waitForClaude?(request: LaunchRequest, repository: string, repositoryId: number, issue: number, reason?: NativeReadiness, retirement?: string, provider?: NativeProvider): Promise<string>;
+  /**
+   * Parks a job for a sign-in. `provider`: the login it waits for (the words); `logins`: on a
+   * shared session, every login the job runs on; it is then parked on the shared session's waits.
+   */
+  waitForClaude?(request: LaunchRequest, repository: string, repositoryId: number, issue: number, reason?: NativeReadiness, retirement?: string, provider?: NativeProvider, logins?: NativeProvider[]): Promise<string>;
   store: Store;
   settings: LaunchSettings;
   /** The published image version; null while jobs are off (no image built yet). */
@@ -283,6 +295,11 @@ export interface LaunchDeps {
   coalescePollMs?: number;
 }
 
+/** Whether two ordered login lists are the same subscriptions. */
+const sameLogins = (a: readonly NativeProvider[], b: readonly NativeProvider[]) => a.length === b.length && a.every((l, i) => l === b[i]);
+/** The logins of a queue entry from before the shared session: its route's one provider, or none on API keys. */
+const loginsOfRoute = (route: string): NativeProvider[] => (route === 'standard' ? [] : [providerOfWorker(route)]);
+
 export interface LaunchRequest {
   /** Server-owned workflow provenance, used by durable recovery after job retention expires. */
   workflowIssue?: number;
@@ -297,14 +314,17 @@ export interface LaunchRequest {
   body: string;
   /** A retry from the console (jobs/retry.ts): the job requeues the event's failed jobs in the shared state before it runs. */
   retry?: boolean;
-  retryRuntime?: { workerId?: string; resumeOf?: string };
+  retryRuntime?: { workerId?: string; logins?: NativeProvider[]; resumeOf?: string };
   resumeClaude?: boolean;
   /**
    * Admitted from the queue (jobs/queue.ts), under its stable `jobId`: never queued again (a
    * capacity wait answers `capacity_wait`), and refused when the execution route chosen at
    * enqueue (`standard`, or the subscription worker's id) is no longer the one that applies.
    */
-  queued?: { route: string };
+  /** An admitted queue entry: the route and the logins it was queued for (absent: its route's provider). */
+  queued?: { route: string; logins?: NativeProvider[] };
+  /** A parked sign-in wait resuming: the logins it waited for. */
+  resumeLogins?: NativeProvider[];
   /**
    * The id the job is to have (newJobId), for a caller that must record it before the launch, to
    * find the job again if it never hears how the launch ended. Absent: the launcher chooses.
@@ -428,6 +448,8 @@ export function createLauncher(deps: LaunchDeps) {
     }
     const codexTriggers = codexMode?.triggers ?? [];
     let workerId = req.retryRuntime?.workerId;
+    // The logins pinned work keeps: its origin's (a console retry's job, a pull request's opener).
+    let pinnedLogins: NativeProvider[] | undefined = req.retryRuntime?.logins ? orderLogins(req.retryRuntime.logins) : undefined;
     let workflowIssue = req.workflowIssue;
     if (isIssue) {
       const d = decideDispatch(config?.dispatch, {
@@ -486,6 +508,7 @@ export function createLauncher(deps: LaunchDeps) {
         if (!originJob && (mode?.all || mode?.triggers !== undefined || triggers.some((t) => sameNativeRepository(t, d)) || codexTriggers.some((t) => sameNativeRepository(t, d)))) {
           return skip('not_dispatched', { reason: 'native_workflow_unknown', message: 'No kept job identifies this pull request runtime' });
         }
+        if (originJob?.native) pinnedLogins = jobLogins(originJob.native);
         workerId = originJob?.native?.workerId ?? workerId;
         workflowIssue = await deps.workflows?.issueOfPullRequest(req.installationId, d.repositoryId, d.pullRequest) ?? originJob?.workflowIssue ?? originJob?.issue ?? workflowIssue;
         if (origin?.label) {
@@ -523,8 +546,15 @@ export function createLauncher(deps: LaunchDeps) {
       reason: 'workflow_paused', message: 'An owner stopped this workflow. Resume automation or explicitly retry the stopped job to continue.',
     });
 
-    // Pinned to the Codex worker while its routing could not be read: retry, never reroute.
-    if (codexFailure !== undefined && parseManagedWorkerId(workerId)?.provider === 'codex') throw codexFailure;
+    // Work pinned to a Codex-only session (started before sessions held both logins) moves to the
+    // installation's shared session: the same ChatGPT subscription, never an API key.
+    if (parseManagedWorkerId(workerId)?.provider === 'codex') {
+      workerId = managedWorkerId(req.installationId);
+      pinnedLogins = ['codex'];
+    }
+    const pinnedHas = (login: NativeProvider) => workerId !== undefined && (pinnedLogins ?? [providerOfWorker(workerId)]).includes(login);
+    // Pinned to Codex while its routing could not be read: retry, never reroute.
+    if (codexFailure !== undefined && pinnedHas('codex')) throw codexFailure;
     // The keys this delivery's workflow needs. A version published before keys were recorded has
     // them read from its bundle (bundleKeys) here, before the route is chosen, so that a legacy
     // workflow routes on what it really runs, as a newer one does, rather than fall to an API key.
@@ -540,44 +570,61 @@ export function createLauncher(deps: LaunchDeps) {
           })
         : null;
     }
-    // Claude's subscription for every Claude workflow (`all`) yields a trigger the owner put on the
-    // ChatGPT plan, while Codex's routing is on. With Codex's routing unreadable, a workflow that
-    // needs both keys may be one: it fails retryably rather than take a route it may not have.
+    // Each subscription decides on its own (docs/shared-subscription-worker.md): Claude's takes a
+    // delivery its routing chooses (claudeTakes), Codex's one on a trigger the owner chose for the
+    // ChatGPT plan; a job either takes runs on the installation's shared session, on the logins
+    // that took it. Pinned work (a pull request's origin, a console retry) keeps its origin's
+    // worker and logins. With Codex's routing unreadable, a workflow that needs Codex's key may be
+    // a ChatGPT-plan trigger: it fails retryably rather than run Codex on an API key.
     const issueWork = isIssue && !req.retryRuntime;
-    if (issueWork && mode?.all && codexFailure !== undefined && workflowKeys?.includes('ANTHROPIC_API_KEY') && workflowKeys.includes('CODEX_API_KEY')) throw codexFailure;
-    const codexHeld = issueWork && mode?.all && codexBinding && codexTriggers.length > 0 && (codexMode?.enabled ?? await codexBinding.enabled?.() ?? false) ? codexTriggers : [];
-    const selected = issueWork && claudeTakes(mode, binding ? legacyNativeTriggers(binding.route) : [], decision, workflowKeys, codexHeld);
-    const candidate = binding && (selected || workerId === binding.route.workerId) ? binding : undefined;
-    const claudeNative = candidate && (mode?.enabled ?? await candidate.enabled?.() ?? true) ? candidate : undefined;
-    // Codex's routing unreadable, for an issue Claude does not take whose workflow needs Codex's
-    // key: it may be a ChatGPT-plan trigger, so it fails retryably rather than run on the API key.
-    if (codexFailure !== undefined && !claudeNative && isIssue && workflowKeys?.includes('CODEX_API_KEY')) throw codexFailure;
-    // One route per delivery, never two jobs: Claude's subscription is decided first, exactly as
-    // before. Only when it does not take the delivery may Codex's: a workflow that needs Codex's
-    // key, on a trigger the owner chose for the ChatGPT plan, or work whose runtime (a pull
-    // request's origin, a console retry) is that Codex worker. Work pinned to another worker
-    // never moves to Codex, and nothing falls back from Codex to an API key or back.
-    const codexWanted = !!codexBinding && !claudeNative && (workerId !== undefined
-      ? workerId === codexBinding.route.workerId
-      : isIssue && !req.retryRuntime && !!workflowKeys?.includes('CODEX_API_KEY') && codexTriggers.some((t) => sameNativeTrigger(t, decision)));
+    if (codexFailure !== undefined && issueWork && workflowKeys?.includes('CODEX_API_KEY')) throw codexFailure;
+    const selected = issueWork && claudeTakes(mode, binding ? legacyNativeTriggers(binding.route) : [], decision, workflowKeys);
+    const claudeWanted = !!binding && (workerId !== undefined ? workerId === binding.route.workerId && pinnedHas('claude') : selected);
+    const claudeNative = claudeWanted && (mode?.enabled ?? await binding!.enabled?.() ?? true) ? binding : undefined;
+    const codexWanted = !!codexBinding && (workerId !== undefined
+      ? workerId === codexBinding.route.workerId && pinnedHas('codex')
+      : issueWork && !!workflowKeys?.includes('CODEX_API_KEY') && codexTriggers.some((t) => sameNativeTrigger(t, decision)));
     const codexNative = codexWanted && (codexMode?.enabled ?? await codexBinding!.enabled?.() ?? false) ? codexBinding : undefined;
+    // Both logins of one job are on one worker; a pinned operator worker holds Claude's only.
+    if (claudeNative && codexNative && claudeNative.route.workerId !== codexNative.route.workerId) {
+      return skip('not_dispatched', { reason: 'native_worker_unavailable', message: 'This workflow uses both subscriptions, and they are on different workers. It is not run on an API key.' });
+    }
+    const logins = orderLogins([...(claudeNative ? ['claude'] : []), ...(codexNative ? ['codex'] : [])]);
     const native = claudeNative ?? codexNative;
     const nativeMode = claudeNative ? mode : codexNative ? codexMode : undefined;
-    const provider: NativeProvider = native?.provider ?? providerOfWorker(native?.route.workerId);
-    const named = providerKeys(provider).name;
+    // The worker's own routing version fences the enqueue (a restart or seal moves it on).
+    const workerMode = native ? (claudeNative ? mode : await native.workerMode?.() ?? nativeMode) : undefined;
+    // Words: the login the job waits for, else its first.
+    let provider: NativeProvider = logins[0] ?? native?.provider ?? providerOfWorker(native?.route.workerId);
+    let named = providerKeys(provider).name;
     // Queued work keeps the route it was queued for: a change of routing (subscription mode
     // turned on or off, another worker) refuses it, never silently moves it to API keys or back.
-    if (req.queued && req.queued.route !== (native?.route.workerId ?? 'standard')) {
+    // A Codex-only session's queue moved to the shared session with it.
+    const queuedRoute = req.queued && parseManagedWorkerId(req.queued.route)?.provider === 'codex' ? managedWorkerId(req.installationId) : req.queued?.route;
+    if (req.queued && queuedRoute !== (native?.route.workerId ?? 'standard')) {
       return skip('not_dispatched', { reason: 'route_changed', message: 'The execution route for this workflow changed while the job was queued (Claude or Codex subscription, or API key)' });
     }
+    // One worker now holds both logins, so the route alone no longer says how a job is billed: it
+    // keeps the exact subscriptions it was queued or parked for. Never one of them moved to an API
+    // key, nor an API-key agent moved onto a subscription.
+    if (req.queued && !sameLogins(orderLogins(req.queued.logins ?? loginsOfRoute(req.queued.route)), logins)) {
+      return skip('not_dispatched', { reason: 'route_changed', message: 'The subscriptions this workflow runs on changed while the job was queued (Claude or ChatGPT plan, or API key)' });
+    }
+    if (req.resumeLogins && !sameLogins(orderLogins(req.resumeLogins), logins)) {
+      return skip('not_dispatched', { reason: 'route_changed', message: 'The subscriptions this workflow runs on changed while the job waited for a sign-in (Claude or ChatGPT plan, or API key)' });
+    }
     if (req.resumeClaude && !native) return skip('not_dispatched', { reason: 'native_mode_disabled', message: 'This workflow no longer uses subscription routing' });
-    if (workerId && !native) return skip('not_dispatched', { reason: 'native_mode_disabled', message: 'The subscription worker is disabled; reconnect it to continue this job' });
-    // A Codex route on an image that cannot run Codex (never verified with it, or rolled back):
-    // the owner chose the ChatGPT plan, so it is never moved to the API key. It waits, and the
-    // issue is told once why (jobs/notices.ts). Nothing is reserved or started.
-    if (native?.unavailable) {
-      const message = native.unavailable;
-      log({ delivery: req.deliveryId, installationId: req.installationId, nativeDispatch: 'refuse', provider, reason: 'image_unsupported' });
+    // Pinned work runs on every login its origin did, or not at all: never one of them on an API key.
+    if (workerId && (!native || (pinnedHas('claude') && !claudeNative) || (pinnedHas('codex') && !codexNative))) {
+      return skip('not_dispatched', { reason: 'native_mode_disabled', message: 'The subscription worker is disabled; reconnect it to continue this job' });
+    }
+    // A Codex route on an image that cannot hold it (never verified, or rolled back): the owner
+    // chose the ChatGPT plan, so it is never moved to the API key, and nor is the rest of the job.
+    // It waits, and the issue is told once why (jobs/notices.ts). Nothing is reserved or started.
+    const unavailable = claudeNative?.unavailable ?? codexNative?.unavailable;
+    if (unavailable) {
+      const message = unavailable;
+      log({ delivery: req.deliveryId, installationId: req.installationId, nativeDispatch: 'refuse', provider: codexNative?.unavailable ? 'codex' : provider, reason: 'image_unsupported' });
       if (!req.queued && !req.retry && !req.retryRuntime && deps.notifyRefused) {
         await deps.notifyRefused({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, number: (decision.issue ?? decision.pullRequest)!,
           pullRequest: !isIssue, message, missing: [], configVersion, kind: 'codex_unsupported' })
@@ -599,11 +646,14 @@ export function createLauncher(deps: LaunchDeps) {
         signInWait(action, why, waitProvider),
       );
     // A redelivery of a delivery already parked on a sign-in wait answers with that wait. Claude's
-    // wait is looked up exactly as before; Codex's only where a Codex session is deployed.
+    // wait (every shared session's wait too) is looked up exactly as before; Codex's, from a
+    // Codex-only session, where Codex is deployed. A shared wait of a Codex-only job is Codex's.
     if (!req.resumeClaude && !req.retry) {
-      for (const [parkedOn, waitProvider] of [[binding, 'claude'], [codexBinding, 'codex']] as const) {
+      const sharedWait: NativeProvider = logins.length && !logins.includes('claude') ? 'codex' : 'claude';
+      for (const [parkedOn, lookup] of [[binding, 'claude'], [codexBinding, 'codex']] as const) {
         if (!parkedOn || !isManagedWorkerId(parkedOn.route.workerId)) continue;
-        const jobId = await (waitProvider === 'claude' ? deps.parkedClaude?.(req) : deps.parkedClaude?.(req, waitProvider));
+        const waitProvider = lookup === 'claude' ? sharedWait : lookup;
+        const jobId = await (lookup === 'claude' ? deps.parkedClaude?.(req) : deps.parkedClaude?.(req, lookup));
         if (jobId) {
           await waitingForSignIn(jobId, 'sign-in', undefined, waitProvider);
           return { status: 202, disposition: 'not_dispatched', reason: 'native_waiting_for_sign_in', message: `Open the ${providerKeys(waitProvider).name} sign-in request for this delivery`, jobId,
@@ -611,22 +661,39 @@ export function createLauncher(deps: LaunchDeps) {
         }
       }
     }
-    const readiness: NativeReadiness | undefined = native?.readiness ? await native.readiness()
+    // A job waits for every login it runs on, and only for those: each is judged on its own (a
+    // shared session's Codex login may be signed out while Claude's is connected). The first one
+    // not ready is what the job waits for, and what its wait says.
+    const judge = async (b: NativeLaunch): Promise<NativeReadiness | undefined> => b.readiness ? b.readiness()
       // A worker that reports no reason keeps the old meaning of not ready: sign-in.
-      : native?.ready ? (await native.ready() ? 'ready' : 'auth-required') : undefined;
+      : b.ready ? (await b.ready() ? 'ready' : 'auth-required') : undefined;
+    let readiness: NativeReadiness | undefined;
+    let judged = native;
+    for (const [login, b] of [['claude', claudeNative], ['codex', codexNative]] as const) {
+      if (!b) continue;
+      const r = await judge(b);
+      if (readiness === undefined || (readiness === 'ready' && r !== undefined && r !== 'ready')) {
+        readiness = r;
+        if (r !== 'ready') { provider = login; named = providerKeys(login).name; judged = b; }
+      }
+    }
     // A sealed session says why it was retired: the most specific reason there is (#176).
-    const retirement = readiness === 'environment-retiring' && native?.retirement ? await native.retirement().catch(() => undefined) : undefined;
+    const retirement = readiness === 'environment-retiring' && judged?.retirement ? await judged.retirement().catch(() => undefined) : undefined;
     if (native && readiness) {
       // One line per dispatch decision, with no credential or account detail (#144).
       log({ delivery: req.deliveryId, installationId: req.installationId, nativeDispatch: readiness === 'ready' ? 'reuse' : 'wait',
-        ...(provider === 'codex' ? { provider } : {}), readiness, ownerAction: readinessAction(readiness), generation: native.route.generation, microvmId: native.route.microvmId, imageVersion: native.route.imageVersion,
+        ...(provider === 'codex' ? { provider } : {}), ...(logins.length > 1 || logins[0] === 'codex' ? { logins } : {}), readiness, ownerAction: readinessAction(readiness), generation: native.route.generation, microvmId: native.route.microvmId, imageVersion: native.route.imageVersion,
         ...(retirement ? { retirementReason: retirement } : {}) });
     }
     if (native && readiness && readiness !== 'ready') {
       if (isManagedWorkerId(native.route.workerId) && decision.issue !== undefined && !req.resumeClaude && !req.retry && deps.waitForClaude) {
-        const jobId = provider === 'codex'
-          ? await deps.waitForClaude(req, decision.repository, decision.repositoryId, decision.issue, readiness, retirement, provider)
-          : await deps.waitForClaude(req, decision.repository, decision.repositoryId, decision.issue, readiness, retirement);
+        // On the shared session (`managed-<id>`), every job parks on its waits, with its logins.
+        const shared = native.route.workerId === managedWorkerId(req.installationId) && (logins.length > 1 || logins[0] === 'codex');
+        const jobId = shared
+          ? await deps.waitForClaude(req, decision.repository, decision.repositoryId, decision.issue, readiness, retirement, provider, logins)
+          : provider === 'codex'
+            ? await deps.waitForClaude(req, decision.repository, decision.repositoryId, decision.issue, readiness, retirement, provider)
+            : await deps.waitForClaude(req, decision.repository, decision.repositoryId, decision.issue, readiness, retirement);
         const action = readinessAction(readiness);
         // A wait only a person can end (a sign-in, a reconnect) is the workflow's too.
         if (action === 'sign-in' || action === 'reconnect') await waitingForSignIn(jobId, action, { readiness, ...(retirement ? { retirement } : {}) });
@@ -668,7 +735,8 @@ export function createLauncher(deps: LaunchDeps) {
     // since removed): its job would get no key. Refused with what to change.
     // A subscription job never gets its own provider's API key (#186 scoping): Claude's no
     // ANTHROPIC_API_KEY, Codex's no CODEX_API_KEY. Another agent's key stays BYOK.
-    if (native) needed = needed.filter((k) => k !== providerKeys(provider).apiKey);
+    // On a shared session, none of the keys of the logins it runs on.
+    if (native) needed = needed.filter((k) => !logins.some((login) => providerKeys(login).apiKey === k));
     const supported = new Set<string>(Object.values(SUPPORTED_AGENT_KEY_ENV));
     const unsupported = needed.filter((k) => !supported.has(k));
     if (unsupported.length > 0 && !decision.unchecked) {
@@ -684,8 +752,9 @@ export function createLauncher(deps: LaunchDeps) {
 
     const launchedAt = now();
     const durationMs = s.maximumDurationSeconds * 1000;
+    // The id its wait would have: a shared session's waits are its worker's (Claude's keys).
     const jobId = req.jobId ?? (isIssue && native && isManagedWorkerId(native.route.workerId)
-      ? waitingId(req.installationId, req.deliveryId, provider)
+      ? waitingId(req.installationId, req.deliveryId, providerOfWorker(native.route.workerId))
       : newJobId());
     // Secret retrieval can fail transiently. Do it before claiming a delivery or quota,
     // so a failure leaves the event immediately retryable and owns no capacity.
@@ -760,7 +829,7 @@ export function createLauncher(deps: LaunchDeps) {
           ...(decision.pullRequest !== undefined ? { pullRequest: decision.pullRequest } : {}),
           ...(workflowIssue !== undefined ? { workflowIssue } : {}),
           ...(decision.label ? { label: decision.label } : {}),
-          route: native?.route.workerId ?? 'standard', configVersion, reason,
+          route: native?.route.workerId ?? 'standard', ...(native ? { logins } : {}), configVersion, reason,
           notifications: config?.dispatch?.repositories[decision.repository.toLowerCase()]?.verbose ? 'verbose' : 'quiet',
           persisted: releaseOnce,
         });
@@ -815,7 +884,11 @@ export function createLauncher(deps: LaunchDeps) {
       ...(benchmark ? { benchmark: benchmark.identity, benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow } : {}),
       deliveryId: req.deliveryId,
       eventName,
-      ...(native ? { native: { workerId: native.route.workerId, ...(native.route.generation ? { generation: native.route.generation } : {}), ...(nativeMode?.routingVersion !== undefined ? { routingVersion: nativeMode.routingVersion } : {}), ...(notBefore !== undefined ? { notBefore } : {}), ...(req.retry ? { retry: true } : {}) } } : {}),
+      ...(native ? { native: { workerId: native.route.workerId, ...(native.route.generation ? { generation: native.route.generation } : {}), ...(workerMode?.routingVersion !== undefined ? { routingVersion: workerMode.routingVersion } : {}),
+        // The logins it runs on, where they are not just its worker's one provider (the broker drops their keys).
+        ...(logins.length > 1 || logins[0] !== providerOfWorker(native.route.workerId) ? { logins } : {}),
+        ...(codexNative && codexMode?.routingVersion !== undefined && native.route.workerId === managedWorkerId(req.installationId) ? { codexRoutingVersion: codexMode.routingVersion } : {}),
+        ...(notBefore !== undefined ? { notBefore } : {}), ...(req.retry ? { retry: true } : {}) } } : {}),
       status: 'launched',
       createdAt: new Date(launchedAt).toISOString(),
       expiresAt: launchedAt + durationMs,

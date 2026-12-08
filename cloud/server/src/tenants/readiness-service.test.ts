@@ -4,7 +4,7 @@ import type { Caller } from '../caller.js';
 import { FlowError } from '../flows/github.js';
 import type { GitHubInstallation, GitHubRepository } from '../github/client.js';
 import { createLauncher, type LaunchDeps, type NativeLaunch, type NativeReadiness } from '../jobs/launch.js';
-import { parseManagedWorkerId } from '../native/provider.js';
+import { jobLogins } from '../native/provider.js';
 import { createMemoryStore } from '../store/store.js';
 import { dispatchRules } from './dispatch.js';
 import { DEFAULT_QUOTAS } from '../jobs/quotas.js';
@@ -12,7 +12,7 @@ import { createKillSwitch } from '../jobs/kill-switch.js';
 import type { ConfigVersion, DispatchRules, HeldPause, JobSummary, TelemetrySettings, Tenant, Usage } from '../store/store.js';
 import type { AgentKeyView } from './agent-key-service.js';
 import {
-  codexUnsupportedCheck, combineStatus, createReadinessService, executionCheck, nativeBindingOf, routedToSubscription, subscriptionCheck,
+  codexUnsupportedCheck, combineStatus, createReadinessService, executionCheck, nativeBindingOf, routedToSubscription, subscriptionCheck, subscriptionsTaking,
   type NativeBinding, type ReadinessCheck, type ReadinessReport, type ReadinessServiceDeps,
 } from './readiness-service.js';
 
@@ -452,82 +452,63 @@ describe('repository readiness (#137)', () => {
       expect(get(worker, 'codex-subscription')).toMatchObject({ state: 'unverified', unverified: 'read_failed', summary: expect.stringContaining('Codex subscription worker could not be read') });
     });
 
-    it('leaves Codex routing unverified when Claude\'s, decided first, cannot be read (#200 review)', async () => {
-      // A workflow that needs both providers' keys: with Claude's routing readable it could be Claude's.
+    it("judges Codex's routing on its own while Claude's cannot be read: each subscription is decided apart", async () => {
+      // A workflow that needs both providers' keys, on a trigger chosen for the ChatGPT plan.
       const both: DispatchRules = { loop: true, repositories: { 'acme/web': rule({ keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] }) } };
       const keys: AgentKeyView[] = [{ name: 'ANTHROPIC_API_KEY', configured: true, required: true }, { name: 'CODEX_API_KEY', configured: true, required: true }];
       const r = await setup(world({ rules: both, keys, native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
-      const c = get(r, 'codex-subscription')!;
-      expect(c).toMatchObject({ state: 'unverified', unverified: 'read_failed', provider: 'codex', summary: expect.stringContaining('Claude subscription routing, which is decided first, could not be read') });
-      // Never a sign-in or reconnect the owner may not need: dispatch retries Claude's lookup first.
-      expect(c.problem).toBeUndefined();
-      expect(c.fix).toBeUndefined();
-      expect(c.summary).not.toMatch(/expired|sign in/i);
+      // Codex takes it whatever Claude's routing says, so its expired login is a sign-in now.
+      expect(get(r, 'codex-subscription')).toMatchObject({ state: 'failing', problem: 'missing_credentials', fix: { target: 'codex' } });
       expect(get(r, 'subscription')).toMatchObject({ state: 'unverified', unverified: 'read_failed' });
-      expect(repo(r).status).toBe('unknown');
-      // Neither key not set is called missing: which provider runs it is what is not known.
-      const unset = await setup(world({ rules: both, keys: [], native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
-      expect(get(unset, 'codex-subscription')).toMatchObject({ state: 'unverified' });
-      expect(get(unset, 'agent-keys')).toMatchObject({ state: 'unverified' });
-      expect(repo(unset).status).toBe('unknown');
-      // Claude's routing readable and not taking it: Codex's expired session is a sign-in again.
-      const readable = await setup(world({ rules: both, keys, native: { enabled: false }, codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
-      expect(get(readable, 'codex-subscription')).toMatchObject({ state: 'failing', problem: 'missing_credentials', fix: { target: 'codex' } });
-      expect(repo(readable).status).toBe('action_needed');
+      // ANTHROPIC_API_KEY not set is unknown (Claude's routing may take it); CODEX_API_KEY is not needed.
+      const unset = await setup(world({ rules: both, keys: [], native: new Error('DynamoDB'), codex: { readiness: async () => 'ready' } })).service.readiness(caller, 55);
+      expect(get(unset, 'agent-keys')).toMatchObject({ state: 'unverified', summary: expect.stringContaining('ANTHROPIC_API_KEY is not set') });
+      expect(get(unset, 'agent-keys')!.summary).not.toContain('CODEX_API_KEY');
     });
 
-    it('routes every Claude workflow to the subscription, less those kept on the API key or on the ChatGPT plan', () => {
+    it('routes every Claude workflow to the subscription, less those kept on the API key, and shares a trigger also on the ChatGPT plan', () => {
       const claudeRule = codexRule(['ANTHROPIC_API_KEY']).repositories['acme/web']!;
       const bothRule = codexRule(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']).repositories['acme/web']!;
       const otherRule = codexRule(['CODEX_API_KEY']).repositories['acme/web']!;
       const t = { repositoryId: 9, repository: 'acme/web', label: 'updraft' };
       const all: NativeBinding = { enabled: true, explicitTriggers: true, all: true, excluded: [], triggers: [], readiness: async () => 'ready' };
       const codexOn: NativeBinding = { enabled: true, explicitTriggers: true, triggers: [t], readiness: async () => 'ready' };
-      expect(routedToSubscription({ claude: all }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toBe('claude');
-      expect(routedToSubscription({ claude: { ...all, excluded: [t] } }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toBeUndefined();
-      expect(routedToSubscription({ claude: all }, 'acme/web', otherRule, otherRule.triggers[0]!)).toBeUndefined();
-      expect(routedToSubscription({ claude: all, codex: codexOn }, 'acme/web', bothRule, bothRule.triggers[0]!)).toBe('codex');
-      expect(routedToSubscription({ claude: all, codex: { ...codexOn, enabled: false } }, 'acme/web', bothRule, bothRule.triggers[0]!)).toBe('claude');
-      // A stale Codex selection (its label republished as Claude-only) is no claim: Codex could not take it.
-      expect(routedToSubscription({ claude: all, codex: codexOn }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toBe('claude');
+      expect(subscriptionsTaking({ claude: all }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toEqual(['claude']);
+      expect(subscriptionsTaking({ claude: { ...all, excluded: [t] } }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toEqual([]);
+      expect(subscriptionsTaking({ claude: all }, 'acme/web', otherRule, otherRule.triggers[0]!)).toEqual([]);
+      // Implement on one subscription, review on the other: one job on both logins.
+      expect(subscriptionsTaking({ claude: all, codex: codexOn }, 'acme/web', bothRule, bothRule.triggers[0]!)).toEqual(['claude', 'codex']);
+      expect(subscriptionsTaking({ claude: all, codex: { ...codexOn, enabled: false } }, 'acme/web', bothRule, bothRule.triggers[0]!)).toEqual(['claude']);
+      // A stale Codex selection (its label republished as Claude-only): Codex cannot take it.
+      expect(subscriptionsTaking({ claude: all, codex: codexOn }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toEqual(['claude']);
       expect(routedToSubscription({ claude: { ...all, enabled: false } }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toBeUndefined();
+      expect(routedToSubscription({ claude: all, codex: codexOn }, 'acme/web', bothRule, bothRule.triggers[0]!)).toBe('claude');
     });
 
-    it('with every Claude workflow chosen and Codex routing unread, a workflow needing both keys has no certain route', async () => {
+    it('with every Claude workflow chosen and Codex routing unread, only the Codex reviewer key is uncertain', async () => {
       const r = await setup(world({ rules: codexRule(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']), keys: [],
         native: { explicitTriggers: true, all: true, excluded: [], triggers: [] }, codex: new Error('DynamoDB') })).service.readiness(caller, 55);
-      // Dispatch retries it rather than guess: nothing claims it runs on Claude, and neither key is "missing".
-      expect(get(r, 'subscription')?.summary ?? '').not.toContain('runs on the Claude subscription');
+      expect(get(r, 'subscription')?.summary ?? '').toContain('runs on the Claude subscription');
       expect(get(r, 'codex-subscription')).toMatchObject({ state: 'unverified', provider: 'codex', summary: expect.stringContaining('"updraft" may run on it') });
-      expect(get(r, 'agent-keys')).toMatchObject({ state: 'unverified', summary: expect.stringContaining('ANTHROPIC_API_KEY and CODEX_API_KEY are not set') });
-      // Read, with Codex not holding it: Claude's, and only the Codex reviewer's key is needed.
+      expect(get(r, 'agent-keys')).toMatchObject({ state: 'unverified', summary: expect.stringContaining('CODEX_API_KEY is not set') });
+      expect(get(r, 'agent-keys')!.summary).not.toContain('ANTHROPIC_API_KEY');
+      // Read, with Codex not holding it: only the Codex reviewer's key is needed.
       const read = await setup(world({ rules: codexRule(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']), keys: [],
         native: { explicitTriggers: true, all: true, excluded: [], triggers: [] }, codex: { enabled: false } })).service.readiness(caller, 55);
       expect(get(read, 'agent-keys')).toMatchObject({ state: 'failing', summary: expect.stringMatching(/^CODEX_API_KEY is needed/) });
     });
 
-    it('leaves a Codex-only workflow unverified too while Claude\'s routing cannot be read: a legacy pinned route may take it (#200 review)', async () => {
+    it('shares a Codex-only workflow a legacy pinned Claude route also takes (#200 review)', async () => {
       // A legacy pinned Claude route (no owner-chosen triggers) takes a matching label whatever the
-      // workflow's keys, as dispatch does: a Codex-only workflow can be Claude's.
+      // workflow's keys, as dispatch does; Codex's pick takes it too.
       const r0 = codexRule(['CODEX_API_KEY']).repositories['acme/web']!;
       const legacy: NativeBinding = { enabled: true, explicitTriggers: false, triggers: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }], readiness: async () => 'ready' };
       const codexOn: NativeBinding = { enabled: true, explicitTriggers: true, triggers: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }], readiness: async () => 'expired' };
-      expect(routedToSubscription({ claude: legacy, codex: codexOn }, 'acme/web', r0, r0.triggers[0]!)).toBe('claude');
-      // That routing unread: the expired Codex session is not a sign-in the owner may not need.
+      expect(subscriptionsTaking({ claude: legacy, codex: codexOn }, 'acme/web', r0, r0.triggers[0]!)).toEqual(['claude', 'codex']);
+      // Claude's routing unread: Codex's expired login is still a sign-in, judged on its own.
       const keys: AgentKeyView[] = [{ name: 'CODEX_API_KEY', configured: true, required: true }];
       const r = await setup(world({ rules: codexRule(['CODEX_API_KEY']), keys, native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
-      const c = get(r, 'codex-subscription')!;
-      expect(c).toMatchObject({ state: 'unverified', unverified: 'read_failed', provider: 'codex', summary: expect.stringContaining('Claude subscription routing, which is decided first, could not be read') });
-      expect(c.problem).toBeUndefined();
-      expect(c.fix).toBeUndefined();
-      expect(repo(r).status).toBe('unknown');
-      // CODEX_API_KEY not set: unknown (Claude may run it on that key, or Codex on the ChatGPT plan), never missing.
-      const unset = await setup(world({ rules: codexRule(['CODEX_API_KEY']), keys: [], native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
-      expect(get(unset, 'agent-keys')).toMatchObject({ state: 'unverified', summary: expect.stringContaining('CODEX_API_KEY is not set') });
-      expect(repo(unset).status).toBe('unknown');
-      // Claude's routing readable and not taking it: Codex's expired session is a sign-in again.
-      const readable = await setup(world({ rules: codexRule(['CODEX_API_KEY']), keys, native: { explicitTriggers: true }, codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
-      expect(get(readable, 'codex-subscription')).toMatchObject({ state: 'failing', problem: 'missing_credentials', fix: { target: 'codex' } });
+      expect(get(r, 'codex-subscription')).toMatchObject({ state: 'failing', problem: 'missing_credentials', fix: { target: 'codex' } });
     });
 
     it('names each provider whose routing is unread when no job image is published', async () => {
@@ -550,21 +531,23 @@ describe('repository readiness (#137)', () => {
   describe('readiness and dispatch route a trigger the same way (#200)', () => {
     const SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root';
     const trigger = { repositoryId: 9, repository: 'acme/web', label: 'updraft' };
+    // Both logins of the installation's shared session (docs/shared-subscription-worker.md).
     const launchBinding = (provider: 'claude' | 'codex', enabled = true): NativeLaunch => ({
-      route: { installationId: 55, workerId: provider === 'codex' ? 'managed-codex-55' : 'managed-55', microvmId: `mvm-${provider}`, imageVersion: '7', generation: `${provider}-gen`, controlSecretArn: SECRET_ARN },
-      ...(provider === 'codex' ? { provider } : {}),
-      secret: async () => `${provider}-scoped-worker-secret-0123456789`,
+      route: { installationId: 55, workerId: 'managed-55', microvmId: 'mvm-shared', imageVersion: '7', generation: 'shared-gen', controlSecretArn: SECRET_ARN },
+      provider,
+      secret: async () => 'shared-scoped-worker-secret-0123456789',
       mode: async () => ({ enabled, revision: 1, routingVersion: 4, triggers: [trigger] }),
+      workerMode: async () => ({ enabled: true, revision: 1, routingVersion: 4 }),
       readiness: async () => 'ready',
     });
 
     it.each([
-      ['a Claude-routed trigger', ['ANTHROPIC_API_KEY'], true, true, 'claude'],
-      ['a Codex-routed trigger', ['CODEX_API_KEY'], true, true, 'codex'],
-      ['a trigger both could take (Claude first)', ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], true, true, 'claude'],
-      ['a trigger both could take, with Claude routing off', ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], false, true, 'codex'],
-      ['a trigger with Codex routing off', ['CODEX_API_KEY'], true, false, undefined],
-      ['a workflow that does not need CODEX_API_KEY', ['KIRO_API_KEY'], true, true, undefined],
+      ['a Claude-routed trigger', ['ANTHROPIC_API_KEY'], true, true, ['claude']],
+      ['a Codex-routed trigger', ['CODEX_API_KEY'], true, true, ['codex']],
+      ['a trigger both take: one job on both logins', ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], true, true, ['claude', 'codex']],
+      ['a trigger both could take, with Claude routing off', ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], false, true, ['codex']],
+      ['a trigger with Codex routing off', ['CODEX_API_KEY'], true, false, []],
+      ['a workflow that does not need CODEX_API_KEY', ['KIRO_API_KEY'], true, true, []],
     ] as const)('%s', async (_name, keys, claudeOn, codexOn, expected) => {
       const store = createMemoryStore();
       await store.putTenantWithMember({ installationId: 55, accountId: 900, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '', createdBy: 's' },
@@ -596,15 +579,15 @@ describe('repository readiness (#137)', () => {
       const result = await createLauncher(deps)({ installationId: 55, deliveryId: 'delivery-1', body: JSON.stringify(payload), payload });
       expect(result).toMatchObject({ disposition: 'launched' });
       const job = (await store.getJob(result.jobId!))!;
-      const dispatched = job.native ? parseManagedWorkerId(job.native.workerId)?.provider : undefined;
+      const dispatched = jobLogins(job.native);
 
       // The same published rules and the same bindings, read as readiness reads them.
       const rules = (await store.getConfigVersion(55, version as number))!.dispatch!;
       const r = rules.repositories['acme/web']!;
       const bindings = { claude: await nativeBindingOf(claude), codex: await nativeBindingOf(codex, 'codex') };
-      const assessed = routedToSubscription(bindings, 'acme/web', r, r.triggers[0]!);
-      expect(dispatched).toBe(expected);
-      expect(assessed).toBe(dispatched);
+      const assessed = subscriptionsTaking(bindings, 'acme/web', r, r.triggers[0]!);
+      expect(dispatched).toEqual(expected);
+      expect(assessed).toEqual(dispatched);
     });
   });
 

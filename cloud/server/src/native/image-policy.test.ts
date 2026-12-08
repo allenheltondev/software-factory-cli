@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { GetCommand, TransactWriteCommand, DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { codexLoginPort, createImageCapabilities, createImagePolicies, imageCapabilityKey, imageDecision, recordCodexCapability, WORKER_PROTOCOL, type ImagePolicy } from './image-policy.js';
+import { codexLoginPort, createImageCapabilities, createImagePolicies, imageCapabilityKey, imageDecision, recordCodexCapability, recordLoginsCapability, WORKER_PROTOCOL, type ImagePolicy } from './image-policy.js';
 import { classifyReadiness } from './readiness.js';
 import { createNativeStore, type Worker } from './store.js';
 import type { Job } from '../store/store.js';
@@ -88,26 +88,39 @@ describe('image capabilities (#125)', () => {
     let clock = 0;
     const read = createImageCapabilities('table', dbWith(send), { now: () => clock });
     // An image built before Codex: no record, Claude only. Looked up again each time.
-    expect(await read('9.0')).toEqual({ codex: false });
-    expect(await read('9.0')).toEqual({ codex: false });
+    expect(await read('9.0')).toEqual({ codex: false, logins: false });
+    expect(await read('9.0')).toEqual({ codex: false, logins: false });
     expect(send).toHaveBeenCalledTimes(2);
     await recordCodexCapability(dbWith(send), 'table', '10.0', '0.172.0', new Date(0));
     expect(rows.get('NATIVE_IMAGE#10.0|CAPABILITIES')).toMatchObject({ ...imageCapabilityKey('10.0'), imageVersion: '10.0', codex: true, codexVersion: '0.172.0', codexLoginPort: 8082 });
     expect(rows.has('NATIVE_IMAGE#10.0|POLICY')).toBe(false);
-    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', codexLoginPort: 8082 });
+    // Codex verified, both logins not yet: not cached, so the shared session is offered once recorded.
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', codexLoginPort: 8082, logins: false });
+    rows.set('NATIVE_IMAGE#10.0|CAPABILITIES', { ...rows.get('NATIVE_IMAGE#10.0|CAPABILITIES'), logins: true });
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', codexLoginPort: 8082, logins: true });
     send.mockClear();
-    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', codexLoginPort: 8082 });
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', codexLoginPort: 8082, logins: true });
     expect(send).not.toHaveBeenCalled();
     clock = 120_000;
     await read('10.0');
     expect(send).toHaveBeenCalledOnce();
     // A record for another version, or a malformed one, grants nothing.
     rows.set('NATIVE_IMAGE#11.0|CAPABILITIES', { pk: 'NATIVE_IMAGE#11.0', sk: 'CAPABILITIES', imageVersion: '10.0', codex: true });
-    expect(await read('11.0')).toEqual({ codex: false });
+    expect(await read('11.0')).toEqual({ codex: false, logins: false });
     // A record from an image before the per-CLI sign-in ports: Codex there listens on 8081.
     rows.set('NATIVE_IMAGE#8.0|CAPABILITIES', { pk: 'NATIVE_IMAGE#8.0', sk: 'CAPABILITIES', imageVersion: '8.0', codex: true, codexVersion: '0.172.0' });
     expect(codexLoginPort(await read('8.0'))).toBe(8081);
     expect(codexLoginPort(await read('10.0'))).toBe(8082);
     await expect(recordCodexCapability(dbWith(send), 'table', '10.0', 'latest')).rejects.toThrow();
+  });
+
+  it('records both logins with Codex on 8082, so a Codex record from a build before the per-CLI ports gains its port', async () => {
+    const send = vi.fn(async (_command: { input: Record<string, unknown> }) => ({}));
+    await recordLoginsCapability(dbWith(send), 'table', '10.0', new Date(0));
+    const input = send.mock.calls[0]![0].input as { UpdateExpression: string; ConditionExpression: string; ExpressionAttributeValues: Record<string, unknown> };
+    expect(input.UpdateExpression).toBe('SET logins = :yes, codexLoginPort = :port, loginsRecordedAt = :at');
+    expect(input.ExpressionAttributeValues[':port']).toBe(8082);
+    // Only on a version whose Codex capability is already recorded.
+    expect(input.ConditionExpression).toBe('imageVersion = :version AND codex = :yes');
   });
 });

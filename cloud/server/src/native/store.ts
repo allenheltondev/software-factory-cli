@@ -2,7 +2,7 @@ import { imageDecision, imagePolicyKey, type ImagePolicy } from './image-policy.
 import type { NativeTrigger } from './route.js';
 import type { Job } from '../store/store.js';
 import { workflowAdmissionChecks } from '../jobs/workflow-gate.js';
-import { providerKeys, providerOfWorker } from './provider.js';
+import { providerKeys, providerOfWorker, type NativeProvider } from './provider.js';
 import { ConditionalCheckFailedException, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, DeleteCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
@@ -16,7 +16,10 @@ export interface Worker {
   microvmId: string;
   imageVersion: string;
   workerVersion: string;
+  /** The first login's state: Claude's on a Claude or shared session, Codex's on a Codex-only one. */
   auth: AuthState;
+  /** A shared session (docs/shared-subscription-worker.md): each login's own state. Absent: one login, `auth`. */
+  logins?: Partial<Record<NativeProvider, AuthState>>;
   heartbeatAt: number;
   lastWorkAt?: number;
   active?: { jobId: string; until: number };
@@ -24,6 +27,16 @@ export interface Worker {
   settling?: { jobId: string };
   fenced?: boolean;
 }
+/**
+ * One login's state on a worker: a shared worker reports each; an older one only `auth`, for its
+ * one provider (Claude on `managed-<id>`, Codex on `managed-codex-<id>`), and holds no other login.
+ */
+export function loginState(worker: Pick<Worker, 'workerId' | 'auth' | 'logins'>, login: NativeProvider): AuthState {
+  const own = providerOfWorker(worker.workerId);
+  if (worker.logins) return worker.logins[login] ?? 'unavailable';
+  return login === own ? worker.auth : 'unavailable';
+}
+
 export interface NativeStore {
   get(installationId: number, workerId: string): Promise<Worker | null>;
   /** Compare-and-swap; never expire this row using DynamoDB TTL. */
@@ -131,7 +144,7 @@ export interface NativeModeStore {
   enabled(installationId: number, workerId: string): Promise<boolean>;
   snapshot(installationId: number, workerId: string): Promise<NativeMode>;
   /** Commit only if neither dispatch nor the worker changed since the idle checks. */
-  setEnabled(installationId: number, workerId: string, enabled: boolean, expected: { revision: number; workerVersion: number | null; routingVersion?: number; triggers?: NativeTrigger[]; all?: boolean; excluded?: NativeTrigger[] }): Promise<boolean>;
+  setEnabled(installationId: number, workerId: string, enabled: boolean, expected: { revision: number; workerVersion: number | null; routingVersion?: number; triggers?: NativeTrigger[]; all?: boolean; excluded?: NativeTrigger[]; fence?: { workerId: string; workerVersion: number | null }[] }): Promise<boolean>;
   /**
    * Fence an idle worker before an owner's restart stops its VM, in one transaction: the worker
    * row (exactly this VM, unchanged since the idle checks, nothing active or settling) is fenced,
@@ -169,13 +182,15 @@ export function createNativeModeStore(
             ConditionExpression: expected.revision === 0 ? 'attribute_not_exists(revision) OR revision = :revision' : 'revision = :revision',
             ExpressionAttributeValues: { ':revision': expected.revision },
           } },
-          { ConditionCheck: {
-            TableName: table, Key: { pk: nativePartition(installationId, workerId), sk: 'WORKER' },
-            ConditionExpression: expected.workerVersion === null ? 'attribute_not_exists(pk)' : '#v = :v AND attribute_not_exists(active) AND attribute_not_exists(settling)',
-            ...(expected.workerVersion === null ? {} : {
-              ExpressionAttributeNames: { '#v': 'version' }, ExpressionAttributeValues: { ':v': expected.workerVersion },
+          // The worker beside the row, and any other worker its routing sends work to (`fence`):
+          // each unchanged since it was read, and idle.
+          ...[{ workerId, workerVersion: expected.workerVersion }, ...(expected.fence ?? [])].map((w) => ({ ConditionCheck: {
+            TableName: table, Key: { pk: nativePartition(installationId, w.workerId), sk: 'WORKER' },
+            ConditionExpression: w.workerVersion === null ? 'attribute_not_exists(pk)' : '#v = :v AND attribute_not_exists(active) AND attribute_not_exists(settling)',
+            ...(w.workerVersion === null ? {} : {
+              ExpressionAttributeNames: { '#v': 'version' }, ExpressionAttributeValues: { ':v': w.workerVersion },
             }),
-          } },
+          } })),
         ] }));
         return true;
       } catch (e) {

@@ -1,5 +1,5 @@
 import { ConditionalCheckFailedException, DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 /** Exact image approvals, never a version ordering. This control plane implements protocol 1. */
 export const WORKER_PROTOCOL = 'tenant-browser-1';
@@ -74,29 +74,49 @@ export function createImagePolicies(table: string, latest: string, db = DynamoDB
  * grants for 8081 until it ends.
  */
 export const imageCapabilityKey = (imageVersion: string) => ({ pk: `NATIVE_IMAGE#${imageVersion}`, sk: 'CAPABILITIES' });
-export interface ImageCapabilities { codex: boolean; codexVersion?: string; codexLoginPort?: 8082 }
+/**
+ * What an image version was verified to run: `codex`, a Codex-only session (#125); `logins`, a
+ * shared session holding both logins, each under its own credential identity
+ * (docs/shared-subscription-worker.md). Codex on a subscription runs only where `logins` is true.
+ * `codexLoginPort`: see above (8082, or absent for 8081 on an image before the per-CLI ports).
+ */
+export interface ImageCapabilities { codex: boolean; codexVersion?: string; codexLoginPort?: 8082; logins: boolean }
 /** The port of a verified image's Codex sign-in listener: 8082, or 8081 on an image before the split. */
 export const codexLoginPort = (c: ImageCapabilities): 8081 | 8082 => c.codexLoginPort ?? 8081;
 
 export function createImageCapabilities(table: string, db = DynamoDBDocumentClient.from(new DynamoDBClient({})), options: { now?: () => number; cacheMs?: number } = {}) {
   const now = options.now ?? Date.now;
   const cacheMs = options.cacheMs ?? 60_000;
-  // Only a positive answer is cached: a capability is never taken back, and a missing one is
+  // Only a complete answer is cached: a capability is never taken back, and a missing one is
   // looked up again, so a freshly verified image is offered within a minute.
   const known = new Map<string, { at: number; value: ImageCapabilities }>();
   return async (imageVersion: string): Promise<ImageCapabilities> => {
     const hit = known.get(imageVersion);
     if (hit && now() - hit.at < cacheMs) return hit.value;
-    if (!table || !/^[\w.-]{1,64}$/.test(imageVersion)) return { codex: false };
+    if (!table || !/^[\w.-]{1,64}$/.test(imageVersion)) return { codex: false, logins: false };
     const { Item } = await db.send(new GetCommand({ TableName: table, Key: imageCapabilityKey(imageVersion), ConsistentRead: true }));
-    const value: ImageCapabilities = Item?.imageVersion === imageVersion && Item.codex === true
+    const own = Item?.imageVersion === imageVersion;
+    const value: ImageCapabilities = own && Item.codex === true
       ? { codex: true, ...(typeof Item.codexVersion === 'string' ? { codexVersion: Item.codexVersion } : {}),
-        ...(Item.codexLoginPort === 8082 ? { codexLoginPort: 8082 as const } : {}) } : { codex: false };
-    if (value.codex) known.set(imageVersion, { at: now(), value });
+        ...(Item.codexLoginPort === 8082 ? { codexLoginPort: 8082 as const } : {}), logins: Item.logins === true } : { codex: false, logins: false };
+    if (value.codex && value.logins) known.set(imageVersion, { at: now(), value });
     return value;
   };
 }
 export type ImageCapabilityReader = ReturnType<typeof createImageCapabilities>;
+
+/**
+ * Records that a verified image version runs both logins in one session. Idempotent; needs Codex
+ * recorded first. The shared smoke check reached Codex's listener on 8082, so this also records
+ * that port: a Codex record written by a build before the per-CLI ports has none.
+ */
+export async function recordLoginsCapability(db: DynamoDBDocumentClient, table: string, imageVersion: string, at = new Date()) {
+  if (!/^[\w.-]{1,64}$/.test(imageVersion)) throw new Error('Invalid image capability');
+  await db.send(new UpdateCommand({ TableName: table, Key: imageCapabilityKey(imageVersion),
+    UpdateExpression: 'SET logins = :yes, codexLoginPort = :port, loginsRecordedAt = :at',
+    ConditionExpression: 'imageVersion = :version AND codex = :yes',
+    ExpressionAttributeValues: { ':yes': true, ':port': 8082, ':at': at.toISOString(), ':version': imageVersion } }));
+}
 
 /**
  * Records that a verified image version runs Codex, with its sign-in listener on 8082 (the smoke

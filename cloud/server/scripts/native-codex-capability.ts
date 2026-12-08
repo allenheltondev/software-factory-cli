@@ -35,3 +35,24 @@ export async function ensureCodexCapability(deps: CodexCapabilityDeps, version: 
     return 'failed';
   }
 }
+
+/**
+ * Whether a verified version may hold both logins in one session (docs/shared-subscription-worker.md),
+ * decided after its Codex check: the shared session smoke, then the `logins` capability. As with
+ * Codex, a failure never blocks the Claude rollout; Codex on a subscription simply stays off on it.
+ */
+export async function ensureLoginsCapability(deps: CodexCapabilityDeps, version: string): Promise<CodexCapabilityOutcome> {
+  try {
+    if (await deps.has(version)) return 'present';
+    await deps.smoke(version);
+    await deps.record(version);
+    deps.log(`==> worker version ${version} passed the shared subscription session smoke test; both logins recorded for it`);
+    deps.summary?.(`Shared subscription session verified on worker image ${version}: Claude and ChatGPT sign in on one session.`);
+    return 'recorded';
+  } catch (error) {
+    const why = error instanceof Error ? error.message : 'unknown error';
+    deps.log(`::warning title=Shared session not enabled on image ${version}::The shared session check failed (${why}). Connect ChatGPT stays off on this image.`);
+    deps.summary?.(`:warning: The shared subscription session was NOT enabled on worker image ${version}: ${why}. Claude is unaffected; Connect ChatGPT stays off on this image.`);
+    return 'failed';
+  }
+}

@@ -28,10 +28,10 @@ import { createDynamoStore } from './store/dynamo.js';
 import { managedClaude } from './native/managed.js';
 import { managedWorkerId } from './native/provider.js';
 import { browserLoginGrant } from './native/browser-login.js';
-import { legacyNativeTriggers, nativeRoute } from './native/route.js';
+import { nativeRoute } from './native/route.js';
 import { createKillSwitch, KILL_SWITCH_PARAMETER } from './jobs/kill-switch.js';
 import { createReadinessService, nativeBindingOf } from './tenants/readiness-service.js';
-import { createNativeModeStore, createNativeStore, subscriptionHold, type NativeHold } from './native/store.js';
+import { createNativeModeStore, createNativeStore } from './native/store.js';
 import { createNativeSettingsService } from './native/settings.js';
 import { createRegistryPolicyService } from './native/registries.js';
 import { createAgentKeyService } from './tenants/agent-key-service.js';
@@ -60,16 +60,6 @@ const verifier = userPoolId && clientId ? CognitoJwtVerifier.create({ userPoolId
 const tableName = process.env.TABLE_NAME ?? '';
 const managedWorker = managedClaude();
 const managedCodexWorker = managedClaude(process.env, { provider: 'codex' });
-/** What each subscription holds, so the other's page never offers it to a list of picks (settings.ts). */
-const codexTriggers = async (id: number): Promise<NativeHold> => managedCodexWorker
-  ? subscriptionHold(await createNativeModeStore(tableName).snapshot(id, managedWorkerId(id, 'codex'))) : { triggers: [], enabled: false };
-const claudeTriggers = async (id: number): Promise<NativeHold> => {
-  const pinned = nativeRoute(process.env.NATIVE_WORKER_ROUTE);
-  const workerId = pinned?.installationId === id ? pinned.workerId : managedWorkerId(id);
-  const mode = await createNativeModeStore(tableName).snapshot(id, workerId);
-  // A legacy pinned route's labels are its picks until an owner chooses some.
-  return mode.triggers === undefined && !mode.all && pinned?.installationId === id ? { triggers: legacyNativeTriggers(pinned), enabled: mode.enabled } : subscriptionHold(mode);
-};
 const store = tableName ? createDynamoStore(tableName) : undefined;
 /** Records stops and resumes on their workflows (#139): one recorder for the stopper and the status service. */
 const workflowRecorder = tableName && store ? createWorkflowRecorder({ store: createDynamoWorkflowStore(tableName), pauses: store }) : undefined;
@@ -188,14 +178,20 @@ const app = createApp({
           route: nativeRoute(process.env.NATIVE_WORKER_ROUTE),
           loginGrant: browserLoginGrant(process.env.NATIVE_WORKER_LOGIN_IMAGE_ARN ?? '', nativeRoute(process.env.NATIVE_WORKER_ROUTE)),
           mode: createNativeModeStore(tableName), workers: createNativeStore(tableName),
-          otherTriggers: codexTriggers,
-          // The Connect ChatGPT card shows only where the deployed image was verified with Codex.
-          codexAvailable: async () => (await managedCodexWorker?.available()) ?? false }),
-        // Codex on a ChatGPT plan (#125): a managed session only, on the same image. No pinned route.
-        ...(managedCodexWorker ? { nativeCodex: createNativeSettingsService({ github, store, provider: 'codex',
-          managed: { ...managedCodexWorker, grant: (route) => browserLoginGrant(managedCodexWorker.imageArn, route, '/codex-login', managedCodexWorker.loginPort) },
-          mode: createNativeModeStore(tableName), workers: createNativeStore(tableName),
-          otherTriggers: claudeTriggers }) } : {}),
+          // The Connect ChatGPT card shows only where the deployed image can hold both logins.
+          codexAvailable: async () => (await managedWorker?.shared()) ?? false }),
+        // Codex on a ChatGPT plan (#125): a login of the installation's shared session
+        // (docs/shared-subscription-worker.md), signed in on its own port, with its own routing.
+        // Both subscriptions may take one trigger, so neither page holds triggers against the other.
+        ...(managedWorker && managedCodexWorker ? { nativeCodex: createNativeSettingsService({ github, store, provider: 'codex',
+          managed: { ...managedWorker, available: () => managedWorker.shared(),
+            sessions: { ...managedWorker.sessions,
+              // A sign-in request parked on a Codex-only session before is still found.
+              get: async (id: number, job: string) => (await managedWorker.sessions.get(id, job)) ?? managedCodexWorker.sessions.get(id, job) },
+            // Codex's listener port is the session image's (8082; 8081 before the per-CLI ports).
+            grant: (route) => browserLoginGrant(managedWorker.imageArn, route, '/codex-login', managedCodexWorker.loginPort) },
+          modeWorkerId: (id) => managedWorkerId(id, 'codex'),
+          mode: createNativeModeStore(tableName), workers: createNativeStore(tableName) }) } : {}),
         workflows: createWorkflowService({ store: createDynamoWorkflowStore(tableName), jobs: store, pauses: store, github }),
         status: createStatusService({
           store,

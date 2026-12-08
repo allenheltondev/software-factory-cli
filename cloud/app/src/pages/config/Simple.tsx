@@ -327,10 +327,10 @@ export function SimpleConfig({ config, onChange, view, errors, installationId, k
                   <p className={`text-xs ${c === 'failing' ? 'text-error' : 'text-muted-foreground'}`}>{summary}</p>
                 </div>
                 {a === 'claude' && c !== 'unavailable' && (
-                  <AltPlan to={`/installations/${installationId}/claude`} name="Use your Claude subscription" />
+                  <AltPlan to={`/installations/${installationId}/subscriptions`} name="Use your Claude subscription" />
                 )}
                 {a === 'codex' && c !== 'unavailable' && codex?.available && (
-                  <AltPlan to={`/installations/${installationId}/codex`} name={codex.status === 'Connected' ? 'Manage your ChatGPT plan' : 'Use your ChatGPT plan'} status={codex.status} testId="codex-chatgpt" />
+                  <AltPlan to={`/installations/${installationId}/subscriptions`} name={codex.status === 'Connected' ? 'Manage your ChatGPT plan' : 'Use your ChatGPT plan'} status={codex.status} testId="codex-chatgpt" />
                 )}
                 {c !== 'unavailable' && (
                   <div className="mt-auto flex flex-wrap items-center gap-2">

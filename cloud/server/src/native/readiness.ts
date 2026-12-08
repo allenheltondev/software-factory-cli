@@ -1,7 +1,8 @@
 import type { NativeReadiness } from '../jobs/launch.js';
 import type { NativeRoute } from './route.js';
 import { imageDecision, type ImagePolicy } from './image-policy.js';
-import type { Worker } from './store.js';
+import { loginState, type Worker } from './store.js';
+import type { NativeProvider } from './provider.js';
 
 /** A worker that heartbeat within this long is live (its interval is 10 s, a call at most 15 s). */
 export const HEARTBEAT_FRESH_MS = 60_000;
@@ -29,6 +30,8 @@ export interface ReadinessContext {
   startingUntil?: number;
   /** Managed routes only: the session record read for this decision. */
   session?: SessionPhase;
+  /** The login judged (a shared session holds two, each with its own state). Absent: the worker's own. */
+  login?: NativeProvider;
 }
 
 export const PENDING_MICROVM = 'mvm-pending';
@@ -76,9 +79,10 @@ export function classifyReadiness(route: NativeRoute, worker: Worker | null, now
     if (ended(ctx.vmState)) return 'environment-ended';
     return age > WORKER_LOST_MS ? 'worker-lost' : 'heartbeat-stale';
   }
-  if (worker.auth === 'auth-required') return 'auth-required';
-  if (worker.auth === 'expired') return 'expired';
-  return worker.auth === 'connected' ? 'ready' : 'auth-unavailable';
+  const auth = ctx.login ? loginState(worker, ctx.login) : worker.auth;
+  if (auth === 'auth-required') return 'auth-required';
+  if (auth === 'expired') return 'expired';
+  return auth === 'connected' ? 'ready' : 'auth-unavailable';
 }
 
 /**

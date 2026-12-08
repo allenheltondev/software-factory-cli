@@ -65,7 +65,7 @@ describe('a parked Claude job whose wait comes to need a sign-in gets one commen
     h.set('environment-retiring', 'worker-lost');
     expect(await h.notify()).toMatchObject({ noticed: 1, failed: 0 });
     expect(h.comments).toEqual([{ issue: 12, body:
-      'Claude needs you to sign in again because the previous Claude session ended (its worker stopped answering): [sign in from Updraft](https://console.example/installations/55/claude?request=job_a) and this job starts on its own.' }]);
+      'Claude needs you to sign in again because the previous Claude session ended (its worker stopped answering): [sign in from Updraft](https://console.example/installations/55/subscriptions?request=job_a) and this job starts on its own.' }]);
     expect(await h.workflowStore.getWorkflow(55, '9-i12')).toMatchObject({ status: 'waiting', stage: 'awaiting-sign-in', reason: 'reconnect_required' });
     expect(await h.workflowStore.listWorkflowEvents(55, '9-i12', 10)).toContainEqual(expect.objectContaining({ kind: 'waiting', reason: 'claude_session_worker_lost', jobId: 'job_a' }));
     // Never twice.
@@ -188,7 +188,7 @@ describe('a parked Codex job gets the same one notice, in Codex\'s words (#125)'
     h.set('auth-required');
     expect(await h.notify()).toMatchObject({ noticed: 1, failed: 0 });
     expect(h.comments).toEqual([
-      'Codex needs you to sign in with ChatGPT before this job can start: [sign in from Updraft](https://console.example/installations/55/codex?request=job_c) and it starts on its own.',
+      'Codex needs you to sign in with ChatGPT before this job can start: [sign in from Updraft](https://console.example/installations/55/subscriptions?request=job_c) and it starts on its own.',
     ]);
     expect(await h.workflowStore.listWorkflowEvents(55, '9-i12', 10)).toContainEqual(expect.objectContaining({ kind: 'waiting', reason: 'codex_auth_required', jobId: 'job_c' }));
     expect(await h.notify()).toMatchObject({ noticed: 0 });
@@ -201,5 +201,36 @@ describe('a parked Codex job gets the same one notice, in Codex\'s words (#125)'
     await h.notify();
     expect(h.comments[0]).toContain('Codex needs you to sign in with ChatGPT again because the previous Codex session ended (it was idle for its whole idle limit)');
     expect(await h.workflowStore.listWorkflowEvents(55, '9-i12', 10)).toContainEqual(expect.objectContaining({ reason: 'codex_session_idle' }));
+  });
+});
+
+describe('a wait on the shared session asks for the login it is missing (docs/shared-subscription-worker.md)', () => {
+  function sharedHarness(jobs: WaitingClaudeJob[], states: { claude: NativeReadiness; codex: NativeReadiness }) {
+    const comments: string[] = [];
+    const login = (provider: 'claude' | 'codex') => async () => ({
+      provider, route: { installationId: 55, workerId: 'managed-55', microvmId: 'mvm-s', imageVersion: '7', generation: 'g', controlSecretArn: '' },
+      secret: async () => 'x', readiness: async () => states[provider], retirement: async () => 'lifetime',
+    });
+    const notify = createWaitingNotifier({
+      tenants: { listTenants: async () => [{ installationId: 55, status: 'active' }] as never },
+      sessions: waitingStore(jobs), consoleOrigin: 'https://console.example', now: () => NOW, log: () => {},
+      resolveNative: login('claude'), resolveCodex: login('codex'),
+      comment: async (_job, body) => { comments.push(body); },
+    });
+    return { notify, comments };
+  }
+
+  it("asks for ChatGPT only, on a job on both logins whose Claude login is connected, and leaves a Claude job alone", async () => {
+    const h = sharedHarness([{ ...parked('job_b'), logins: ['claude', 'codex'] }, parked('job_l', 13)], { claude: 'ready', codex: 'auth-required' });
+    expect(await h.notify()).toMatchObject({ noticed: 1 });
+    expect(h.comments).toEqual([
+      'Codex needs you to sign in with ChatGPT before this job can start: [sign in from Updraft](https://console.example/installations/55/subscriptions?request=job_b) and it starts on its own.',
+    ]);
+  });
+
+  it('asks for both logins once the shared session has ended', async () => {
+    const h = sharedHarness([{ ...parked('job_e'), logins: ['claude', 'codex'] }], { claude: 'environment-retiring', codex: 'environment-retiring' });
+    await h.notify();
+    expect(h.comments).toEqual([expect.stringMatching(/^This job uses your Claude and ChatGPT subscriptions, and the previous session ended \(.+\): \[sign in to both from Updraft\]/)]);
   });
 });

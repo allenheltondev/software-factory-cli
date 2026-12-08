@@ -2,6 +2,7 @@ import { destinationOf, jobTelemetrySnapshotOf, loopOf, routingOf, stepsOf, tele
 import { benchmarkIdentityOf } from '../benchmarks/config.js';
 import { nativePartition } from '../native/store.js';
 import { NATIVE_SLOT_HOLD_UNTIL } from '../native/route.js';
+import { jobLogins, managedWorkerId } from '../native/provider.js';
 import { workflowAdmissionChecks, WorkflowPausedError } from '../jobs/workflow-gate.js';
 import { ConditionalCheckFailedException, DynamoDBClient, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import {
@@ -273,6 +274,15 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     }
   }
   const cancelledAt = (err: TransactionCanceledException, i: number) => err.CancellationReasons?.[i]?.Code === 'ConditionalCheckFailed';
+  /** A routing fence: the routing version this job was routed by, and (`enabled`) that routing on. */
+  const routingCondition = (version: number | undefined, enabled: boolean) => {
+    const on = enabled ? '#enabled = :enabled' : '';
+    const fence = version === undefined ? '' : version === 0 ? '(attribute_not_exists(routingVersion) OR routingVersion = :routingVersion)' : 'routingVersion = :routingVersion';
+    return [on, fence].filter(Boolean).join(' AND ') || 'attribute_not_exists(pk) OR attribute_exists(pk)';
+  };
+  /** A job that runs Codex on the installation's shared worker (`managed-<id>`), and whether only Codex. */
+  const sharedCodex = (job: Job) => !!job.native && job.native.workerId === managedWorkerId(job.installationId) && jobLogins(job.native).includes('codex');
+  const sharedCodexOnly = (job: Job) => sharedCodex(job) && !jobLogins(job.native).includes('claude');
   async function deleteIfHeld(key: { pk: string; sk: string }, jobId: string): Promise<void> {
     try {
       await client.send(new DeleteCommand({ TableName: T, Key: key, ConditionExpression: 'jobId = :job', ExpressionAttributeValues: { ':job': jobId } }));
@@ -682,17 +692,28 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
               },
               // Serialize enqueues with mode changes, including launches that read the old
               // mode before a switch. The revision fences the settings service's queue read.
+              // The worker's MODE row fences every enqueue (a restart or a seal moves its routing
+              // version on); it must also be on when the job runs Claude there. A job that runs Codex
+              // on the shared worker is checked against Codex's own routing too (docs/shared-subscription-worker.md).
               ...(job.native ? [{ Update: {
                 TableName: T, Key: { pk: nativePartition(job.installationId, job.native.workerId), sk: 'MODE' },
                 UpdateExpression: 'ADD revision :one',
-                ConditionExpression: job.native.routingVersion === undefined ? '#enabled = :enabled'
-                  : job.native.routingVersion === 0 ? '#enabled = :enabled AND (attribute_not_exists(routingVersion) OR routingVersion = :routingVersion)'
-                    : '#enabled = :enabled AND routingVersion = :routingVersion',
-                ExpressionAttributeNames: { '#enabled': 'enabled' },
-                ExpressionAttributeValues: { ':one': 1, ':enabled': true,
+                ConditionExpression: routingCondition(job.native.routingVersion, !sharedCodexOnly(job)),
+                ...(sharedCodexOnly(job) ? {} : { ExpressionAttributeNames: { '#enabled': 'enabled' } }),
+                ExpressionAttributeValues: { ':one': 1, ...(sharedCodexOnly(job) ? {} : { ':enabled': true }),
                   ...(job.native.routingVersion !== undefined ? { ':routingVersion': job.native.routingVersion } : {}) },
               } }, { Put: { TableName: T, Item: { pk: nativePartition(job.installationId, job.native.workerId),
-                sk: `QUEUE#${job.jobId}`, jobId: job.jobId, ttl: Math.ceil(job.expiresAt / 1000) + 7 * 24 * 3600 } } }] : []),
+                sk: `QUEUE#${job.jobId}`, jobId: job.jobId, ttl: Math.ceil(job.expiresAt / 1000) + 7 * 24 * 3600 } } },
+              // Codex's routing row is moved on as well (its revision), not only checked: Codex's
+              // settings commit on that revision, so a Codex enqueue between their empty-queue read
+              // and their write makes the write fail, as Claude's own row does for Claude's.
+              ...(sharedCodex(job) ? [{ Update: {
+                TableName: T, Key: { pk: nativePartition(job.installationId, managedWorkerId(job.installationId, 'codex')), sk: 'MODE' },
+                UpdateExpression: 'ADD revision :one',
+                ConditionExpression: routingCondition(job.native.codexRoutingVersion, true),
+                ExpressionAttributeNames: { '#enabled': 'enabled' },
+                ExpressionAttributeValues: { ':one': 1, ':enabled': true, ...(job.native.codexRoutingVersion !== undefined ? { ':routingVersion': job.native.codexRoutingVersion } : {}) },
+              } }] : [])] : []),
             ],
           }),
         );
@@ -700,7 +721,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         // A missing job plus a failed mode condition proves this enqueue never committed.
         // A duplicate job could be an earlier ambiguous success, so it must retain its claim.
         if (job.native && err instanceof TransactionCanceledException &&
-            err.CancellationReasons?.[0]?.Code === 'None' && cancelledAt(err, 2)) {
+            err.CancellationReasons?.[0]?.Code === 'None' && (cancelledAt(err, 2) || cancelledAt(err, 4))) {
           throw new NativeEnqueueRejectedError(err);
         }
         throw err;
