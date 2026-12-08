@@ -2,7 +2,12 @@ import { CreateMicrovmAuthTokenCommand, GetMicrovmCommand, LambdaMicrovmsClient 
 import { FlowError } from '../flows/github.js';
 import type { NativeRoute } from './route.js';
 
-const PORT = 8081;
+/**
+ * Each CLI's sign-in listener has its own port on the worker, and runs as that CLI's own identity
+ * (docs/shared-subscription-worker.md): Claude's 8081, Codex's 8082. A grant opens one port only,
+ * so a Claude sign-in grant never reaches the Codex flow and the other way round.
+ */
+export const LOGIN_PORTS = { '/claude-login': 8081, '/codex-login': 8082 } as const;
 const EXPIRES_MINUTES = 5;
 
 /** A short-lived, port-scoped grant to the worker's private sign-in route: Claude's, or Codex's device-code route (#125). */
@@ -20,13 +25,13 @@ export function browserLoginGrant(imageArn: string, route?: NativeRoute, path: '
     url.protocol = 'wss:';
     url.pathname = path;
     const { authToken } = await aws.send(new CreateMicrovmAuthTokenCommand({
-      microvmIdentifier: route.microvmId, expirationInMinutes: EXPIRES_MINUTES, allowedPorts: [{ port: PORT }],
+      microvmIdentifier: route.microvmId, expirationInMinutes: EXPIRES_MINUTES, allowedPorts: [{ port: LOGIN_PORTS[path] }],
     }));
     const token = authToken?.['X-aws-proxy-auth'];
     if (!token || !/^[A-Za-z0-9_.-]+$/.test(token)) throw new Error('Malformed MicroVM endpoint grant');
     const expiresAt = vm.startedAt && vm.maximumDurationInSeconds
       ? new Date(vm.startedAt.getTime() + vm.maximumDurationInSeconds * 1000).toISOString()
       : undefined;
-    return { url: url.href, token, port: PORT, ...(expiresAt ? { expiresAt } : {}) };
+    return { url: url.href, token, port: LOGIN_PORTS[path], ...(expiresAt ? { expiresAt } : {}) };
   };
 }

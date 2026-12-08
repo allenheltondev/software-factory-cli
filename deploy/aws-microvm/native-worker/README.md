@@ -124,6 +124,10 @@ prove authenticated model behavior. CI includes a separate Linux security job wi
    {"fileSystemId":"fs-REPLACE","accessPointId":"fsap-REPLACE"}
    ```
 
+   An image that installs Codex also needs Codex's own access point (`CodexAccessPointId` in
+   `storage.yaml`'s outputs): `{"fileSystemId":"fs-…","accessPointId":"fsap-…","codexAccessPointId":"fsap-…"}`.
+   It is mounted at `/var/lib/updraft-native-codex/home`, beneath its own private parent.
+
    The lifecycle hook mounts with TLS/IAM, checks the mount and local permissions, acquires
    the durable lock, and executes a real namespace probe before returning success. Any
    mount/IAM/tooling/namespace failure returns 503 with no local-storage fallback. Compatibility
@@ -230,9 +234,14 @@ loop is documented separately in [CLOUD.md](CLOUD.md); no SSH server or custom l
 The same supervisor serves the official Codex CLI when the image installs it (add a pinned
 `@openai/codex` to `AGENT_PACKAGES` in `build.env`). `install.sh` then records `codex` and
 `codexAuthModule` (Updraft's `dist/agents/native-codex-auth.js`) in the worker config; without
-them Codex runs are refused. Codex runs as the same credential identity, with
-its own 0700 `HOME=CODEX_HOME=/var/lib/updraft-native-auth/home/codex` (created by that identity,
-never by root), and the config names the official native binary, not the npm wrapper. It is
+them Codex runs are refused. Codex runs as its own credential identity (`updraft-codex`, UID/GID
+1002), never Claude's, in its own home `HOME=CODEX_HOME=/var/lib/updraft-native-codex/home`, a
+sibling of Claude's with its own private parent, storage, lock and sign-in port (8082)
+([docs/shared-subscription-worker.md](../../../docs/shared-subscription-worker.md)). The config
+names the official native binary, not the npm wrapper. A persistent worker that signed in to
+Codex before this split has that login in `/var/lib/updraft-native-auth/home/codex`: the
+supervisor refuses Codex until it is signed out (`codex logout` as `updraft-claude` with that
+`CODEX_HOME`) and removed, then sign in again as `updraft-codex` below. It is
 restricted like Claude: no user configuration or rules, every tool-adding feature off under
 `--strict-config` (shell, exec, apps/connectors, plugins, hooks, sub-agents, browser, image and
 web tools), its own sandbox read-only, a ChatGPT-only login on the OpenAI provider and the
@@ -245,10 +254,10 @@ Sign in from a direct terminal, with the official device code flow:
 
 ```sh
 cd /
-setpriv --reuid 1001 --regid 1001 --clear-groups -- \
+setpriv --reuid 1002 --regid 1002 --clear-groups -- \
   env -i PATH=/usr/local/bin:/usr/bin:/bin \
-  HOME=/var/lib/updraft-native-auth/home/codex \
-  CODEX_HOME=/var/lib/updraft-native-auth/home/codex \
+  HOME=/var/lib/updraft-native-codex/home \
+  CODEX_HOME=/var/lib/updraft-native-codex/home \
   codex -c cli_auth_credentials_store='"file"' -c forced_login_method='"chatgpt"' \
   -c chatgpt_base_url='"https://chatgpt.com/backend-api/"' login --device-auth
 ```
@@ -272,8 +281,8 @@ image, slot and capacity group as the Claude ones:
 
 As for Claude, do not set `authentication: native-codex` on this container profile; the
 supervisor applies the Codex classifier before every launch itself. The disposable Cloud
-session's sign-in listener also offers `/codex-login` (device code shown in the private panel);
-Cloud does not route Codex jobs to a session yet.
+session's Codex sign-in listener (port 8082, as `updraft-codex`) offers `/codex-login` (device
+code shown in the private panel).
 
 ## Live acceptance checklist — all still pending
 

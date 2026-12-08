@@ -305,13 +305,32 @@ export function trustedFile(file) {
   }
 }
 
-export function loadConfig(file) {
+/** A credential home: a real directory private to `uid`, beneath a private LOCAL parent of `uid`. */
+function checkPrivateHome(home, uid, label) {
+  const s = fs.statSync(home);
+  if (!s.isDirectory() || s.uid !== uid || (s.mode & 0o077)) throw new Error(`credential home must be private to the ${label} account`);
+  // EFS access points replace the client's UID. The NFS root's mode alone is insufficient:
+  // a private LOCAL ancestor must deny traversal before any NFS request can happen.
+  const parent = fs.statSync(path.dirname(home));
+  if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077)) throw new Error('credential mount needs a private local parent directory');
+}
+
+/** Neither path is the other or inside it. */
+const disjoint = (a, b) => a !== b && !inside(a, b) && !inside(b, a);
+
+/**
+ * The worker configuration. `as` says who is reading it: `root` (the supervisor, the default)
+ * checks every credential home; the sign-in listener of one CLI runs as that CLI's identity and
+ * can (and may) only look at its own home, `claude` or `codex`.
+ */
+export function loadConfig(file, { as = 'root' } = {}) {
   trustedFile(file);
   const c = JSON.parse(fs.readFileSync(file, 'utf8'));
   const keys = ['workerUid', 'workerGid', 'claudeUid', 'claudeGid', 'credentialHome', 'workRoot', 'claude', 'sandboxConfig', 'authModule'];
-  // Codex is optional: `codex` (the official executable) and `codexAuthModule` (Updraft's
-  // dist/agents/native-codex-auth.js) come together, or the worker refuses Codex runs.
-  const optional = ['egress', 'toolTimeoutSeconds', 'codex', 'codexAuthModule'];
+  // Codex is optional: `codex` (the official executable), `codexAuthModule` (Updraft's
+  // dist/agents/native-codex-auth.js) and its own credential identity and home come together.
+  const codexKeys = ['codex', 'codexAuthModule', 'codexUid', 'codexGid', 'codexHome'];
+  const optional = ['egress', 'toolTimeoutSeconds', ...codexKeys];
   if (Object.keys(c).some((k) => !keys.includes(k) && !optional.includes(k)) || keys.some((k) => c[k] === undefined)) throw new Error('invalid worker configuration');
   if (c.toolTimeoutSeconds !== undefined && (!Number.isInteger(c.toolTimeoutSeconds) || c.toolTimeoutSeconds < 10 || c.toolTimeoutSeconds > 1800)) {
     throw new Error('toolTimeoutSeconds must be 10 to 1800');
@@ -321,28 +340,40 @@ export function loadConfig(file) {
     parseEgressConfig(c.egress);
     trustedFile(c.egress.shim);
   }
-  for (const key of ['workerUid', 'workerGid', 'claudeUid', 'claudeGid']) {
+  if (!['root', 'claude', 'codex'].includes(as)) throw new Error('invalid worker configuration reader');
+  const withCodex = c.codex !== undefined;
+  // Before the per-CLI identities Codex ran as Claude's identity; such a configuration is refused
+  // whole rather than run Codex where it could read Claude's login, or the other way round.
+  if (codexKeys.some((k) => (c[k] === undefined) === withCodex)) throw new Error('codex, codexAuthModule, codexUid, codexGid and codexHome are configured together');
+  const ids = ['workerUid', 'workerGid', 'claudeUid', 'claudeGid', ...(withCodex ? ['codexUid', 'codexGid'] : [])];
+  for (const key of ids) {
     if (!Number.isInteger(c[key]) || c[key] < 1000) throw new Error('worker identities must be unprivileged');
   }
   if (c.workerUid === c.claudeUid || c.workerGid === c.claudeGid) throw new Error('Claude and job identities must differ');
-  for (const key of keys.slice(4)) {
-    if (typeof c[key] !== 'string' || !path.isAbsolute(c[key]) || fs.realpathSync(c[key]) !== c[key]) throw new Error('worker paths must be canonical absolute paths');
-  }
-  if ((c.codex === undefined) !== (c.codexAuthModule === undefined)) throw new Error('codex and codexAuthModule are configured together');
-  for (const key of ['codex', 'codexAuthModule']) {
-    if (c[key] !== undefined && (typeof c[key] !== 'string' || !path.isAbsolute(c[key]) || fs.realpathSync(c[key]) !== c[key])) throw new Error('worker paths must be canonical absolute paths');
+  if (withCodex && [c.workerUid, c.claudeUid].includes(c.codexUid)) throw new Error('Codex needs its own credential identity');
+  if (withCodex && [c.workerGid, c.claudeGid].includes(c.codexGid)) throw new Error('Codex needs its own credential identity');
+  // A home is resolved only by a reader that may enter it: one CLI's listener cannot traverse into
+  // the other's tree. Every path is canonical in shape; each reachable one also resolves to itself.
+  const reachable = { credentialHome: as !== 'codex', codexHome: as !== 'claude' };
+  for (const key of [...keys.slice(4), ...(withCodex ? ['codex', 'codexAuthModule', 'codexHome'] : [])]) {
+    const value = c[key];
+    if (typeof value !== 'string' || !path.isAbsolute(value) || path.normalize(value) !== value || (value !== '/' && value.endsWith('/'))) throw new Error('worker paths must be canonical absolute paths');
+    if (reachable[key] !== false && fs.realpathSync(value) !== value) throw new Error('worker paths must be canonical absolute paths');
   }
   // The native binary itself (install.sh resolves it from the platform package), not the npm
   // wrapper script, which would pick the binary from module resolution at every launch.
   if (c.codex !== undefined && /\.[cm]?js$/.test(c.codex)) throw new Error('codex must be the official native executable, not the npm wrapper');
-  for (const key of ['claude', 'sandboxConfig', 'authModule', ...(c.codex ? ['codex', 'codexAuthModule'] : [])]) trustedFile(c[key]);
-  const home = fs.statSync(c.credentialHome);
-  if (!home.isDirectory() || home.uid !== c.claudeUid || (home.mode & 0o077)) throw new Error('credential home must be private to the Claude account');
-  // EFS access points replace the client's UID. The NFS root's mode alone is insufficient:
-  // a private LOCAL ancestor must deny traversal before any NFS request can happen.
-  const parent = fs.statSync(path.dirname(c.credentialHome));
-  if (!parent.isDirectory() || parent.uid !== c.claudeUid || (parent.mode & 0o077)) throw new Error('credential mount needs a private local parent directory');
-  if (c.credentialHome === c.workRoot || inside(c.credentialHome, c.workRoot) || inside(c.workRoot, c.credentialHome)) throw new Error('credential and job storage must be separate');
+  for (const key of ['claude', 'sandboxConfig', 'authModule', ...(withCodex ? ['codex', 'codexAuthModule'] : [])]) trustedFile(c[key]);
+  if (!disjoint(c.credentialHome, c.workRoot) || !disjoint(path.dirname(c.credentialHome), c.workRoot)) throw new Error('credential and job storage must be separate');
+  if (withCodex) {
+    // Siblings: neither home, nor its private parent, is inside or around the other's, or the jobs'.
+    const homes = [c.credentialHome, path.dirname(c.credentialHome)];
+    const codex = [c.codexHome, path.dirname(c.codexHome)];
+    if (codex.some((p) => !disjoint(p, c.workRoot))) throw new Error('credential and job storage must be separate');
+    if (codex.some((p) => homes.some((q) => !disjoint(p, q)))) throw new Error('Codex and Claude credential homes must be separate');
+  }
+  if (as !== 'codex') checkPrivateHome(c.credentialHome, c.claudeUid, 'Claude');
+  if (withCodex && as !== 'claude') checkPrivateHome(c.codexHome, c.codexUid, 'Codex');
   return c;
 }
 
@@ -352,13 +383,20 @@ export function claudeEnv(c) {
 }
 
 /**
- * The Codex CLI's environment: its own 0700 home inside the credential storage, used as both
- * HOME and CODEX_HOME (its ChatGPT login is auth.json there, which only the CLI reads and
- * refreshes), so Codex never starts in Claude's home. Both CLIs still run as the one credential
- * identity; a separate identity per CLI is a follow-up (docs/codex-subscription.md). Nothing is
- * inherited, so no API key, token, CA, proxy or endpoint override can reach it.
+ * Codex's own home (#125, shared subscription VM): a sibling of Claude's, private to the Codex
+ * credential identity, never inside Claude's home. Before the per-CLI identities it was
+ * `<credentialHome>/codex`, owned by Claude's identity; `legacyCodexHome` names that place only
+ * so the supervisor can refuse to run Codex while a login is still left there.
  */
-export const codexHome = (c) => `${c.credentialHome}/codex`;
+export const codexHome = (c) => c.codexHome;
+export const legacyCodexHome = (c) => `${c.credentialHome}/codex`;
+/**
+ * The Codex CLI's environment: its own home, used as both HOME and CODEX_HOME (its ChatGPT login
+ * is auth.json there, which only the CLI reads and refreshes). It runs as its own credential
+ * identity, which cannot enter Claude's home, and Claude's cannot enter it
+ * (docs/shared-subscription-worker.md). Nothing is inherited, so no API key, token, CA, proxy or
+ * endpoint override can reach it.
+ */
 export function codexEnv(c) {
   return { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: codexHome(c), CODEX_HOME: codexHome(c) };
 }

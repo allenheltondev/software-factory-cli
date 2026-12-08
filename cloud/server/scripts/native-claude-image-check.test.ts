@@ -73,10 +73,12 @@ describe('the Codex session smoke test (#125)', () => {
       throw new Error('unexpected MicroVM command');
     });
     const opened: string[] = [];
+    const ports: string[][] = [];
     const closed = vi.fn();
     class Socket extends EventTarget {
-      constructor(url: URL) {
+      constructor(url: URL, options: { protocols: string[] }) {
         super();
+        ports.push(options.protocols.filter((p) => p.startsWith('lambda-microvms.port.')));
         const path = url.pathname;
         queueMicrotask(() => {
           if (serves[path]) { opened.push(path); this.dispatchEvent(new Event('open')); } else this.dispatchEvent(new Event('error'));
@@ -86,12 +88,15 @@ describe('the Codex session smoke test (#125)', () => {
     }
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 403 })));
     vi.stubGlobal('WebSocket', Socket);
-    return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'codex'), send, opened, closed };
+    return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'codex'), send, opened, closed, ports };
   }
 
   it('starts the image as a Codex session and checks it serves only /codex-login', async () => {
-    const { run, send, opened, closed } = codexFixture({ '/codex-login': true });
+    const { run, send, opened, closed, ports } = codexFixture({ '/codex-login': true });
     await run();
+    // Codex's listener has its own port (8082), and the grant opens only that one.
+    expect(send.mock.calls[2]?.[0]).toMatchObject({ input: { allowedPorts: [{ port: 8082 }] } });
+    expect(ports).toEqual([['lambda-microvms.port.8082'], ['lambda-microvms.port.8082']]);
     const payload = JSON.parse((send.mock.calls[0]![0] as RunMicrovmCommand).input.runHookPayload!);
     expect(payload.cloud).toMatchObject({ provider: 'codex', workerId: 'signed-out-smoke' });
     expect(opened).toEqual(['/codex-login']);

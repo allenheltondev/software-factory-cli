@@ -30,6 +30,11 @@ node -e 'const fs=require("fs");const p="/etc/updraft-native-worker.json";const 
 # the official CLI (AGENT_PACKAGES="... @openai/codex@<pinned>"). Without it the worker refuses Codex.
 codex_auth=/usr/local/lib/node_modules/@allenheltondev/updraft/dist/agents/native-codex-auth.js
 if command -v codex >/dev/null 2>&1; then
+  # Codex runs as its own credential identity, never Claude's (docs/shared-subscription-worker.md).
+  if ! id updraft-codex >/dev/null 2>&1; then
+    useradd --uid 1002 --user-group --no-create-home --home-dir /var/lib/updraft-native-codex/home --shell /bin/sh updraft-codex
+  fi
+  [ "$(id -u updraft-codex)" = 1002 ] && [ "$(id -g updraft-codex)" = 1002 ] || exit 1
   [ -f "$codex_auth" ] || { echo 'Installed Updraft lacks the Codex sign-in classifier; build from the current npm pack tarball' >&2; exit 1; }
   # Record the official native executable, found the way the npm wrapper (bin/codex.js) finds it,
   # so the supervisor runs and trust-checks the binary itself, never the wrapper's module lookup.
@@ -41,7 +46,7 @@ const root=path.dirname(path.dirname(fs.realpathSync(process.argv[1])));
 let vendor;try{vendor=path.join(path.dirname(require.resolve(pkg+"/package.json",{paths:[root]})),"vendor");}catch{vendor=path.join(root,"vendor");}
 const bin=fs.realpathSync(path.join(vendor,triple,"bin","codex"));
 const p="/etc/updraft-native-worker.json";const c=JSON.parse(fs.readFileSync(p));
-c.codex=bin;c.codexAuthModule=fs.realpathSync(process.argv[2]);fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n");' "$(command -v codex)" "$codex_auth"
+c.codex=bin;c.codexAuthModule=fs.realpathSync(process.argv[2]);c.codexUid=1002;c.codexGid=1002;c.codexHome="/var/lib/updraft-native-codex/home";fs.writeFileSync(p,JSON.stringify(c,null,2)+"\n");' "$(command -v codex)" "$codex_auth"
   # The pinned binary must accept the worker's whole launch argv under --strict-config: a feature
   # key this release does not know would end every Codex job at startup. Offline and signed out;
   # see codex-config-check.mjs. A failure here fails the image build.

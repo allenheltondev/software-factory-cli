@@ -6,7 +6,7 @@ import { abandonBrokerJob, createBrokerClient, startBrokerJob } from './broker.m
 import { BROKER_PAYLOAD_VERSION, ISOLATION_CHECK_PAYLOAD_VERSION, parseRunRequest } from './hooks.mjs';
 import { SANDBOX_IMAGE, SANDBOX_RUNTIME, createNftFilter, credentialEndpoints } from './isolation.mjs';
 import { checkImageIsolation, runJob } from './job.mjs';
-import { configureNativeJob } from './native-config.mjs';
+import { NATIVE_LOGIN_PORTS, configureNativeJob, parseNativeProviders } from './native-config.mjs';
 
 const log = (message) => console.log(`[runner] ${message}`);
 
@@ -23,8 +23,13 @@ async function main() {
   // Which CLI the session's subscription is for (#125): set by the native worker's root
   // dispatcher from its run hook, never by the job. Absent: Claude, as before.
   const nativeProvider = nativeWorker && process.env.UPDRAFT_NATIVE_PROVIDER === 'codex' ? 'codex' : 'claude';
+  // A shared subscription session (docs/shared-subscription-worker.md): the logins this job runs on,
+  // from Cloud's assignment and the run hook, intersected by the root dispatcher. Set only there.
+  const nativeProviders = nativeWorker && process.env.UPDRAFT_NATIVE_PROVIDERS !== undefined
+    ? parseNativeProviders(process.env.UPDRAFT_NATIVE_PROVIDERS) : undefined;
   delete process.env.UPDRAFT_NATIVE_WORKER;
   delete process.env.UPDRAFT_NATIVE_PROVIDER;
+  delete process.env.UPDRAFT_NATIVE_PROVIDERS;
   // server.mjs validated this already; parsing again keeps this file usable on its own.
   const raw = JSON.parse(process.env.UPDRAFT_RUN_REQUEST ?? 'null');
   const request = parseRunRequest({ microvmId: raw?.microvmId, runHookPayload: JSON.stringify(raw?.payload ?? null) });
@@ -65,9 +70,9 @@ async function main() {
       nodePath: process.execPath,
       endpoints,
       hookPort,
-      filter: createNftFilter({ endpoints, hookPort }),
+      filter: createNftFilter({ endpoints, hookPort, ...(nativeWorker ? { localPorts: NATIVE_LOGIN_PORTS } : {}) }),
       nativeWorker,
-      ...(nativeProvider === 'codex' ? { nativeProvider } : {}),
+      ...(nativeProviders ? { nativeProviders } : nativeProvider === 'codex' ? { nativeProvider } : {}),
     };
   } catch (error) {
     isolation = { setupProblem: error?.message ?? String(error) };
@@ -105,7 +110,7 @@ async function main() {
 
   const result = await runJob(job.request, {
     ...job.aws,
-    ...(nativeWorker ? { configureJob: (stateDir) => configureNativeJob(stateDir, nativeProvider) } : {}),
+    ...(nativeWorker ? { configureJob: (stateDir) => configureNativeJob(stateDir, nativeProviders ?? nativeProvider) } : {}),
     isolation,
     stateRoot,
     updraftCommand: [process.env.UPDRAFT_COMMAND ?? 'updraft'],

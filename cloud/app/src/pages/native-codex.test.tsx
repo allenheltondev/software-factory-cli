@@ -13,7 +13,7 @@ const trigger = { repositoryId: 9, repository: 'acme/web', label: 'updraft' };
 const signedOut: NativeClaudeView = {
   configured: true, enabled: false, owner: true, managed: true, browserLogin: true, triggers: [], availableTriggers: [trigger], worker: null,
 };
-const grant = { url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8081, generation: 'one' };
+const grant = { url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8082, generation: 'one' };
 
 function show(api: ReturnType<typeof fakeApi>, path = '/installations/55/codex') {
   return render(
@@ -101,7 +101,8 @@ describe('isolated ChatGPT device-code document', () => {
     { url: 'https://worker.on.aws/codex-login' },
     { url: 'wss://worker.on.aws.evil.test/codex-login' },
     { url: 'wss://worker.on.aws/codex-login?x=1' },
-    { port: 8082 },
+    // Claude's sign-in port: a Codex frame opens only Codex's listener.
+    { port: 8081 },
     { token: '</script><script>alert(1)</script>' },
   ])('rejects an untrusted worker grant %j', (override) => {
     expect(() => codexLoginFrame({ ...grant, ...override })).toThrow();

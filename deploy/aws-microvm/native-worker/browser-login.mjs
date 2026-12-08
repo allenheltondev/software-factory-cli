@@ -5,7 +5,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { claudeEnv, codexEnv, loadConfig, CODEX_LOGIN_PINS } from './policy.mjs';
 import { identityCommand } from './service.mjs';
 
-export const LOGIN_PORT = 8081;
+/**
+ * Each CLI's sign-in listener has its own port, and runs as that CLI's own credential identity
+ * (docs/shared-subscription-worker.md). Cloud's port-scoped grant opens one of them only, so a
+ * Claude sign-in grant never reaches the Codex flow and the other way round.
+ */
+export const LOGIN_PORTS = Object.freeze({ claude: 8081, codex: 8082 });
+export const LOGIN_PORT = LOGIN_PORTS.claude;
 const LIMIT = 65536;
 const TIMEOUT = 5 * 60_000;
 const AUTH_STATUS_TIMEOUT = 30_000;
@@ -82,7 +88,8 @@ export function attachCodexLogin(socket, config, checkAuth, launch = spawn, repo
     const status = await checkAuth();
     if (closed) return;
     if (status === 'connected') { finish('connected'); return; }
-    if (status !== 'login_required') { report('codex_auth_status_' + status); finish('failed'); return; }
+    // An expired login is signed in again in place, on the running VM (the other login untouched).
+    if (!['login_required', 'expired'].includes(status)) { report('codex_auth_status_' + status); finish('failed'); return; }
     child = launch(config.codex, [...CODEX_LOGIN, '--device-auth'], { cwd: '/', env: { ...codexEnv(config), BROWSER: '/bin/false' }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     child.once('error', () => { report('codex_launch_error'); finish('failed'); });
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => {
@@ -107,9 +114,9 @@ export function attachCodexLogin(socket, config, checkAuth, launch = spawn, repo
 }
 
 /**
- * The one sign-in route this VM serves (#125): its session's own provider's. A Claude session
- * serves only `/claude-login`; a Codex session (run hook `provider: "codex"`) only `/codex-login`,
- * and only where the image installs Codex. Anything else is refused.
+ * The one sign-in route a listener serves: its own CLI's. Claude's listener serves only
+ * `/claude-login`; Codex's only `/codex-login`, and only where the image installs Codex.
+ * Anything else is refused.
  */
 export function loginRouteFor(url, provider = 'claude', codexInstalled = false) {
   if (provider === 'codex') return url === '/codex-login' && codexInstalled ? 'codex' : undefined;
@@ -178,7 +185,7 @@ export function attachLogin(socket, config, checkAuth, launch = spawn, report = 
 }
 
 async function run(config, provider = 'claude') {
-  if (process.getuid() !== config.claudeUid) throw new Error('incorrect login identity');
+  if (process.getuid() !== (provider === 'codex' ? config.codexUid : config.claudeUid)) throw new Error('incorrect login identity');
   const { WebSocketServer } = await import('ws');
   const { nativeClaudeAuthFromStatus } = await import(pathToFileURL(config.authModule).href);
   async function checkAuth() {
@@ -200,7 +207,7 @@ async function run(config, provider = 'claude') {
     });
   }
   // Codex sign-in is offered only where the worker config installs the official Codex CLI.
-  const codexAuth = config.codex ? await import(pathToFileURL(config.codexAuthModule).href) : undefined;
+  const codexAuth = provider === 'codex' && config.codex ? await import(pathToFileURL(config.codexAuthModule).href) : undefined;
   async function checkCodexAuth() {
     const { execFile } = await import('node:child_process');
     return new Promise((resolve) => {
@@ -231,13 +238,16 @@ async function run(config, provider = 'claude') {
       else attachLogin(client, config, checkAuth, spawn, report);
     });
   });
-  httpServer.listen(LOGIN_PORT, '0.0.0.0', () => process.send?.({ ready: true }));
+  httpServer.listen(LOGIN_PORTS[provider], '0.0.0.0', () => process.send?.({ ready: true }));
 }
 
+/** Start one CLI's sign-in listener, as that CLI's own identity, in its own environment. */
 export async function startBrowserLogin(config, provider = 'claude') {
-  const [command, argv] = identityCommand(config.claudeUid, config.claudeGid, process.execPath,
+  if (provider === 'codex' && !config.codex) throw new Error('Codex is not installed on this worker');
+  const [uid, gid] = provider === 'codex' ? [config.codexUid, config.codexGid] : [config.claudeUid, config.claudeGid];
+  const [command, argv] = identityCommand(uid, gid, process.execPath,
     [fileURLToPath(import.meta.url), ...(provider === 'codex' ? ['--provider', 'codex'] : [])]);
-  const child = spawn(command, argv, { cwd: '/', env: claudeEnv(config), stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+  const child = spawn(command, argv, { cwd: '/', env: provider === 'codex' ? codexEnv(config) : claudeEnv(config), stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
   let timer;
   try {
     await new Promise((resolve, reject) => {
@@ -260,5 +270,7 @@ export async function startBrowserLogin(config, provider = 'claude') {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const at = process.argv.indexOf('--provider');
-  await run(loadConfig('/etc/updraft-native-worker.json'), at > 0 && process.argv[at + 1] === 'codex' ? 'codex' : 'claude');
+  const provider = at > 0 && process.argv[at + 1] === 'codex' ? 'codex' : 'claude';
+  // As this CLI's identity, which can only look at its own home.
+  await run(loadConfig('/etc/updraft-native-worker.json', { as: provider }), provider);
 }

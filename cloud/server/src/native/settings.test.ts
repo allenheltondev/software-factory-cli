@@ -237,7 +237,7 @@ describe('Claude subscription mode in the installation app', () => {
       'acme/both': { id: 10, keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], triggers: [{ label: 'updraft' }, { label: 'review', keys: ['CODEX_API_KEY'] }] },
     } } });
     const claudeHolds = [{ repository: 'acme/both', repositoryId: 10, label: 'updraft' }];
-    const grant = vi.fn(() => async () => ({ url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8081 }));
+    const grant = vi.fn(() => async () => ({ url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8082 }));
     const service = createNativeSettingsService({ github, mode, workers, store: { getConfigVersion }, now: () => now, provider: 'codex',
       otherTriggers: async () => ({ triggers: claudeHolds, enabled: true }),
       managed: { route: async () => codexRoute, start: async () => {}, sessions: { get: async () => undefined }, grant } });
@@ -247,7 +247,7 @@ describe('Claude subscription mode in the installation app', () => {
     // Sanitized status only: nothing about the login itself.
     expect(JSON.stringify(view)).not.toMatch(/token|auth\.json|device/i);
     await expect(service.update(caller, 55, true, claudeHolds)).rejects.toThrow('reachable repositories');
-    await expect(service.login(caller, 55)).resolves.toMatchObject({ url: 'wss://worker.on.aws/codex-login', port: 8081 });
+    await expect(service.login(caller, 55)).resolves.toMatchObject({ url: 'wss://worker.on.aws/codex-login', port: 8082 });
     expect(grant).toHaveBeenCalledWith(codexRoute);
     await expect(service.waiting(caller, 55, 'job_' + 'a'.repeat(16))).rejects.toThrow('This Codex sign-in request was not found');
     member.mockResolvedValue(undefined);

@@ -10,7 +10,7 @@ import type { NativeClaudeLoginGrant } from '../api/client';
 export function codexLoginFrame(grant: NativeClaudeLoginGrant, theme?: 'light' | 'dark'): string {
   const url = new URL(grant.url);
   if (url.protocol !== 'wss:' || !url.hostname.endsWith('.on.aws') || url.pathname !== '/codex-login' ||
-      url.port || url.search || url.hash || url.username || url.password || grant.port !== 8081 ||
+      url.port || url.search || url.hash || url.username || url.password || grant.port !== 8082 ||
       !/^[A-Za-z0-9_.-]+$/.test(grant.token)) throw new Error('Invalid worker sign-in link');
   const values = JSON.stringify([url.href, grant.token, grant.port]).replace(/</g, '\\u003c');
   return `<!doctype html><html lang="en"${theme === 'dark' || theme === 'light' ? ` data-theme="${theme}"` : ''}><head><meta charset="utf-8">
