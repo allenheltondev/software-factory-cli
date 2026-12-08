@@ -60,7 +60,7 @@ import type { WorkerKind } from '../github/credentials.js';
 import { workerLogin } from '../github/identity.js';
 import type { UserPublisher } from '../github/publisher.js';
 import type { UpdraftPaths } from '../paths.js';
-import { reviewOf, revisionOf, type Job, type Publication, type Run, type RunSummary } from '../types.js';
+import { reviewOf, revisionOf, type Job, type Publication, type PublisherRecord, type Run, type RunSummary } from '../types.js';
 import type { Logger } from '../util/log.js';
 import { findRepoConfig } from '../worker/executor.js';
 import { verificationLines, verificationNotes } from '../worker/verify.js';
@@ -473,6 +473,46 @@ export function identitiesLine(o: { publisher: string; reviewer: string | null }
   );
 }
 
+/** The run marker a pull request's body carries first (renderPrBody puts it last; any earlier one is not this run's). */
+const RUN_MARKER = /<!-- updraft-run: (\S+) -->/;
+
+/**
+ * The pull requests on a run's job branch that it may adopt when it publishes as a person: each
+ * must have the exact head repository and base, be opened by the recorded publisher's account id,
+ * and carry the run's marker. Throws PublishRefusal (a conflict) when any pull request on the
+ * branch fails one of those, so a pull request someone else opened there, or one for another base
+ * or run, is never recorded as this run's publication.
+ */
+export function provenPullRequests(
+  found: GitHubPullRequest[],
+  o: { runId: string; repoId: number; baseBranch: string; branch: string; publisher: PublisherRecord },
+): GitHubPullRequest[] {
+  const id = o.publisher.id;
+  for (const p of found) {
+    const why =
+      id === null
+        ? `the publisher ${o.publisher.login} has no recorded account id`
+        : p.headRepoId !== o.repoId
+          ? `its head repository is ${p.headRepoId === null ? 'deleted or unknown' : `repository ${p.headRepoId}`}, not ${o.repoId}`
+          : p.baseRef !== o.baseBranch
+            ? `it targets ${p.baseRef}, not ${o.baseBranch}`
+            : typeof p.authorId !== 'number'
+              ? `GitHub did not say which account opened it`
+              : p.authorId !== id
+                ? `it was opened by ${p.author ?? 'another account'} (account ${p.authorId}), not by ${o.publisher.login} (account ${id})`
+                : RUN_MARKER.exec(p.body)?.[1] !== o.runId
+                  ? `its body does not carry the marker of run ${o.runId}`
+                  : null;
+    if (why) {
+      throw new PublishRefusal(
+        `pull request #${p.number} (${p.htmlUrl}) is on the job branch ${o.branch}, but ${why}; refusing to adopt it as this run's publication. ` +
+          `Close it or move it off the branch, then run "updraft publish ${o.runId}"`,
+      );
+    }
+  }
+  return found;
+}
+
 const MERGE_OPEN = '<!-- updraft-merge -->';
 const MERGE_CLOSE = '<!-- /updraft-merge -->';
 
@@ -830,9 +870,13 @@ export async function publishRun(
       pr = { number: pub.prNumber, htmlUrl: pub.prUrl, state: 'open', draft: mode === 'draft-pr', merged: false, headRef: branch, headRepoId: job.repoId, baseRef: baseBranch, body: '' };
     } else {
       const owner = repoFullName.split('/')[0]!;
-      const existing = (await role.api.listPullRequestsForHead(repoRef, { headOwner: owner, head: branch })).filter(
+      let existing = (await role.api.listPullRequestsForHead(repoRef, { headOwner: owner, head: branch })).filter(
         (p) => p.headRef === branch && (p.headRepoId === null || p.headRepoId === job.repoId),
       );
+      // Published as a person: only a pull request this run opened as them is adopted (exact head
+      // repository and base, their account id, this run's marker). Anything else on the branch is
+      // a conflict, never this run's publication: it would enter the review and merge loop.
+      if (who.kind === 'user') existing = provenPullRequests(existing, { runId, repoId: job.repoId, baseBranch, publisher: who, branch });
       pr = existing.find((p) => p.state === 'open') ?? existing[0] ?? null;
       if (pr) {
         await runLog([`reusing PR #${pr.number} (${pr.state}${pr.merged ? ', merged' : ''}): ${pr.htmlUrl}`]);

@@ -81,6 +81,10 @@ export interface GitHubPullRequest {
   baseRef: string;
   /** Markdown body; '' when it has none. */
   body: string;
+  /** Login of the account that opened it, as REST reports it; null (or absent) when unknown. */
+  author?: string | null;
+  /** That account's immutable id; null (or absent) when unknown. */
+  authorId?: number | null;
 }
 
 export interface CreatePullRequestInput {
@@ -97,6 +101,8 @@ export interface GitHubIssueComment {
   htmlUrl: string;
   body: string;
   user: string | null;
+  /** That account's immutable id; null (or absent) when unknown. */
+  userId?: number | null;
 }
 
 /** A comment in a repository's issue and pull request conversations, as the repository-wide listing gives it (docs/controls.md). */

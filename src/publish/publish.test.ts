@@ -125,6 +125,7 @@ class FakePublishApi extends ReviewLoopApiStubs implements GitHubApi {
       throw new GitHubError(`POST /repositories/${repo.id}/pulls failed: 422 A pull request already exists`, 422);
     }
     const number = 100 + this.pulls.length;
+    const opener = await this.getWorkerIdentity();
     const pr = {
       number,
       htmlUrl: `https://github.com/${FULL}/pull/${number}`,
@@ -136,6 +137,8 @@ class FakePublishApi extends ReviewLoopApiStubs implements GitHubApi {
       baseRef: input.base,
       body: input.body,
       title: input.title,
+      author: opener.login,
+      authorId: opener.id,
     };
     this.pulls.push(pr);
     if (this.loseNextPullResponse) {
@@ -1364,6 +1367,57 @@ describe('publishRun as a person (publishAs user, github.publisher)', { timeout:
     const r3 = await publishRun(d, s.runId);
     expect(r3.status).toBe('published');
     expect(person.pulls).toHaveLength(1);
+  });
+
+  it('adopts its own pull request as the person after a lost response, by account id, base, head repository and run marker', async () => {
+    const { s, app, person, d } = await setup();
+    person.loseNextPullResponse = true;
+    const first = await publishRun(d, s.runId);
+    expect(first).toMatchObject({ status: 'failed', retryable: true });
+    const r = await publishRun(d, s.runId);
+    expect(r.status === 'failed' ? r.error : r.status).toBe('published');
+    expect(person.pulls).toHaveLength(1);
+    expect(getPublication(s.db, s.runId)!).toMatchObject({ prNumber: person.pulls[0]!.number, publisher: { kind: 'user', login: 'alice', id: 7 } });
+    expect(readFileSync(s.logPath, 'utf8')).toContain(`reusing PR #${person.pulls[0]!.number}`);
+    expect(app.creates.filter((c) => c.startsWith('createPull'))).toHaveLength(0);
+  });
+
+  it('refuses to adopt a pull request on the job branch that is not this run\'s as the recorded publisher', async () => {
+    const own = (s: Scenario) => ({
+      number: 77,
+      htmlUrl: `https://github.com/${FULL}/pull/77`,
+      state: 'open' as const,
+      draft: false,
+      merged: false,
+      headRef: s.branch,
+      headRepoId: REPO_ID as number | null,
+      baseRef: 'main',
+      body: `body\n\n${publicationMarker(s.runId)}`,
+      title: 't',
+      author: 'alice' as string | null,
+      authorId: 7 as number | null,
+    });
+    const cases: Array<[string, (s: Scenario) => ReturnType<typeof own>, RegExp]> = [
+      ['another account by the same login', (s) => ({ ...own(s), authorId: 66 }), /opened by alice \(account 66\), not by alice \(account 7\)/],
+      ['another account', (s) => ({ ...own(s), author: 'mallory', authorId: 66 }), /opened by mallory \(account 66\)/],
+      ['an unknown author', (s) => ({ ...own(s), author: null, authorId: null }), /did not say which account opened it/],
+      ['another base', (s) => ({ ...own(s), baseRef: 'release' }), /targets release, not main/],
+      ['a deleted head repository', (s) => ({ ...own(s), headRepoId: null }), /head repository is deleted or unknown/],
+      ['no run marker', (s) => ({ ...own(s), body: 'opened by hand' }), /does not carry the marker of run/],
+      ['another run\'s marker', (s) => ({ ...own(s), body: publicationMarker('run_other0') }), /does not carry the marker of run/],
+    ];
+    for (const [name, make, why] of cases) {
+      const { s, app, person, d } = await setup();
+      person.pulls.push(make(s));
+      const r = await publishRun(d, s.runId);
+      expect(r, name).toMatchObject({ status: 'failed', retryable: false });
+      expect(r.status === 'failed' && r.error, name).toMatch(why);
+      expect(r.status === 'failed' && r.error, name).toMatch(/refusing to adopt it as this run's publication/);
+      // Never recorded as this run's pull request, and nothing opened or commented in its place.
+      expect(getPublication(s.db, s.runId)!.prNumber, name).toBeNull();
+      expect(person.creates, name).toEqual([]);
+      expect(app.creates, name).toEqual([]);
+    }
   });
 
   it('continues a publication that already pushed before publishers were recorded as the worker, as before', async () => {

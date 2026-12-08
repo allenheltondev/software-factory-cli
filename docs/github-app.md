@@ -288,7 +288,8 @@ On a pull request the person published, the App's reviewer submits:
   pinned to the exact reviewed commit (`commit_id`).
 - A **COMMENT** that says why it is not one of those, when the pull request is no longer at the
   reviewed commit, when what is missing is for a person to settle (acceptance criteria only a
-  person can verify), when blockers of earlier reviews are not verified yet (for an approval),
+  person can verify), when blockers of earlier reviews are not verified yet (for an approval;
+  the review's own checks of them on the same commit count, as they do for its verdict),
   when the reviewer and the publisher turn out to be the same account, or when GitHub refuses
   the formal review (repository rules, permissions). It never reads as an approval.
 - When a later head is reviewed without an approval, the App dismisses its own earlier

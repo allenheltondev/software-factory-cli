@@ -41,7 +41,7 @@ import { readStructuredFindings, type StructuredReview } from '../agents/finding
 import { acceptanceGate, assessAcceptance, gateReason, revisionCriteria, type AcceptanceAssessment, type AcceptanceGate } from '../agents/acceptance.js';
 import { previousAssessment, renderAcceptanceChecklist } from './acceptance.js';
 import { diffIndex } from './anchors.js';
-import { answerInThreads, applyFindingState, inlineComments, revisionFindingsOf, planThreads, recordPostedThreads, renderStructuredReview, verdictContradiction, withoutInline, type ThreadAnswers, type ThreadPlan } from './threads.js';
+import { answerInThreads, applyFindingState, blockersLeftAfter, inlineComments, revisionFindingsOf, planThreads, recordPostedThreads, renderStructuredReview, verdictContradiction, withoutInline, type ThreadAnswers, type ThreadPlan } from './threads.js';
 import { countRevisions, enqueueRevision, getReviewRequest, revisionJob } from '../db/revisions.js';
 import { GitHubError, type PullRequestReviewSummary, type ReviewCommentInput } from '../github/api.js';
 import { sameLogin, workerLogin } from '../github/identity.js';
@@ -343,6 +343,27 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
         await runLog([`could not dismiss earlier approvals (${err.message}); GitHub shows them as outdated`]);
       }
     };
+    /**
+     * The verdict was recorded as changes requested although the review went out as a formal
+     * approval (another review changed a blocker's state in between): the approval is dismissed,
+     * so GitHub never shows an approval the worker's own verdict does not stand behind.
+     */
+    const withdrawApproval = async () => {
+      if (!deps.api.dismissPullRequestReview) return;
+      try {
+        hold();
+        const marker = reviewMarker(runId);
+        const own = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter((r) => r.state === 'APPROVED' && r.body.includes(marker) && sameLogin(r.user, login));
+        for (const r of own) {
+          hold();
+          await deps.api.dismissPullRequestReview(repoRef, prNumber, r.id, `Updraft recorded this review's verdict as changes requested: a blocker is still open for ${short(headSha)}.`);
+          await runLog([`dismissed this review's approval ${r.htmlUrl}: its verdict was recorded as changes requested`]);
+        }
+      } catch (err) {
+        if (!(err instanceof GitHubError)) throw err;
+        await runLog([`could not dismiss this review's approval (${err.message})`]);
+      }
+    };
     if (!rev.reviewId) {
       hold();
       const marker = reviewMarker(runId);
@@ -373,7 +394,13 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
             liveHead: live.state === 'open' ? live.headSha : null,
             headSha,
             heldForPerson: holdForPerson,
-            openBlockers: unverifiedBlockers(deps.db, job.repoId, prNumber).length,
+            // This review's own checks count, as they will when its verdict is recorded for this
+            // same head: a review that verifies the last blocker approves.
+            openBlockers: blockersLeftAfter(structured, {
+              runId,
+              blockers: unverifiedBlockers(deps.db, job.repoId, prNumber),
+              rootOf: (key) => threadOf(deps.db, job.repoId, prNumber, key),
+            }).length,
           });
           await runLog([
             form.event === 'COMMENT'
@@ -511,7 +538,10 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
         revisionFindings = revisionFindingsOf(deps.db, { repoId: job.repoId, prNumber, runId, structured });
         return recordVerdict(deps.db, { repoId: job.repoId, prNumber, runId, verdict: routed, headSha, now });
       });
-      if (routed !== verdict) await runLog(['verdict: a blocker is still open after this review\'s checks; taken as changes-requested']);
+      if (routed !== verdict) {
+        await runLog(['verdict: a blocker is still open after this review\'s checks; taken as changes-requested']);
+        await withdrawApproval();
+      }
     } else {
       if (structured && rev.reviewId) await runLog(['threads: the pull request moved on from the reviewed commit; this review\'s checks and repeats change nothing']);
       recorded = recordVerdict(deps.db, { repoId: job.repoId, prNumber, runId, verdict, headSha, now });

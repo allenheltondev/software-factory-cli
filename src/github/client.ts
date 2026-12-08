@@ -260,12 +260,13 @@ interface RawPullRequest {
   body?: string | null;
   head: { ref: string; repo: { id: number } | null };
   base: { ref: string };
+  user?: { login: string; id?: number } | null;
 }
 interface RawComment {
   id: number;
   html_url: string;
   body?: string | null;
-  user: { login: string } | null;
+  user: { login: string; id?: number } | null;
 }
 
 interface GraphQLResponse<T> {
@@ -405,6 +406,8 @@ function mapPull(r: RawPullRequest): GitHubPullRequest {
     headRepoId: r.head.repo?.id ?? null,
     baseRef: r.base.ref,
     body: r.body ?? '',
+    author: r.user?.login ?? null,
+    authorId: typeof r.user?.id === 'number' ? r.user.id : null,
   };
 }
 
@@ -432,7 +435,7 @@ function mapRepoComment(r: RawRepoComment): RepoIssueComment | null {
 }
 
 function mapComment(r: RawComment): GitHubIssueComment {
-  return { id: r.id, htmlUrl: r.html_url, body: r.body ?? '', user: r.user?.login ?? null };
+  return { id: r.id, htmlUrl: r.html_url, body: r.body ?? '', user: r.user?.login ?? null, userId: typeof r.user?.id === 'number' ? r.user.id : null };
 }
 
 function mapRepo(r: RawRepo): GitHubRepo {

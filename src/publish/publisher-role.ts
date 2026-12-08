@@ -110,13 +110,19 @@ export async function checkPublisherForJob(deps: Pick<PublishDeps, 'db' | 'confi
   const found = findRepoConfig(deps.config, job);
   if (!found || publishMode(found.repo) === 'none') return;
   const revision = revisionOf(job);
-  let recorded: PublisherRecord | null = null;
-  if (revision) {
-    const watched = getRevisionPr(deps.db, job.repoId, revision.pullRequest.number);
-    recorded = watched ? (getPublication(deps.db, watched.sourceRunId)?.publisher ?? null) : null;
-  }
+  const recorded = revision ? recordedPublisher(deps.db, job.repoId, revision.pullRequest.number) : null;
   if (publisherKindFor(found.repo, recorded, Boolean(revision)) !== 'user') return;
   await codingRole(deps, { repo: { id: job.repoId, fullName: found.fullName }, config: found.repo, recorded, started: Boolean(revision) });
+}
+
+/**
+ * Who the pull request was published as, as recorded with the publication it is watched for:
+ * the identity its revisions' comments and claims are written as. Null when the pull request is
+ * not on record or nothing was recorded (a publication from before publishers were): the worker.
+ */
+export function recordedPublisher(db: PublishDeps['db'], repoId: number, prNumber: number): PublisherRecord | null {
+  const watched = getRevisionPr(db, repoId, prNumber);
+  return watched ? (getPublication(db, watched.sourceRunId)?.publisher ?? null) : null;
 }
 
 /** The repositories that publish as the person of github.publisher. */

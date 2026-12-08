@@ -311,6 +311,21 @@ export function verdictContradiction(
   return open.length === 1 ? `it did not re-check the earlier blocker ${open[0]!.key}` : `it did not re-check ${open.length} earlier blockers (${open[0]!.key}, ...)`;
 }
 
+/**
+ * The earlier blockers still open once this review's own checks are applied (as applyFindingState
+ * will apply them for the same head): those it does not verify. What both the form of a review
+ * (review-form.ts) and the verdict it records go by, so a review that verifies the last blocker is
+ * not posted as a comment while its ready verdict is recorded.
+ */
+export function blockersLeftAfter(
+  structured: StructuredReview | null,
+  o: { runId: string; blockers: readonly ReviewFinding[]; rootOf: (key: string) => ReviewFinding | null },
+): ReviewFinding[] {
+  if (!o.blockers.length) return [];
+  const said = effectiveChecks(structured, o.runId, o.rootOf);
+  return o.blockers.filter((b) => said.get(b.key)?.status !== 'verified');
+}
+
 // ---------------------------------------------------------------------------
 // After the review is on GitHub: threads, repeats and checks
 // ---------------------------------------------------------------------------

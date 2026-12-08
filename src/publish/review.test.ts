@@ -1850,6 +1850,60 @@ describe('reviews of a pull request a person published (publishAs user)', () => 
     expect(s.gh.reviews.filter((r) => r.state === 'DISMISSED').map((r) => r.user)).toEqual(['updraft-bot']);
   });
 
+  /** Round 2: the revision pushed H2, and a reviewer run of H2 ended with `findings`. Not posted yet. */
+  const nextRound = (s: ReturnType<typeof setup>, verdict: ReviewVerdict, findings: string) => {
+    s.push(H2);
+    observeHead(s.db, REPO_ID, PR, H2, new Date(s.tick()).toISOString());
+    const [job] = s.schedule();
+    return s.reviewed(job!, verdict, findings);
+  };
+  const verifiesBoth = (first: string) =>
+    structuredFindings({ findings: [], checks: [{ finding: `${first}#F1`, status: 'verified', note: 'fixed' }, { finding: `${first}#F2`, status: 'verified', note: 'fixed' }] });
+
+  it('approves formally when this review verifies the last open blockers of an earlier change request', async () => {
+    const s = withInline();
+    const first = await postFindings(s);
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} REQUEST_CHANGES at ${H1} with 1 inline`]);
+    // The blockers are open before round 2 is posted; its own checks verify them.
+    const run = nextRound(s, 'ready-to-merge', verifiesBoth(first.runId));
+    expect(await postReview(s.deps, run)).toMatchObject({ status: 'published', review: { verdict: 'ready-to-merge', outcome: 'ready' } });
+    // The same verified state decided both: a formal approval of H2, and a ready verdict for H2.
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))).toEqual([`review #${PR} REQUEST_CHANGES at ${H1} with 1 inline`, `review #${PR} APPROVE at ${H2}`]);
+    expect(s.gh.reviews[1]!.body).toContain('submitted as a GitHub approval of exactly this commit');
+    expect(s.pr()).toMatchObject({ verdict: 'ready-to-merge', verdictRunId: run });
+  });
+
+  it('still comments, not approves, when this review leaves an earlier blocker unchecked', async () => {
+    const s = withInline();
+    const first = await postFindings(s);
+    const run = nextRound(s, 'ready-to-merge', structuredFindings({ findings: [], checks: [{ finding: `${first.runId}#F1`, status: 'verified' }] }));
+    expect(await postReview(s.deps, run)).toMatchObject({ review: { verdict: 'changes-requested' } });
+    expect(s.gh.writes.filter((w) => w.startsWith('review'))[1]).toBe(`review #${PR} REQUEST_CHANGES at ${H2}`);
+    expect(s.gh.writes.some((w) => w.includes('APPROVE'))).toBe(false);
+  });
+
+  it('withdraws its approval when a newer check reopens a blocker before the verdict is recorded', async () => {
+    const s = withInline();
+    const first = await postFindings(s);
+    const run = nextRound(s, 'ready-to-merge', verifiesBoth(first.runId));
+    // Between posting the approval and recording the verdict, another review records F2 as unresolved.
+    const read = s.api.getPullRequest.bind(s.api);
+    s.api.getPullRequest = async (...args: Parameters<typeof read>) => {
+      if (s.gh.reviews.some((r) => r.state === 'APPROVED')) {
+        s.db.prepare("UPDATE review_findings SET status = 'unresolved', status_at = '2999-01-01T00:00:00.000Z' WHERE finding_key = ?").run(`${first.runId}#F2`);
+      }
+      return read(...args);
+    };
+    expect(await postReview(s.deps, run)).toMatchObject({ status: 'published' });
+    expect(s.pr()).toMatchObject({ verdict: 'changes-requested', verdictRunId: run });
+    expect(s.gh.writes.filter((w) => /^(review|dismiss)/.test(w))).toEqual([
+      `review #${PR} REQUEST_CHANGES at ${H1} with 1 inline`,
+      `review #${PR} APPROVE at ${H2}`,
+      expect.stringMatching(new RegExp(`^dismiss review ${s.gh.reviews[1]!.id} on #${PR}`)),
+    ]);
+    expect(s.gh.reviews[1]!.state).toBe('DISMISSED');
+  });
+
   it('a legacy pull request the worker opened keeps the plain comment review', async () => {
     const s = setup();
     await s.round('ready-to-merge');
