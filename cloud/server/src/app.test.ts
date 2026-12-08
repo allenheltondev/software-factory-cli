@@ -127,9 +127,22 @@ describe('subscription routes per provider (#125)', () => {
     const put = await app.request('/api/v1/installations/55/codex-subscription', { method: 'PUT', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ enabled: true, triggers: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }] }) });
     expect(put.status).toBe(200);
-    expect(codex.update).toHaveBeenCalledWith({ sub: 'user-1' }, 55, true, [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }]);
+    expect(codex.update).toHaveBeenCalledWith({ sub: 'user-1' }, 55, true, [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }], undefined);
     expect(claude.update).not.toHaveBeenCalled();
     expect((await app.request('/api/v1/installations/55/codex-subscription/requests/not-a-job')).status).toBe(404);
+  });
+
+  it('takes every Claude workflow, less those kept on the API key, and refuses a mix of both forms', async () => {
+    const put = (body: unknown) => app.request('/api/v1/installations/55/claude-subscription', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const kept = { repositoryId: 9, repository: 'acme/web', label: 'updraft' };
+    expect((await put({ enabled: true, all: true, excluded: [kept] })).status).toBe(200);
+    expect(claude.update).toHaveBeenLastCalledWith({ sub: 'user-1' }, 55, true, undefined, { excluded: [kept] });
+    expect((await put({ enabled: true, all: true })).status).toBe(200);
+    expect(claude.update).toHaveBeenLastCalledWith({ sub: 'user-1' }, 55, true, undefined, { excluded: [] });
+    claude.update.mockClear();
+    for (const body of [{ enabled: true, all: true, triggers: [kept] }, { enabled: true, excluded: [kept] }, { enabled: true, all: false },
+      { enabled: true, all: true, excluded: [{ ...kept, label: '' }] }]) expect((await put(body)).status).toBe(400);
+    expect(claude.update).not.toHaveBeenCalled();
   });
 
   it('has no Codex routes where no Codex session is deployed', async () => {

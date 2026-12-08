@@ -475,6 +475,21 @@ describe('repository readiness (#137)', () => {
       expect(repo(readable).status).toBe('action_needed');
     });
 
+    it('routes every Claude workflow to the subscription, less those kept on the API key or on the ChatGPT plan', () => {
+      const claudeRule = codexRule(['ANTHROPIC_API_KEY']).repositories['acme/web']!;
+      const bothRule = codexRule(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']).repositories['acme/web']!;
+      const otherRule = codexRule(['CODEX_API_KEY']).repositories['acme/web']!;
+      const t = { repositoryId: 9, repository: 'acme/web', label: 'updraft' };
+      const all: NativeBinding = { enabled: true, explicitTriggers: true, all: true, excluded: [], triggers: [], readiness: async () => 'ready' };
+      const codexOn: NativeBinding = { enabled: true, explicitTriggers: true, triggers: [t], readiness: async () => 'ready' };
+      expect(routedToSubscription({ claude: all }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toBe('claude');
+      expect(routedToSubscription({ claude: { ...all, excluded: [t] } }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toBeUndefined();
+      expect(routedToSubscription({ claude: all }, 'acme/web', otherRule, otherRule.triggers[0]!)).toBeUndefined();
+      expect(routedToSubscription({ claude: all, codex: codexOn }, 'acme/web', bothRule, bothRule.triggers[0]!)).toBe('codex');
+      expect(routedToSubscription({ claude: all, codex: { ...codexOn, enabled: false } }, 'acme/web', bothRule, bothRule.triggers[0]!)).toBe('claude');
+      expect(routedToSubscription({ claude: { ...all, enabled: false } }, 'acme/web', claudeRule, claudeRule.triggers[0]!)).toBeUndefined();
+    });
+
     it('leaves a Codex-only workflow unverified too while Claude\'s routing cannot be read: a legacy pinned route may take it (#200 review)', async () => {
       // A legacy pinned Claude route (no owner-chosen triggers) takes a matching label whatever the
       // workflow's keys, as dispatch does: a Codex-only workflow can be Claude's.

@@ -6,7 +6,7 @@ import { workflowIsPaused } from './stop.js';
 import { WorkflowPausedError } from './workflow-gate.js';
 import type { NativeMode } from '../native/store.js';
 import { randomBytes } from 'node:crypto';
-import { legacyNativeTriggers, sameNativeRepository, sameNativeTrigger, nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from '../native/route.js';
+import { claudeTakes, legacyNativeTriggers, sameNativeRepository, sameNativeTrigger, nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from '../native/route.js';
 import { hashToken, jobPaths } from '../broker/broker.js';
 import { NativeEnqueueRejectedError, type Job, type QuotaLimit, type Quotas, type Store } from '../store/store.js';
 import { decideDispatch, decidePullRequestDispatch, PULL_REQUEST_ACTIONS, pullRequestOfPayload } from '../tenants/dispatch.js';
@@ -483,7 +483,7 @@ export function createLauncher(deps: LaunchDeps) {
         // A failed read is retryable; a missing record is unknown, never evidence of API origin.
         // With Codex's routing unreadable, an unknown origin could be Codex's: fail, retryably.
         if (!originJob && codexFailure !== undefined) throw codexFailure;
-        if (!originJob && (mode?.triggers !== undefined || triggers.some((t) => sameNativeRepository(t, d)) || codexTriggers.some((t) => sameNativeRepository(t, d)))) {
+        if (!originJob && (mode?.all || mode?.triggers !== undefined || triggers.some((t) => sameNativeRepository(t, d)) || codexTriggers.some((t) => sameNativeRepository(t, d)))) {
           return skip('not_dispatched', { reason: 'native_workflow_unknown', message: 'No kept job identifies this pull request runtime' });
         }
         workerId = originJob?.native?.workerId ?? workerId;
@@ -525,7 +525,13 @@ export function createLauncher(deps: LaunchDeps) {
 
     // Pinned to the Codex worker while its routing could not be read: retry, never reroute.
     if (codexFailure !== undefined && parseManagedWorkerId(workerId)?.provider === 'codex') throw codexFailure;
-    const selected = isIssue && !req.retryRuntime && (mode?.triggers === undefined || decision.keys?.includes('ANTHROPIC_API_KEY')) && triggers.some((t) => sameNativeTrigger(t, decision));
+    // Claude's subscription for every Claude workflow (`all`) yields a trigger the owner put on the
+    // ChatGPT plan, while Codex's routing is on. With Codex's routing unreadable, a workflow that
+    // needs both keys may be one: it fails retryably rather than take a route it may not have.
+    const issueWork = isIssue && !req.retryRuntime;
+    if (issueWork && mode?.all && codexFailure !== undefined && decision.keys?.includes('ANTHROPIC_API_KEY') && decision.keys.includes('CODEX_API_KEY')) throw codexFailure;
+    const codexHeld = issueWork && mode?.all && codexBinding && codexTriggers.length > 0 && (codexMode?.enabled ?? await codexBinding.enabled?.() ?? false) ? codexTriggers : [];
+    const selected = issueWork && claudeTakes(mode, binding ? legacyNativeTriggers(binding.route) : [], decision, decision.keys, codexHeld);
     const candidate = binding && (selected || workerId === binding.route.workerId) ? binding : undefined;
     const claudeNative = candidate && (mode?.enabled ?? await candidate.enabled?.() ?? true) ? candidate : undefined;
     // Codex's routing unreadable, for an issue Claude does not take whose workflow needs Codex's

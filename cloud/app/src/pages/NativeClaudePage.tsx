@@ -20,6 +20,7 @@ import {
   type ClaudeWaitingRequest,
   type NativeClaudeTrigger,
   type NativeClaudeView,
+  type NativeRouting,
 } from '../api/client';
 import { claudeLoginFrame } from './claudeLoginFrame';
 import { codexLoginFrame } from './codexLoginFrame';
@@ -65,7 +66,11 @@ interface Provider {
   apiKeyText: string;
   subscription: string;
   subscriptionText: string;
+  /** Claude's page: the text for every Claude workflow on the subscription (the default). */
+  subscriptionAllText?: string;
   confirm: string;
+  confirmAll?: string;
+  subtitle: string;
   publish: string;
   unavailable: string;
 }
@@ -88,8 +93,12 @@ const CLAUDE: Provider = {
   apiKeyText: 'Keep using the API key saved under Agent keys. Existing Cloud jobs work as before.',
   subscription: 'Claude Code subscription',
   subscriptionText:
-    'Run the official Claude CLI signed into your subscription on a dedicated worker. Choose published workflow triggers below. Other workflows keep their existing execution mode.',
+    'Run the official Claude CLI signed into your subscription on a dedicated worker. Only the workflow triggers you pick below use it. Other workflows keep their existing execution mode.',
+  subscriptionAllText:
+    'Run the official Claude CLI signed into your subscription on a dedicated worker. Every workflow that runs Claude uses it, including ones you publish later, unless you keep it on the API key below.',
   confirm: 'Use your Claude subscription for the selected workflows? Other workflows keep their existing billing.',
+  confirmAll: 'Use your Claude subscription for every Claude workflow? Workflows you keep on the API key below keep their existing billing.',
+  subtitle: 'Connect your subscription once, and every Claude workflow uses it.',
   publish: 'Publish a workflow that uses Claude in',
   unavailable:
     'Claude subscription is unavailable in this deployment. An Updraft operator needs to enable the worker image before you can select triggers.',
@@ -116,6 +125,7 @@ const CODEX: Provider = {
   subscriptionText:
     'Run the official Codex CLI signed in with your ChatGPT account on a dedicated worker. Updraft never sees your ChatGPT sign-in. Choose published workflow triggers below. Other workflows keep their existing execution mode.',
   confirm: 'Use your ChatGPT plan for Codex in the selected workflows? Other workflows keep their existing billing.',
+  subtitle: 'Connect your subscription, then choose which workflows use it.',
   publish: 'Publish a workflow that uses Codex in',
   unavailable:
     'Codex with ChatGPT is unavailable in this deployment. An Updraft operator needs to enable the subscription worker image before you can select triggers.',
@@ -140,7 +150,8 @@ export function NativeCodexPage({ api = defaultApi }: { api?: CodexApi }) {
   const { id } = useParams();
   const calls = useMemo<SubscriptionApi>(() => ({
     view: (...a) => api.nativeCodex(...a),
-    setMode: (...a) => api.setNativeCodexMode(...a),
+    // Codex's routing is always a list of triggers.
+    setMode: (installationId, enabled, routing) => api.setNativeCodexMode(installationId, enabled, Array.isArray(routing) ? routing : undefined),
     login: (...a) => api.nativeCodexLogin(...a),
     waiting: (...a) => api.nativeCodexWaiting(...a),
     start: (...a) => api.nativeCodexStart(...a),
@@ -169,7 +180,8 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
   const [frameHeight, setFrameHeight] = useState(416);
   const revision = useRef(0);
   const [busy, setBusy] = useState(false);
-  const [draft, setDraft] = useState<NativeClaudeTrigger[] | null>(null);
+  // Unsaved routing: every Claude workflow less `list` (`all`), or only `list`.
+  const [draft, setDraft] = useState<{ all: boolean; list: NativeClaudeTrigger[] } | null>(null);
   const frame = useRef<HTMLIFrameElement>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const restoreFocus = useRef(false);
@@ -396,12 +408,12 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
       if (version === revision.current) mutationPending.current = false;
     }
   }
-  async function choose(enabled: boolean, triggers?: NativeClaudeTrigger[]) {
+  async function choose(enabled: boolean, routing?: NativeRouting) {
     revision.current++;
     setBusy(true);
     setError(undefined);
     try {
-      setView(await api.setMode(installationId, enabled, triggers));
+      setView(await api.setMode(installationId, enabled, routing));
       setDraft(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save routing.');
@@ -418,9 +430,14 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
     view.worker.status === 'connected' &&
     phase === 'idle';
   const upgradeBusy = view?.upgrade ? (view.upgradeBlocked ?? Boolean(view.worker?.busy)) : Boolean(view?.worker?.busy);
-  const selection = draft ?? view?.triggers ?? [];
+  // Claude's page defaults to every Claude workflow: a saved list (an earlier choice) is kept as it is.
+  const everyWorkflow = t.id === 'claude' && (view?.all === true || (view?.triggers ?? []).length === 0);
+  const routing = draft ?? (everyWorkflow ? { all: true, list: view?.excluded ?? [] } : { all: false, list: view?.triggers ?? [] });
+  const selection = routing.list;
+  const routingToSave = (): NativeRouting => (routing.all ? { all: true, excluded: routing.list } : routing.list);
   const available = new Map((view?.availableTriggers ?? []).map((t) => [triggerKey(t), t]));
-  const options = new Map([...(view?.triggers ?? []).map((t) => [triggerKey(t), t] as const), ...available]);
+  // Saved entries no longer published stay listed, so they can be cleared.
+  const options = new Map([...((routing.all ? view?.excluded : view?.triggers) ?? []).map((t) => [triggerKey(t), t] as const), ...available]);
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
       {phase === 'idle' && t.id === 'claude' && <ClaudeNavigation />}
@@ -435,7 +452,7 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
             {t.title}
           </h1>
           <p className="mt-2 text-sm text-muted-foreground">
-            Connect your subscription, then choose which workflows use it.
+            {t.subtitle}
           </p>
         </header>
       )}
@@ -470,7 +487,7 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                     {(view.connectionPolicy?.idleSeconds ?? 28800) >= 3600
                       ? `${(view.connectionPolicy?.idleSeconds ?? 28800) / 3600} hours`
                       : `${(view.connectionPolicy?.idleSeconds ?? 28800) / 60} minutes`}{' '}
-                    idle. Your API key stays saved. Enable subscription routing separately below.
+                    idle. Your API key stays saved. Choose the subscription under Execution mode below.
                   </p>
                   {view.connectionPolicy && (
                     <p className="text-sm text-muted-foreground">
@@ -639,7 +656,9 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                         <strong>{t.subscription}</strong>
                         {view.enabled && <StatusBadge tone="success">Selected</StatusBadge>}
                       </div>
-                      <p className="my-2 text-sm text-muted-foreground">{t.subscriptionText}</p>
+                      <p className="my-2 text-sm text-muted-foreground">
+                        {routing.all && t.subscriptionAllText ? t.subscriptionAllText : t.subscriptionText}
+                      </p>
                       <Button
                         type="button"
                         disabled={
@@ -648,14 +667,12 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                           view.enabled ||
                           !view.configured ||
                           (!view.managed && !ready) ||
-                          (view.triggers !== undefined && selection.length === 0) ||
+                          (!routing.all && view.triggers !== undefined && selection.length === 0) ||
                           Boolean(view.worker?.busy)
                         }
                         onClick={() => {
-                          if (
-                            window.confirm(t.confirm)
-                          )
-                            void choose(true, draft ?? undefined);
+                          if (window.confirm(routing.all && t.confirmAll ? t.confirmAll : t.confirm))
+                            void choose(true, draft || routing.all ? routingToSave() : undefined);
                         }}
                       >
                         Use subscription
@@ -667,12 +684,42 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
               {view.configured && view.availableTriggers !== undefined && (
                 <Card>
                   <CardHeader>
-                    <CardTitle>Workflow triggers</CardTitle>
+                    <CardTitle>{t.id === 'claude' ? 'Workflows on your subscription' : 'Workflow triggers'}</CardTitle>
                   </CardHeader>
                   <CardBody className="flex flex-col gap-3">
+                    {t.id === 'claude' && (
+                      <fieldset className="flex flex-col gap-2" aria-label="Which Claude workflows use the subscription">
+                        <label className="flex items-baseline gap-2 text-sm">
+                          <input
+                            type="radio"
+                            name="claude-routing"
+                            checked={routing.all}
+                            disabled={!view.owner || busy || Boolean(view.worker?.busy)}
+                            onChange={() => setDraft({ all: true, list: view.excluded ?? [] })}
+                          />
+                          <span>
+                            <strong>Every Claude workflow</strong> (recommended): new repositories and labels use it as
+                            soon as you publish them.
+                          </span>
+                        </label>
+                        <label className="flex items-baseline gap-2 text-sm">
+                          <input
+                            type="radio"
+                            name="claude-routing"
+                            checked={!routing.all}
+                            disabled={!view.owner || busy || Boolean(view.worker?.busy)}
+                            onChange={() => setDraft({ all: false, list: view.all ? [] : view.triggers ?? [] })}
+                          />
+                          <span>
+                            <strong>Only the ones I pick</strong>: anything else stays on the API key.
+                          </span>
+                        </label>
+                      </fieldset>
+                    )}
                     <p className="text-sm text-muted-foreground">
-                      Select the repository and label combinations that use this worker. Existing subscription pull
-                      requests keep their execution mode.
+                      {routing.all
+                        ? 'Clear a workflow to keep it on the API key. Existing subscription pull requests keep their execution mode.'
+                        : 'Select the repository and label combinations that use this worker. Existing subscription pull requests keep their execution mode.'}
                     </p>
                     {options.size === 0 && (
                       <p className="text-sm">
@@ -684,21 +731,23 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                       </p>
                     )}
                     {[...options].map(([key, trigger]) => {
-                      const checked = selection.some((item) => triggerKey(item) === key);
+                      // Checked: this workflow uses the subscription. With every workflow chosen, `list` is the exceptions.
+                      const listed = selection.some((item) => triggerKey(item) === key);
+                      const checked = routing.all ? !listed : listed;
                       return (
                         <label key={key} className="flex items-baseline gap-2 text-sm">
                           <input
                             type="checkbox"
                             checked={checked}
                             disabled={
-                              !view.owner || busy || Boolean(view.worker?.busy) || (!available.has(key) && !checked)
+                              !view.owner || busy || Boolean(view.worker?.busy) || (!available.has(key) && !listed)
                             }
                             onChange={(event) => {
-                              setDraft(
-                                event.target.checked
-                                  ? [...selection, trigger]
-                                  : selection.filter((item) => triggerKey(item) !== key),
-                              );
+                              const add = routing.all ? !event.target.checked : event.target.checked;
+                              setDraft({
+                                all: routing.all,
+                                list: add ? [...selection, trigger] : selection.filter((item) => triggerKey(item) !== key),
+                              });
                             }}
                           />
                           <span>
@@ -717,11 +766,11 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                           busy ||
                           !draft ||
                           Boolean(view.worker?.busy) ||
-                          (view.enabled && ((!view.managed && !ready) || selection.length === 0))
+                          (view.enabled && ((!view.managed && !ready) || (!routing.all && selection.length === 0)))
                         }
-                        onClick={() => void choose(view.enabled, selection)}
+                        onClick={() => void choose(view.enabled, routingToSave())}
                       >
-                        Save workflow triggers
+                        {t.id === 'claude' ? 'Save' : 'Save workflow triggers'}
                       </Button>
                     </div>
                   </CardBody>

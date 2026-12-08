@@ -117,6 +117,43 @@ describe('Claude subscription mode in the installation app', () => {
     configContext.mockResolvedValue({});
   });
 
+  it('makes choosing the subscription the whole setup: every Claude workflow, less those kept on the API key', async () => {
+    const { repository, repositoryId, labels, ...binding } = route;
+    const trigger = { repository: repository!, repositoryId: repositoryId!, label: labels![0]! };
+    const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
+    member.mockResolvedValue({ tenant });
+    configContext.mockResolvedValue({ tenant, repositories: [{ id: repositoryId }] });
+    const getConfigVersion = vi.fn().mockResolvedValue({ dispatch: { repositories: {
+      [repository!]: { id: repositoryId, keys: ['ANTHROPIC_API_KEY'], triggers: [{ label: trigger.label }] },
+    } } });
+    let stored: Awaited<ReturnType<NativeModeStore['snapshot']>> = { enabled: false, revision: 0 };
+    const modeStore: NativeModeStore = {
+      ...mode,
+      snapshot: async () => stored,
+      setEnabled: async (_, __, next, expected) => {
+        stored = { enabled: next, revision: expected.revision + 1, ...(expected.all ? { all: true, excluded: expected.excluded ?? [] } : expected.triggers ? { triggers: expected.triggers } : {}) };
+        return true;
+      },
+    };
+    const service = createNativeSettingsService({ github, route: binding, mode: modeStore, workers, store: { getConfigVersion }, now: () => now });
+    // Nothing picked, no legacy labels: enabling takes every Claude workflow instead of refusing.
+    expect(await service.update(caller, 55, true)).toMatchObject({ enabled: true, all: true, excluded: [] });
+    // Turning it off and on again keeps the choice.
+    await service.update(caller, 55, false);
+    expect(await service.update(caller, 55, true)).toMatchObject({ enabled: true, all: true });
+    expect(await service.update(caller, 55, true, undefined, { excluded: [trigger, { ...trigger, label: trigger.label.toUpperCase() }] }))
+      .toMatchObject({ all: true, excluded: [trigger] });
+    await expect(service.update(caller, 55, true, undefined, { excluded: [{ ...trigger, repositoryId: 10 }] })).rejects.toThrow('reachable repositories');
+    await expect(service.update(caller, 55, true, [trigger], { excluded: [] })).rejects.toThrow('not both');
+    // A list of picked triggers is still a choice of its own, and replaces every workflow.
+    expect(await service.update(caller, 55, true, [trigger])).toMatchObject({ all: false, triggers: [trigger] });
+    expect(stored).not.toHaveProperty('excluded');
+    const codex = createNativeSettingsService({ github, route: binding, mode: modeStore, workers, now: () => now, provider: 'codex' });
+    await expect(codex.update(caller, 55, true, undefined, { excluded: [] })).rejects.toThrow('triggers you choose');
+    member.mockResolvedValue(undefined);
+    configContext.mockResolvedValue({});
+  });
+
   it('offers a Codex page only Codex workflow triggers, never one Claude\'s subscription holds (#125)', async () => {
     const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
     const codexRoute: NativeRoute = { installationId: 55, workerId: 'managed-codex-55', microvmId: 'mvm-codex', imageVersion: '4', generation: 'g',

@@ -287,8 +287,9 @@ profiles on the native runtime, and leaves every other agent on its sandbox and 
 label) whose workflows use Codex, exactly as the Claude page does for Claude. A delivery is routed
 once, to one place:
 
-1. Claude's subscription is decided first, exactly as before (a trigger the Claude page chose, for a
-   workflow that needs `ANTHROPIC_API_KEY`).
+1. Claude's subscription is decided first, for a workflow that needs `ANTHROPIC_API_KEY`: on a
+   trigger the Claude page chose or, with **Every Claude workflow** chosen there (the default), on any
+   trigger except those kept on the API key and those this page chose while Codex routing is on.
 2. Only if Claude's does not take it: Codex's, for a workflow that needs `CODEX_API_KEY` on a trigger
    the ChatGPT page chose, with Codex routing on.
 3. Otherwise the API-key path, as before.

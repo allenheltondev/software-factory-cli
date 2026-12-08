@@ -190,6 +190,14 @@ export interface NativeClaudeTrigger {
 }
 
 /** Extra package registries for subscription jobs (#157). The server checks every host. */
+/**
+ * Which workflows a subscription takes: a list of triggers, or (Claude's only) every Claude
+ * workflow less those kept on the API key.
+ */
+export type NativeRouting = NativeClaudeTrigger[] | { all: true; excluded: NativeClaudeTrigger[] };
+const routingBody = (routing?: NativeRouting) =>
+  routing === undefined ? {} : Array.isArray(routing) ? { triggers: routing } : { all: true, excluded: routing.excluded };
+
 export interface PackageRegistriesView {
   hosts: string[];
   /** The public registries every job reaches. */
@@ -248,6 +256,9 @@ export interface NativeClaudeView {
   browserLogin?: boolean;
   triggers?: NativeClaudeTrigger[];
   availableTriggers?: NativeClaudeTrigger[];
+  /** Claude's page: every Claude workflow uses the subscription, less `excluded`. Absent on Codex's. */
+  all?: boolean;
+  excluded?: NativeClaudeTrigger[];
   configured: boolean;
   enabled: boolean;
   repository?: string;
@@ -1005,8 +1016,8 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
     nativeClaudeLogin: (installationId: number, signal?: AbortSignal) =>
       request<NativeClaudeLoginGrant>(`/installations/${installationId}/claude-subscription/login`, { method: 'POST', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) }),
     nativeClaude: (installationId: number, signal?: AbortSignal) => request<NativeClaudeView>('/installations/' + installationId + '/claude-subscription', { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) }),
-    setNativeClaudeMode: (installationId: number, enabled: boolean, triggers?: NativeClaudeTrigger[]) =>
-      request<NativeClaudeView>('/installations/' + installationId + '/claude-subscription', { method: 'PUT', body: JSON.stringify({ enabled, triggers }) }),
+    setNativeClaudeMode: (installationId: number, enabled: boolean, routing?: NativeRouting) =>
+      request<NativeClaudeView>('/installations/' + installationId + '/claude-subscription', { method: 'PUT', body: JSON.stringify({ enabled, ...routingBody(routing) }) }),
     // Codex on a ChatGPT plan (#125): the same calls under codex-subscription. The view carries
     // only sanitized status; the sign-in grant opens the worker's device-code frame directly.
     nativeCodexWaiting: (installationId: number, id: string, signal?: AbortSignal) =>

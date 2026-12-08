@@ -131,6 +131,8 @@ export function createNativeSettingsService(d: {
       managed: Boolean(d.managed && r !== d.route),
       browserLogin: Boolean(r === d.route ? d.loginGrant : d.managed) && membership?.summary?.role === 'owner' && membership?.tenant?.status === 'active',
       triggers: mode.triggers ?? legacyNativeTriggers(r),
+      // Claude's page: every Claude workflow uses the subscription, less these (route.ts, claudeTakes).
+      ...(provider === 'claude' ? { all: mode.all === true, excluded: mode.excluded ?? [] } : {}),
       availableTriggers: available,
       repository: r.repository,
       labels: r.labels,
@@ -235,7 +237,14 @@ export function createNativeSettingsService(d: {
       }
       return view(caller, installationId);
     },
-    async update(caller: Caller, installationId: number, enabled: boolean, selection?: NativeTrigger[]) {
+    /**
+     * `selection`: only these triggers. `everyWorkflow` (Claude only): every Claude workflow, less
+     * its `excluded`. Neither: the stored routing; a first Claude enable with nothing chosen yet is
+     * every Claude workflow, so choosing the subscription is the whole setup.
+     */
+    async update(caller: Caller, installationId: number, enabled: boolean, selection?: NativeTrigger[], everyWorkflow?: { excluded: NativeTrigger[] }) {
+      if (everyWorkflow && selection) throw new FlowError('invalid_settings', 409, 'Choose either every workflow or a list of triggers, not both');
+      if (everyWorkflow && provider !== 'claude') throw new FlowError('invalid_settings', 409, `${name} subscription routing uses the triggers you choose`);
       const context = await d.github.configContext(caller, installationId);
       const r = await route(installationId);
       if (!r || r.installationId !== installationId) {
@@ -243,29 +252,37 @@ export function createNativeSettingsService(d: {
       }
       // Read the dispatch revision first: any enqueue after this invalidates the commit.
       const mode = await d.mode.snapshot(r.installationId, r.workerId);
-      const triggers = selection?.filter((item, index) =>
-        selection.findIndex((trigger) => sameNativeTrigger(trigger, item)) === index) ?? mode.triggers;
-      if (selection) {
+      const unique = (list: NativeTrigger[]) => list.filter((item, index) => list.findIndex((trigger) => sameNativeTrigger(trigger, item)) === index);
+      const firstChoice = provider === 'claude' && enabled && !selection && !everyWorkflow && !mode.all && mode.triggers === undefined && legacyNativeTriggers(r).length === 0;
+      const all = everyWorkflow ? true : selection ? false : mode.all === true || firstChoice;
+      const triggers = all ? undefined : selection ? unique(selection) : mode.triggers;
+      const excluded = everyWorkflow ? unique(everyWorkflow.excluded) : mode.excluded ?? [];
+      if (selection || everyWorkflow) {
         const available = await offeredTriggers(context.tenant);
         const reachable = new Set(context.repositories.map((repo) => repo.id));
-        if (selection.some((item) => !reachable.has(item.repositoryId) || !available.some((trigger) => sameNativeTrigger(trigger, item)))) {
+        const offered = (item: NativeTrigger) => reachable.has(item.repositoryId) && available.some((trigger) => sameNativeTrigger(trigger, item));
+        if (selection?.some((item) => !offered(item))) {
           throw new FlowError('invalid_settings', 409, 'Choose triggers from reachable repositories in the active configuration');
         }
+        // An exclusion already saved may name a trigger since unpublished: it is kept, never refused.
+        if (everyWorkflow?.excluded.some((item) => !offered(item) && !(mode.excluded ?? []).some((kept) => sameNativeTrigger(kept, item)))) {
+          throw new FlowError('invalid_settings', 409, 'Keep on the API key only triggers from reachable repositories in the active configuration');
+        }
       }
-      if (enabled && (triggers ?? legacyNativeTriggers(r)).length === 0) {
+      if (enabled && !all && (triggers ?? legacyNativeTriggers(r)).length === 0) {
         throw new FlowError('invalid_settings', 409, 'Choose at least one published workflow trigger for subscription jobs');
       }
       const worker = await d.workers.get(r.installationId, r.workerId);
       if (worker?.active || worker?.settling) {
         throw new FlowError('invalid_settings', 409, 'Wait for the current subscription job to finish before changing authentication mode');
       }
-      if ((!enabled || selection !== undefined) && (await d.workers.queued(r.installationId, r.workerId)).length > 0) {
+      if ((!enabled || selection !== undefined || everyWorkflow !== undefined) && (await d.workers.queued(r.installationId, r.workerId)).length > 0) {
         throw new FlowError('invalid_settings', 409, 'Wait for queued subscription jobs to finish or expire before changing routing');
       }
       if (enabled && r === d.route && (!worker || worker.fenced || worker.auth !== 'connected' || now() - worker.heartbeatAt > 60_000)) {
         throw new FlowError('invalid_settings', 409, `Sign in directly to ${name} on the worker and ensure it is connected before enabling subscription jobs`);
       }
-      if (!await d.mode.setEnabled(r.installationId, r.workerId, enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(triggers ? { triggers } : {}) })) {
+      if (!await d.mode.setEnabled(r.installationId, r.workerId, enabled, { revision: mode.revision, workerVersion: worker?.version ?? null, routingVersion: mode.routingVersion, ...(all ? { all: true, excluded } : triggers ? { triggers } : {}) })) {
         throw new FlowError('invalid_settings', 409, 'Worker or queued jobs changed; refresh the status and try again');
       }
       return view(caller, installationId);

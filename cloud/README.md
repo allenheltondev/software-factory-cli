@@ -214,7 +214,7 @@ Both workflows call `.github/workflows/cloud-deploy-env.yaml`, which runs these 
 4. `scripts/smoke.mjs` against the deployed URL.
 5. Build and smoke-test the worker images in AWS. The Claude subscription image uses a separate
    release job. CloudFormation deploys the verified version in Staging and in Production
-   when an operator enables the pilot. Each installation selects its own subscription triggers. See the
+   when an operator enables the pilot. Each installation chooses its own subscription routing: every Claude workflow by default, with any kept on the API key. See the
    [Claude subscription release and acceptance criteria](../deploy/aws-microvm/native-worker/CLOUD.md).
    The same image also runs Codex on a ChatGPT plan ([docs/codex-subscription.md](../docs/codex-subscription.md)):
    after the Claude smoke passes, the job also runs a Codex session smoke and records Codex for that

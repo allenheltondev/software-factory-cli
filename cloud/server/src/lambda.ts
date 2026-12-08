@@ -67,6 +67,8 @@ const claudeTriggers = async (id: number) => {
   const pinned = nativeRoute(process.env.NATIVE_WORKER_ROUTE);
   const workerId = pinned?.installationId === id ? pinned.workerId : managedWorkerId(id);
   const mode = await createNativeModeStore(tableName).snapshot(id, workerId);
+  // Every Claude workflow (`all`) yields to the ChatGPT plan's triggers, so it holds none of them.
+  if (mode.all) return [];
   return mode.triggers ?? (pinned?.installationId === id ? legacyNativeTriggers(pinned) : []);
 };
 const store = tableName ? createDynamoStore(tableName) : undefined;
