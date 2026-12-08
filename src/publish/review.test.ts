@@ -1350,8 +1350,11 @@ describe('verified threads end resolved (#190)', () => {
     // The next polls inside the wait read nothing and say nothing more.
     s.gh.calls.length = 0;
     s.tick(60_000);
-    expect(await resolveVerifiedThreadsAll(deps)).toEqual([{ repoId: REPO_ID, prNumber: PR, resolved: [], left: [] }]);
+    expect(await resolveVerifiedThreadsAll(deps)).toEqual([]);
     expect(s.gh.calls).toEqual([]);
+    // The wait is in the database: a fresh run (no memory of the earlier polls) keeps to it.
+    expect(getFinding(s.db, REPO_ID, PR, f1.key)).toMatchObject({ resolveMisses: 1 });
+    expect(await resolveVerifiedThreadsAll({ ...deps })).toEqual([]);
     expect(log.lines).toHaveLength(1);
     // After it, tried again, with a longer wait while still missing.
     s.tick(5 * 60_000);
@@ -1372,6 +1375,9 @@ describe('verified threads end resolved (#190)', () => {
     for (const n of [2, 3]) s.db.prepare(`INSERT INTO review_findings (${cols.join(', ')}) SELECT ${picked} FROM review_findings WHERE repo_id = ? AND pr_number = ? AND finding_key = ?`).run(...cols.flatMap((c) => (c === 'finding_key' || c === 'thread_key' ? [`x${n}`] : [])), REPO_ID, PR, f1.key);
     expect(verifiedUnresolvedThreads(s.db, REPO_ID)).toHaveLength(3);
     expect(verifiedUnresolvedThreads(s.db, REPO_ID, 200, 2).map((f) => f.key)).toEqual([f1.key, `x2${f1.key}`]);
+    // Threads waiting out a backoff do not count against the per-pull-request cap.
+    s.db.prepare('UPDATE review_findings SET resolve_retry_at = ? WHERE finding_key IN (?, ?)').run('2999-01-01T00:00:00.000Z', f1.key, `x2${f1.key}`);
+    expect(verifiedUnresolvedThreads(s.db, REPO_ID, 200, 2).map((f) => f.key)).toEqual([`x3${f1.key}`]);
   });
 
   it('resolves through the real GitHub client, which names the App without "[bot]" in GraphQL', async () => {

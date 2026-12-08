@@ -507,3 +507,16 @@ describe('migration v23', () => {
     db.close();
   });
 });
+
+describe('migration v24', () => {
+  it('adds the resolve backoff columns to review_findings, and a second run changes nothing', () => {
+    const db = openDatabase(':memory:', { migrateTo: 23 });
+    const cols = () => (db.prepare('PRAGMA table_info(review_findings)').all() as { name: string }[]).map((c) => c.name);
+    expect(cols()).not.toContain('resolve_retry_at');
+    migrate(db, 24);
+    expect(cols()).toEqual(expect.arrayContaining(['resolve_misses', 'resolve_retry_at']));
+    db.exec('PRAGMA user_version = 23');
+    migrate(db, 24);
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 24 });
+  });
+});
