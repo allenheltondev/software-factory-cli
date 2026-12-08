@@ -492,6 +492,52 @@ describe('the code-and-review cycle, end to end', { timeout: 180_000 }, () => {
     expect(gh.pullBody).toContain('Merging is up to a person.');
   });
 
+  it.each([['quiet'], ['verbose']] as const)(
+    '#207 (%s): a blocker the coding agent leaves alone (no commits) ends with the loop waiting for a person: one please-act reply, no further jobs, no merge',
+    async (notifications) => {
+      const s = setup({ repo: { notifications }, reviewerArgs: ['--mode', 'review', '--blocker'], coderArgs: ['--mode', 'success', '--defer'] });
+      const { db, gh, f, prBranch } = s;
+      const worker = start(s, {}, notifications === 'quiet');
+      const status = () => gh.comments.find((c) => c.issue === ISSUE)?.body ?? '';
+      const onPr = () => gh.comments.filter((c) => c.issue === PR);
+      try {
+        await vi.waitFor(() => expect(onPr().some((c) => c.body.includes('**Updraft needs a person here.**'))).toBe(true), { timeout: 150_000, interval: 100 });
+        if (notifications === 'quiet') await vi.waitFor(() => expect(status()).toContain('**Updraft · Waiting for a person**'), { timeout: 10_000, interval: 50 });
+        // Long enough for several polls: nothing more may happen.
+        await new Promise((r) => setTimeout(r, 2_500));
+      } finally {
+        await worker.stop();
+      }
+
+      const jobs = jobsOf(db);
+      expect(jobs.map((j) => [j.envelope.type, j.status])).toEqual([
+        ['issue.labeled', 'succeeded'],
+        ['pull_request.review', 'succeeded'],
+        ['pull_request.changes_requested', 'succeeded'],
+      ]);
+      const head = remoteHead(f, prBranch);
+      expect(reviewOf(jobs[1]!)!.headSha).toBe(head);
+      expect(revisionOf(jobs[2]!)).toMatchObject({ trigger: 'updraft_review', reviewedSha: head, findings: [expect.objectContaining({ severity: 'blocker', title: 'Hosted half is missing' })] });
+      expect(gh.merges).toEqual([]);
+      expect(gh.calls).not.toContain('mergePullRequest');
+
+      // One comment on the pull request: the revision's reply, which says a person must act and how.
+      expect(onPr()).toHaveLength(1);
+      const reply = onPr()[0]!.body;
+      expect(reply).toContain('made no commits, so nothing was pushed and the blocking finding is still open. Updraft will not try again by itself.');
+      expect(reply).toContain('- Blocker · Hosted half is missing: deferred: Out of scope: it needs its own issue.');
+      expect(reply).toContain('Push a fix to this branch');
+
+      if (notifications === 'quiet') {
+        expect(gh.comments.filter((c) => c.issue === ISSUE)).toHaveLength(1);
+        expect(parseStatusMarker(status())).toMatchObject({ stage: 60, pr: PR });
+        expect(status()).toContain(`The coding agent did not change anything for the blocking finding on \`${head.slice(0, 7)}\` of PR #${PR}, so a person needs to act`);
+      }
+      // `updraft status` (and Updraft Cloud's workflow, from run-event's loop stage) shows it waiting for a person.
+      expect(prStage(db, getLoopPr(db, REPO_ID, PR)!, 3)).toMatchObject({ stage: 'needs-human', detail: expect.stringContaining('the agent made no commits') });
+    },
+  );
+
   it('with autoMerge off, stops at a PR that is ready for review and merges nothing', async () => {
     const s = setup({ repo: { autoMerge: undefined }, reviewerArgs: ['--mode', 'review', '--verdict', 'ready-to-merge'] });
     const { db, gh } = s;
