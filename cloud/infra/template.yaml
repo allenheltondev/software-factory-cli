@@ -942,7 +942,7 @@ Resources:
               Action: secretsmanager:DeleteSecret
               Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:updraft/tenants/*
             # ListSecrets does not support resource-level permissions; enumerate only the
-            # target tenant's named routine-trigger prefix in cleanup-lambda.ts.
+            # target tenant's routine-trigger and agent-key prefixes in cleanup-lambda.ts.
             - Effect: Allow
               Action: secretsmanager:ListSecrets
               Resource: '*'

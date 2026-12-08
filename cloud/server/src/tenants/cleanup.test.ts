@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createMemoryStore, type Tenant } from '../store/store.js';
-import { agentKeySecretName } from './agent-keys.js';
+import { agentKeySecretName, agentKeySecretPrefix } from './agent-keys.js';
 import { runCleanup, tenantPrefix } from './cleanup.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -35,6 +35,7 @@ async function setup() {
       for (const k of keys) objects.delete(k);
     },
     secrets: { remove: async (name: string) => void secrets.delete(name) },
+    agentKeySecretNames: async (id: number) => [...secrets].filter((n) => n.startsWith(agentKeySecretPrefix(id))),
     now: () => NOW,
     log: () => {},
   };
@@ -55,6 +56,15 @@ describe('runCleanup', () => {
     expect(secrets.has(agentKeySecretName(66, 'ANTHROPIC_API_KEY'))).toBe(true);
     // Done: nothing left to do for 55.
     expect(await store.listDueCleanups(NOW)).toEqual([]);
+  });
+
+  it('deletes every saved value of every key, including one no row names', async () => {
+    const { store, secrets, deps } = await setup();
+    for (const n of [agentKeySecretName(55, 'ANTHROPIC_API_KEY', 'c-live'), agentKeySecretName(55, 'ANTHROPIC_API_KEY', 'c-orphan'), agentKeySecretName(55, 'CODEX_API_KEY', 'c-1'), agentKeySecretName(66, 'CODEX_API_KEY', 'c-1')]) secrets.add(n);
+    await store.markUninstalled(55, NOW - DAY);
+    await runCleanup(deps);
+    expect([...secrets].filter((n) => n.startsWith(agentKeySecretPrefix(55)))).toEqual([]);
+    expect(secrets.has(agentKeySecretName(66, 'CODEX_API_KEY', 'c-1'))).toBe(true);
   });
 
   it('keeps the entry when a deletion fails, so the next run finishes it', async () => {

@@ -2012,7 +2012,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       }
     },
 
-    async putAgentKeyMeta(id, meta: AgentKeyMeta) {
+    async putAgentKeyMeta(id, meta: AgentKeyMeta, expected?: AgentKeyMeta | null) {
       // With the uninstall check in the same transaction: no key row is written after the sweep.
       try {
         await client.send(
@@ -2026,15 +2026,21 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                   ExpressionAttributeValues: { ':uninstalled': 'uninstalled' },
                 },
               },
-              { Put: { TableName: T, Item: { pk: `TENANT#${id}`, sk: `KEY#${meta.name}`, ...meta } } },
+              { Put: { TableName: T, Item: { pk: `TENANT#${id}`, sk: `KEY#${meta.name}`, ...meta }, ...(expected !== undefined ? keyValueCondition(expected) : {}) } },
             ],
           }),
         );
         return 'stored';
       } catch (err) {
         if (err instanceof TransactionCanceledException && err.CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed') return 'uninstalled';
+        if (err instanceof TransactionCanceledException && err.CancellationReasons?.[1]?.Code === 'ConditionalCheckFailed') return 'conflict';
         throw err;
       }
+    },
+
+    async getAgentKeyMeta(id, name) {
+      const out = await client.send(new GetCommand({ TableName: T, Key: { pk: `TENANT#${id}`, sk: `KEY#${name}` }, ConsistentRead: true }));
+      return out.Item ? agentKeyMetaOf(out.Item) : null;
     },
 
     async listDueCleanups(now) {
@@ -2170,25 +2176,13 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         }),
       );
       return (out.Items ?? [])
-        .map((i) => ({
-          name: String(i.name),
-          updatedAt: String(i.updatedAt),
-          updatedBy: String(i.updatedBy),
-          ...(typeof i.lastUsedAt === 'string' ? { lastUsedAt: i.lastUsedAt, lastUsedOk: i.lastUsedOk === true } : {}),
-        }))
+        .map(agentKeyMetaOf)
         .sort((a, b) => a.name.localeCompare(b.name));
     },
 
-    async deleteAgentKeyMeta(id, name, updatedAt) {
+    async deleteAgentKeyMeta(id, name, expected) {
       try {
-        await client.send(
-          new DeleteCommand({
-            TableName: T,
-            Key: { pk: `TENANT#${id}`, sk: `KEY#${name}` },
-            ConditionExpression: 'attribute_exists(pk) AND updatedAt = :at',
-            ExpressionAttributeValues: { ':at': updatedAt },
-          }),
-        );
+        await client.send(new DeleteCommand({ TableName: T, Key: { pk: `TENANT#${id}`, sk: `KEY#${name}` }, ...keyValueCondition(expected) }));
         return 'deleted';
       } catch (err) {
         if (!(err instanceof ConditionalCheckFailedException)) throw err;
@@ -2228,4 +2222,21 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       return (out.Items ?? []).map((i) => ({ at: String(i.at), deliveryId: String(i.deliveryId), repository: String(i.repository), issue: Number(i.issue), reason: String(i.reason) }));
     },
   };
+}
+
+function agentKeyMetaOf(i: Record<string, unknown>): AgentKeyMeta {
+  return {
+    name: String(i.name),
+    updatedAt: String(i.updatedAt),
+    updatedBy: String(i.updatedBy),
+    ...(typeof i.credentialId === 'string' ? { credentialId: i.credentialId } : {}),
+    ...(typeof i.lastUsedAt === 'string' ? { lastUsedAt: i.lastUsedAt, lastUsedOk: i.lastUsedOk === true } : {}),
+  };
+}
+
+/** The condition that a key's row is still `expected` (store.ts sameKeyValue): `null`, no row. */
+function keyValueCondition(expected: AgentKeyMeta | null): { ConditionExpression: string; ExpressionAttributeValues?: Record<string, string> } {
+  if (!expected) return { ConditionExpression: 'attribute_not_exists(pk)' };
+  if (expected.credentialId !== undefined) return { ConditionExpression: 'credentialId = :credential', ExpressionAttributeValues: { ':credential': expected.credentialId } };
+  return { ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(credentialId) AND updatedAt = :at', ExpressionAttributeValues: { ':at': expected.updatedAt } };
 }

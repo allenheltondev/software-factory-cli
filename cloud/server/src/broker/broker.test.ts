@@ -123,6 +123,29 @@ describe('the job broker', () => {
       expect(await startedWith(['ANTHROPIC_API_KEY', 'CODEX_API_KEY'])).toEqual({ handed: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], secrets: [arn('ANTHROPIC_API_KEY-??????'), arn('CODEX_API_KEY-??????')] });
     });
 
+    it("each key's secret is the value its row names now, in the descriptor and the policy alike", async () => {
+      await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: 't1', updatedBy: 'pat', credentialId: 'c-1' });
+      // A key saved before values had their own secrets: its own name.
+      await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't0', updatedBy: 'pat' });
+      const keyed = { ...job, jobId: 'job_keys00002', deliveryId: 'd-keys2', agentKeys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'KIRO_API_KEY'] };
+      await store.putJob(keyed);
+      const r = await handle({ action: 'start', jobId: keyed.jobId, token });
+      if (!r.ok || !('descriptor' in r)) throw new Error('not started');
+      expect(r.descriptor.agentKeySecrets).toEqual({
+        ANTHROPIC_API_KEY: 'updraft/tenants/55/agent-keys/ANTHROPIC_API_KEY/c-1',
+        CODEX_API_KEY: 'updraft/tenants/55/agent-keys/CODEX_API_KEY',
+        // Not set: its own name, which the runner finds missing.
+        KIRO_API_KEY: 'updraft/tenants/55/agent-keys/KIRO_API_KEY',
+      });
+      const policy = JSON.parse(assumeRole.mock.calls.at(-1)![0].policy) as { Statement: { Action: string | string[]; Resource: string | string[] }[] };
+      const secrets = policy.Statement.filter((st) => st.Action === 'secretsmanager:GetSecretValue').flatMap((st) => (Array.isArray(st.Resource) ? st.Resource : [st.Resource]));
+      expect(secrets.sort()).toEqual([arn('ANTHROPIC_API_KEY/c-1-??????'), arn('CODEX_API_KEY-??????'), arn('KIRO_API_KEY-??????')]);
+      // Saved again: the next answer hands the new value.
+      await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: 't2', updatedBy: 'pat', credentialId: 'c-2' });
+      const again = await handle({ action: 'credentials', jobId: keyed.jobId, token });
+      expect(again.ok && 'descriptor' in again && again.descriptor.agentKeySecrets.ANTHROPIC_API_KEY).toBe('updraft/tenants/55/agent-keys/ANTHROPIC_API_KEY/c-2');
+    });
+
     it('a job whose workflow needs no key: none, and no secret at all', async () => {
       expect(await startedWith([])).toEqual({ handed: [], secrets: [] });
     });

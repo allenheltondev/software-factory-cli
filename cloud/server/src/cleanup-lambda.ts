@@ -9,6 +9,7 @@ import { createDynamoStore } from './store/dynamo.js';
 import { nativeAws } from './native/aws.js';
 import { reconcileSessions } from './native/reconcile-sessions.js';
 import { runCleanup } from './tenants/cleanup.js';
+import { agentKeySecretPrefix } from './tenants/agent-keys.js';
 import { expireResults } from './tenants/results-retention.js';
 
 /**
@@ -88,6 +89,21 @@ export async function handler(event?: { task?: unknown }): Promise<unknown> {
   return { ...report, results: results.deleted };
 }
 
+/**
+ * The names of every secret under a prefix of one tenant, all pages. ListSecrets, not the table's
+ * rows: their TTL may expire before the daily cleanup, and a value no row names is listed too.
+ */
+async function secretNamesUnder(prefix: string): Promise<string[]> {
+  const names: string[] = [];
+  let NextToken: string | undefined;
+  do {
+    const page = await secrets.send(new ListSecretsCommand({ Filters: [{ Key: 'name', Values: [prefix] }], NextToken }));
+    for (const secret of page.SecretList ?? []) if (secret.Name?.startsWith(prefix)) names.push(secret.Name);
+    NextToken = page.NextToken;
+  } while (NextToken);
+  return names;
+}
+
 async function cleanupTenants(): Promise<{ cleaned: number[]; failed: number }> {
   const report = await runCleanup({
     store,
@@ -105,19 +121,9 @@ async function cleanupTenants(): Promise<{ cleaned: number[]; failed: number }> 
       const out = await s3.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: keys.map((Key) => ({ Key })), Quiet: true } }));
       if (out.Errors?.length) throw new Error(`could not delete ${out.Errors.length} object(s), e.g. ${out.Errors[0]?.Key}: ${out.Errors[0]?.Code}`);
     },
-    // List secrets, not Dynamo routine metadata: its TTL may expire before daily cleanup.
-    // Keep paging until all tokens under this tenant have been found.
-    routineSecretNames: async (id) => {
-      const names: string[] = [];
-      const prefix = `updraft/tenants/${id}/routine-triggers/`;
-      let NextToken: string | undefined;
-      do {
-        const page = await secrets.send(new ListSecretsCommand({ Filters: [{ Key: 'name', Values: [prefix] }], NextToken }));
-        for (const secret of page.SecretList ?? []) if (secret.Name?.startsWith(prefix)) names.push(secret.Name);
-        NextToken = page.NextToken;
-      } while (NextToken);
-      return names;
-    },
+    // List secrets, not Dynamo metadata: its TTL may expire before daily cleanup.
+    routineSecretNames: (id) => secretNamesUnder(`updraft/tenants/${id}/routine-triggers/`),
+    agentKeySecretNames: (id) => secretNamesUnder(agentKeySecretPrefix(id)),
     secrets: {
       async remove(name) {
         try {

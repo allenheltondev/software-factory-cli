@@ -1,15 +1,19 @@
 import type { AgentKeyMeta, Store } from '../store/store.js';
 // Not from config.ts: that pulls in the CLI's whole validator, which nothing here needs.
 import { AGENT_KEY_ENV, SUPPORTED_AGENT_KEY_ENV } from './agents.js';
+import { randomUUID } from 'node:crypto';
 import type { KeyChecker } from './key-check.js';
 
 /**
- * A tenant's agent API keys (bring your own, #64). Each key is its own Secrets Manager secret,
- * `updraft/tenants/<installationId>/agent-keys/<NAME>`, whose value is the key itself. The job
- * broker (PR 3) reads a tenant's keys for that tenant's jobs only.
+ * A tenant's agent API keys (bring your own, #64). Each saved value is its own Secrets Manager
+ * secret, `updraft/tenants/<installationId>/agent-keys/<NAME>/<credentialId>`, whose value is the
+ * key itself, and the key's row (AgentKeyMeta) names the one in use. The job broker reads a
+ * tenant's keys for that tenant's jobs only, through the rows.
  *
- * One secret per key, not one JSON secret per tenant: writing a key never reads or rewrites
- * another, so two keys set at the same moment both survive.
+ * One secret per value, not one JSON secret per tenant, nor one per key: writing a key never reads
+ * or rewrites another, and a save or removal only ever deletes a value it retired itself (one no
+ * row names any more), so a save and a removal racing can never lose the value that won.
+ * A key saved before values had their own secrets lives at `<NAME>`, until it is saved again.
  *
  * Write-only: nothing here, or anywhere in the API, returns a value. What can be read is that a
  * key is set, when, and by whom (AgentKeyMeta in the table).
@@ -24,7 +28,15 @@ export const UNCHECKED_AGENT_KEYS: ReadonlySet<string> = new Set([SUPPORTED_AGEN
 export const ALL_AGENT_KEY_NAMES = Object.values(SUPPORTED_AGENT_KEY_ENV) as string[];
 /** Every key secret of a tenant starts with this (the uninstall cleanup deletes them by name). */
 export const agentKeySecretPrefix = (installationId: number) => `updraft/tenants/${installationId}/agent-keys/`;
-export const agentKeySecretName = (installationId: number, name: string) => `${agentKeySecretPrefix(installationId)}${name}`;
+/**
+ * Where one saved value of a key lives: `<prefix><NAME>/<credentialId>`, a new name for every save,
+ * so no write or delete of one value can touch another. Without a credential, the key's own name:
+ * a key saved before values had their own secrets, and the telemetry key.
+ */
+export const agentKeySecretName = (installationId: number, name: string, credentialId?: string) =>
+  `${agentKeySecretPrefix(installationId)}${name}${credentialId ? `/${credentialId}` : ''}`;
+/** The secret a key's row names (AgentKeyMeta.credentialId). */
+export const agentKeyMetaSecretName = (installationId: number, meta: Pick<AgentKeyMeta, 'name' | 'credentialId'>) => agentKeySecretName(installationId, meta.name, meta.credentialId);
 
 /** The Secrets Manager calls this needs, so tests need no AWS. */
 export interface SecretsPort {
@@ -46,7 +58,7 @@ const KEY_SHAPE: Record<string, RegExp> = {
 const PROVIDER: Record<string, string> = { ANTHROPIC_API_KEY: 'Anthropic', CODEX_API_KEY: 'OpenAI', KIRO_API_KEY: 'Kiro', MISTRAL_API_KEY: 'Mistral' };
 const providerOf = (name: string) => PROVIDER[name] ?? name;
 
-export type SetKeyResult = { ok: true; meta: AgentKeyMeta } | { ok: false; message: string };
+export type SetKeyResult = { ok: true; meta: AgentKeyMeta } | { ok: false; message: string; conflict?: true };
 
 export async function setAgentKey(
   input: { installationId: number; name: string; value: string; updatedBy: string },
@@ -69,30 +81,44 @@ export async function setAgentKey(
   // 'unchecked': the provider has no call to check a key with (Kiro). Saved on its shape; the
   // first job that uses it tells, and the key's "last used" says how that went.
 
-  const secretName = agentKeySecretName(installationId, name);
+  // The value goes to a secret of its own, which no row names yet; then the row is moved to it, only
+  // while it is still the row read here. Another save or a removal in between wins: this value is
+  // deleted again (no row ever named it) and the member is told. Only once the row names the new
+  // value is the one it replaced deleted, and no row names that one any more either.
+  const previous = await deps.store.getAgentKeyMeta(installationId, name);
+  const meta: AgentKeyMeta = { name, updatedAt: new Date((deps.now ?? Date.now)()).toISOString(), updatedBy, credentialId: randomUUID() };
+  const secretName = agentKeyMetaSecretName(installationId, meta);
   await deps.secrets.put(secretName, value, { installationId: String(installationId), app: 'updraft-cloud' });
-  const meta: AgentKeyMeta = { name, updatedAt: new Date((deps.now ?? Date.now)()).toISOString(), updatedBy };
   // Guarded: refused once the tenant is uninstalled, so no key row escapes the uninstall sweep.
-  // The secret written in that race is removed again (and the uninstall cleanup deletes every
-  // key secret of the tenant at the deadline in any case).
-  if ((await deps.store.putAgentKeyMeta(installationId, meta)) !== 'stored') {
+  // A secret left by a failure here names no row: the uninstall cleanup deletes every secret
+  // under the tenant's prefix.
+  const stored = await deps.store.putAgentKeyMeta(installationId, meta, previous);
+  if (stored !== 'stored') {
     await deps.secrets.remove(secretName).catch(() => {});
-    return { ok: false, message: `installation ${installationId} was uninstalled` };
+    return stored === 'conflict'
+      ? { ok: false, conflict: true, message: `the ${name} was changed at the same moment; nothing was saved. Reload and try again` }
+      : { ok: false, message: `installation ${installationId} was uninstalled` };
   }
+  // Best effort: a job handed the old value before this keeps reading it until it is gone, and a
+  // secret left here names no row (the uninstall cleanup deletes it).
+  if (previous) await deps.secrets.remove(agentKeyMetaSecretName(installationId, previous)).catch(() => {});
   return { ok: true, meta };
 }
 
 export type RemoveKeyResult = { ok: true } | { ok: false; status: 400 | 409; message: string };
 
 /**
- * Removes a key: its row first, then its secret. From the row's delete on, no job is launched with
- * the key (the launcher reads the rows). Stopped between the two, the secret is left unreferenced
- * (the next save replaces it, the uninstall cleanup deletes it), never referenced and gone.
+ * Removes a key: its row first, only while it is still the value read here, then the secret that
+ * row named. From the row's delete on, no job is launched with the key (the launcher reads the
+ * rows) or handed it (the broker reads them too). A value saved meanwhile is a secret of its own,
+ * which this never deletes: it either published its row before (this removal then finds a row it
+ * did not read, and refuses) or after (the key is set again, with that value).
  *
- * The row is deleted only while it is still the value the caller saw (`updatedAt`): a key rotated
- * since is a newer value the caller has not seen, and is kept. A save racing the removal can still
- * end with the row written after the secret was deleted; its next job then fails on the key, and
- * the card says so ("last job failed"), so saving it again fixes it.
+ * Stopped between the two, the secret is left unreferenced: no row names it, and the uninstall
+ * cleanup deletes every secret under the tenant's prefix.
+ *
+ * `updatedAt` is the "last rotated" the caller saw: a key saved since is a value the caller has not
+ * seen, and is kept.
  */
 export async function removeAgentKey(
   input: { installationId: number; name: string; updatedAt?: string },
@@ -100,15 +126,15 @@ export async function removeAgentKey(
 ): Promise<RemoveKeyResult> {
   const { installationId, name } = input;
   if (!ALL_AGENT_KEY_NAMES.includes(name)) return { ok: false, status: 400, message: `${name} is not an agent key Updraft Cloud uses (${AGENT_KEY_NAMES.join(', ')})` };
-  const current = (await deps.store.listAgentKeyMeta(installationId)).find((m) => m.name === name);
-  if (current) {
-    if (input.updatedAt !== undefined && input.updatedAt !== current.updatedAt) {
-      return { ok: false, status: 409, message: `the ${name} was replaced since this page loaded; nothing was removed. Reload and try again` };
-    }
-    const out = await deps.store.deleteAgentKeyMeta(installationId, name, current.updatedAt);
-    if (out === 'rotated') return { ok: false, status: 409, message: `the ${name} was replaced just now; nothing was removed. Reload and try again` };
-  }
-  // Also when no row was found: a secret left by an earlier removal that stopped halfway goes too.
-  await deps.secrets.remove(agentKeySecretName(installationId, name));
+  const changed = { ok: false as const, status: 409 as const, message: `the ${name} was replaced since this page loaded; nothing was removed. Reload and try again` };
+  const current = await deps.store.getAgentKeyMeta(installationId, name);
+  // Nothing to remove. No secret is deleted without a row naming it: one with no row is either a
+  // save in progress (about to publish its row) or left over, for the uninstall cleanup.
+  if (!current) return { ok: true };
+  if (input.updatedAt !== undefined && input.updatedAt !== current.updatedAt) return changed;
+  const out = await deps.store.deleteAgentKeyMeta(installationId, name, current);
+  if (out === 'rotated') return changed;
+  if (out === 'absent') return { ok: true };
+  await deps.secrets.remove(agentKeyMetaSecretName(installationId, current));
   return { ok: true };
 }

@@ -85,7 +85,7 @@ export function createAgentKeyService({ store, github, secrets, check, bundleKey
       const ctx = await member(caller, installationId);
       if (typeof value !== 'string' || value === '' || value.length > 512) throw new FlowError('invalid_key', 400, 'Send the key as a string in `value`');
       const out = await setAgentKey({ installationId, name, value, updatedBy: ctx.githubLogin }, { secrets, store, check, ...(now ? { now } : {}) });
-      if (!out.ok) throw new FlowError('invalid_key', 400, out.message);
+      if (!out.ok) throw out.conflict ? new FlowError('key_changed', 409, out.message) : new FlowError('invalid_key', 400, out.message);
       return view(installationId);
     },
     /**

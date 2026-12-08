@@ -3,7 +3,7 @@ import { createApp } from '../app.js';
 import type { Caller } from '../caller.js';
 import { FlowError } from '../flows/github.js';
 import { createMemoryStore } from '../store/store.js';
-import { agentKeySecretName, type SecretsPort } from './agent-keys.js';
+import { agentKeyMetaSecretName, agentKeySecretName, removeAgentKey, setAgentKey, type SecretsPort } from './agent-keys.js';
 import { createAgentKeyService } from './agent-key-service.js';
 import { createBundleKeys } from './key-needs.js';
 import { configPrefix } from './paths.js';
@@ -40,7 +40,12 @@ async function setup(verdict: KeyCheck = 'valid') {
     app.request(`/api/v1/installations/${id}/agent-keys/${name}`, { method: 'PUT', body: JSON.stringify({ value }), headers: { 'content-type': 'application/json' } });
   const del = (name: string, opts: { id?: number; updatedAt?: string } = {}) =>
     app.request(`/api/v1/installations/${opts.id ?? 55}/agent-keys/${name}${opts.updatedAt ? `?updatedAt=${encodeURIComponent(opts.updatedAt)}` : ''}`, { method: 'DELETE' });
-  return { store, values, check, service, app, put, del };
+  /** The secret the key's row names now. */
+  const secretOf = async (name: string) => {
+    const row = await store.getAgentKeyMeta(55, name);
+    return row ? agentKeyMetaSecretName(55, row) : null;
+  };
+  return { store, values, check, service, app, put, del, secretOf };
 }
 
 describe('agent keys in the console (#70)', () => {
@@ -130,15 +135,29 @@ describe('agent keys in the console (#70)', () => {
     }
   });
 
-  it('rotation replaces the value, and the next job reads the new one (the secret name is the same)', async () => {
-    const { put, values, store } = await setup();
+  it('rotation saves the new value in a secret of its own, moves the row to it, and deletes the old one', async () => {
+    const { put, values, store, secretOf } = await setup();
     await put('ANTHROPIC_API_KEY', ANTHROPIC);
+    const first = await secretOf('ANTHROPIC_API_KEY');
     await store.recordAgentKeyUse(55, 'ANTHROPIC_API_KEY', { at: 'x', ok: true, jobStartedAt: '2026-11-21T00:30:00.000Z' });
     const rotated = 'sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ';
     expect((await put('ANTHROPIC_API_KEY', rotated)).status).toBe(200);
-    expect(values.get(agentKeySecretName(55, 'ANTHROPIC_API_KEY'))).toBe(rotated);
+    const second = await secretOf('ANTHROPIC_API_KEY');
+    expect(second).not.toBe(first);
+    expect(values.get(second!)).toBe(rotated);
+    expect(values.has(first!)).toBe(false);
+    expect(values.size).toBe(1);
     // The use belonged to the old key.
     expect((await store.listAgentKeyMeta(55))[0]).not.toHaveProperty('lastUsedAt');
+  });
+
+  it('moves a key saved before values had their own secrets on its next save, and deletes the old secret', async () => {
+    const { put, values, store, secretOf } = await setup();
+    await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: '2026-01-01T00:00:00.000Z', updatedBy: 'pat' });
+    values.set(agentKeySecretName(55, 'ANTHROPIC_API_KEY'), 'sk-ant-old');
+    expect(await secretOf('ANTHROPIC_API_KEY')).toBe(agentKeySecretName(55, 'ANTHROPIC_API_KEY'));
+    expect((await put('ANTHROPIC_API_KEY', ANTHROPIC)).status).toBe(200);
+    expect([...values.entries()]).toEqual([[await secretOf('ANTHROPIC_API_KEY'), ANTHROPIC]]);
   });
 
   it('refuses a non-member, an unknown key name and a value that is not a string', async () => {
@@ -150,20 +169,29 @@ describe('agent keys in the console (#70)', () => {
   });
 
   it('removes a key: its row and its secret, so no job is handed it, and it can be saved again', async () => {
-    const { put, del, values, store } = await setup();
+    const { put, del, values, store, secretOf } = await setup();
     await put('ANTHROPIC_API_KEY', ANTHROPIC);
     await put('CODEX_API_KEY', OPENAI);
+    const codex = await secretOf('CODEX_API_KEY');
     const res = await del('ANTHROPIC_API_KEY', { updatedAt: '2026-11-21T00:00:00.000Z' });
     expect(res.status).toBe(200);
     const view = (await res.json()) as { keys: { name: string; configured: boolean }[] };
     expect(view.keys.find((k) => k.name === 'ANTHROPIC_API_KEY')).toEqual({ name: 'ANTHROPIC_API_KEY', configured: false, required: false });
-    expect(values.has(agentKeySecretName(55, 'ANTHROPIC_API_KEY'))).toBe(false);
-    // The other key is untouched.
-    expect(values.get(agentKeySecretName(55, 'CODEX_API_KEY'))).toBe(OPENAI);
+    // Only the other key's value is left.
+    expect([...values.entries()]).toEqual([[codex, OPENAI]]);
     expect((await store.listAgentKeyMeta(55)).map((m) => m.name)).toEqual(['CODEX_API_KEY']);
     // Removing again is not an error, and saving it again works.
     expect((await del('ANTHROPIC_API_KEY')).status).toBe(200);
     expect((await put('ANTHROPIC_API_KEY', ANTHROPIC)).status).toBe(200);
+  });
+
+  it('removes a key saved before values had their own secrets', async () => {
+    const { del, values, store } = await setup();
+    await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: '2026-01-01T00:00:00.000Z', updatedBy: 'pat' });
+    values.set(agentKeySecretName(55, 'ANTHROPIC_API_KEY'), 'sk-ant-old');
+    expect((await del('ANTHROPIC_API_KEY', { updatedAt: '2026-01-01T00:00:00.000Z' })).status).toBe(200);
+    expect(values.size).toBe(0);
+    expect(await store.listAgentKeyMeta(55)).toEqual([]);
   });
 
   it('keeps a key rotated since the page loaded, and refuses a non-member and an unknown name', async () => {
@@ -171,15 +199,15 @@ describe('agent keys in the console (#70)', () => {
     await put('ANTHROPIC_API_KEY', ANTHROPIC);
     const res = await del('ANTHROPIC_API_KEY', { updatedAt: '2026-11-20T00:00:00.000Z' });
     expect(res.status).toBe(409);
-    expect(values.get(agentKeySecretName(55, 'ANTHROPIC_API_KEY'))).toBe(ANTHROPIC);
+    expect([...values.values()]).toEqual([ANTHROPIC]);
     expect(await store.listAgentKeyMeta(55)).toHaveLength(1);
     expect((await del('ANTHROPIC_API_KEY', { id: 56 })).status).toBe(403);
     expect((await del('NOT_A_KEY')).status).toBe(400);
     expect(values.size).toBe(1);
   });
 
-  it('a removal stopped between the row and the secret leaves only an unreferenced secret, which the next removal deletes', async () => {
-    const { put, service, values, store } = await setup();
+  it('a removal stopped between the row and the secret leaves only a secret no row names', async () => {
+    const { put, values, store } = await setup();
     await put('ANTHROPIC_API_KEY', ANTHROPIC);
     const failing = createAgentKeyService({
       store,
@@ -188,10 +216,124 @@ describe('agent keys in the console (#70)', () => {
       check: async () => 'valid',
     });
     await expect(failing.remove(caller, 55, 'ANTHROPIC_API_KEY')).rejects.toThrow('secrets manager down');
+    // No row names it: no job is handed it, and the uninstall cleanup lists and deletes it.
     expect(await store.listAgentKeyMeta(55)).toEqual([]);
     expect(values.size).toBe(1);
-    await service.remove(caller, 55, 'ANTHROPIC_API_KEY');
-    expect(values.size).toBe(0);
+  });
+});
+
+/**
+ * A save and a removal of the same key, interleaved step by step (the #216 review). Each case parks
+ * one side at a chosen call, runs the other to the end or to its own park, then lets the first go.
+ */
+describe('agent keys: a save racing a removal never loses the value that won', () => {
+  const ROTATED = 'sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ';
+  const NAME = 'ANTHROPIC_API_KEY';
+
+  /** A promise and its resolver: a step that waits until the test lets it go. */
+  function gate() {
+    let open!: () => void;
+    const wait = new Promise<void>((r) => (open = r));
+    return { wait, open };
+  }
+  /** Resolves when `step` has been reached, and parks it until `release`. */
+  function park() {
+    const reached = gate();
+    const release = gate();
+    return { reached: reached.wait, release: release.open, at: async () => { reached.open(); await release.wait; } };
+  }
+
+  async function world() {
+    const store = createMemoryStore();
+    await store.putTenantWithMember(
+      { installationId: 55, accountId: 900, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '', createdBy: 's' },
+      { installationId: 55, sub: 'u1', role: 'owner', githubUserId: 1, githubLogin: 'pat', addedAt: '' },
+    );
+    const values = new Map<string, string>();
+    const secrets: SecretsPort = { put: async (n, v) => void values.set(n, v), remove: async (n) => void values.delete(n) };
+    const check = async () => 'valid' as const;
+    const save = (value: string, deps: { store?: typeof store; secrets?: SecretsPort } = {}) =>
+      setAgentKey({ installationId: 55, name: NAME, value, updatedBy: 'pat' }, { store: deps.store ?? store, secrets: deps.secrets ?? secrets, check });
+    const remove = (deps: { store?: typeof store; secrets?: SecretsPort } = {}) =>
+      removeAgentKey({ installationId: 55, name: NAME }, { store: deps.store ?? store, secrets: deps.secrets ?? secrets });
+    /** What a job would be handed now: the value the row names. */
+    const live = async () => {
+      const row = await store.getAgentKeyMeta(55, NAME);
+      return row ? values.get(agentKeyMetaSecretName(55, row)) ?? 'MISSING' : null;
+    };
+    return { store, values, secrets, save, remove, live };
+  }
+
+  it('a removal that deleted the row, then a save that completes, then the removal deleting its secret: the saved value survives', async () => {
+    const w = await world();
+    await w.save(ANTHROPIC);
+    // The removal parks after its row delete, before it deletes a secret.
+    const p = park();
+    const removing = w.remove({ secrets: { ...w.secrets, remove: async (n) => { await p.at(); await w.secrets.remove(n); } } });
+    await p.reached;
+    expect(await w.store.getAgentKeyMeta(55, NAME)).toBeNull();
+    const saved = await w.save(ROTATED);
+    expect(saved.ok).toBe(true);
+    p.release();
+    expect(await removing).toEqual({ ok: true });
+    // Both were told they succeeded, and they did: the removal took the old value, the save stands.
+    expect(await w.live()).toBe(ROTATED);
+    expect([...w.values.values()]).toEqual([ROTATED]);
+  });
+
+  it('a save whose secret is written, then a removal that completes, then the save publishing its row: the save is refused and leaves nothing', async () => {
+    const w = await world();
+    await w.save(ANTHROPIC);
+    // The save parks after writing its secret, before it publishes its row.
+    const p = park();
+    const saving = w.save(ROTATED, { secrets: { ...w.secrets, put: async (n, v, t) => { await w.secrets.put(n, v, t); await p.at(); } } });
+    await p.reached;
+    expect(await w.remove()).toEqual({ ok: true });
+    p.release();
+    const out = await saving;
+    expect(out).toMatchObject({ ok: false, message: expect.stringMatching(/changed at the same moment; nothing was saved/) });
+    // The removal won: no row, and neither value is left behind.
+    expect(await w.live()).toBeNull();
+    expect(w.values.size).toBe(0);
+  });
+
+  it('a removal finding no row while a save is writing its secret deletes nothing; the save then publishes', async () => {
+    const w = await world();
+    const p = park();
+    const saving = w.save(ROTATED, { secrets: { ...w.secrets, put: async (n, v, t) => { await w.secrets.put(n, v, t); await p.at(); } } });
+    await p.reached;
+    expect(await w.remove()).toEqual({ ok: true });
+    p.release();
+    expect((await saving).ok).toBe(true);
+    expect(await w.live()).toBe(ROTATED);
+  });
+
+  it('a removal that read the row, then a save that completes, then the removal deleting the row: the removal is refused and the save stands', async () => {
+    const w = await world();
+    await w.save(ANTHROPIC);
+    // The removal parks after reading the row, before its conditional delete.
+    const p = park();
+    const store = { ...w.store, deleteAgentKeyMeta: async (...args: Parameters<typeof w.store.deleteAgentKeyMeta>) => { await p.at(); return w.store.deleteAgentKeyMeta(...args); } };
+    const removing = w.remove({ store });
+    await p.reached;
+    expect((await w.save(ROTATED)).ok).toBe(true);
+    p.release();
+    expect(await removing).toMatchObject({ ok: false, status: 409 });
+    expect(await w.live()).toBe(ROTATED);
+    expect([...w.values.values()]).toEqual([ROTATED]);
+  });
+
+  it('two saves that read the same row: the first to publish stands, the other is refused, and only one value is left', async () => {
+    const w = await world();
+    await w.save(ANTHROPIC);
+    const p = park();
+    const late = w.save('sk-ant-api03-LATELATELATELATELATELATELATE', { secrets: { ...w.secrets, put: async (n, v, t) => { await w.secrets.put(n, v, t); await p.at(); } } });
+    await p.reached;
+    expect((await w.save(ROTATED)).ok).toBe(true);
+    p.release();
+    expect((await late).ok).toBe(false);
+    expect(await w.live()).toBe(ROTATED);
+    expect([...w.values.values()]).toEqual([ROTATED]);
   });
 });
 
