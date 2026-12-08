@@ -66,9 +66,17 @@ export function createImagePolicies(table: string, latest: string, db = DynamoDB
  * version passed both the Claude and the Codex smoke checks; the image itself proved at build
  * time that its pinned Codex accepts the worker's launch arguments (codex-config-check.mjs). A
  * version without the record (every image built before Codex) runs Claude only.
+ *
+ * `codexLoginPort` is the port that version's Codex sign-in listener is on. Images with a sign-in
+ * port per CLI (docs/shared-subscription-worker.md) listen on 8082, and their smoke check proved
+ * it, so the build records 8082 with `codex`. A record without it is from an image before that
+ * split, whose Codex VMs still listen on 8081; a session retained on such an image keeps getting
+ * grants for 8081 until it ends.
  */
 export const imageCapabilityKey = (imageVersion: string) => ({ pk: `NATIVE_IMAGE#${imageVersion}`, sk: 'CAPABILITIES' });
-export interface ImageCapabilities { codex: boolean; codexVersion?: string }
+export interface ImageCapabilities { codex: boolean; codexVersion?: string; codexLoginPort?: 8082 }
+/** The port of a verified image's Codex sign-in listener: 8082, or 8081 on an image before the split. */
+export const codexLoginPort = (c: ImageCapabilities): 8081 | 8082 => c.codexLoginPort ?? 8081;
 
 export function createImageCapabilities(table: string, db = DynamoDBDocumentClient.from(new DynamoDBClient({})), options: { now?: () => number; cacheMs?: number } = {}) {
   const now = options.now ?? Date.now;
@@ -82,15 +90,19 @@ export function createImageCapabilities(table: string, db = DynamoDBDocumentClie
     if (!table || !/^[\w.-]{1,64}$/.test(imageVersion)) return { codex: false };
     const { Item } = await db.send(new GetCommand({ TableName: table, Key: imageCapabilityKey(imageVersion), ConsistentRead: true }));
     const value: ImageCapabilities = Item?.imageVersion === imageVersion && Item.codex === true
-      ? { codex: true, ...(typeof Item.codexVersion === 'string' ? { codexVersion: Item.codexVersion } : {}) } : { codex: false };
+      ? { codex: true, ...(typeof Item.codexVersion === 'string' ? { codexVersion: Item.codexVersion } : {}),
+        ...(Item.codexLoginPort === 8082 ? { codexLoginPort: 8082 as const } : {}) } : { codex: false };
     if (value.codex) known.set(imageVersion, { at: now(), value });
     return value;
   };
 }
 export type ImageCapabilityReader = ReturnType<typeof createImageCapabilities>;
 
-/** Records that a verified image version runs Codex. Idempotent; never removes anything. */
+/**
+ * Records that a verified image version runs Codex, with its sign-in listener on 8082 (the smoke
+ * check this build ran proved that port). Idempotent; never removes anything.
+ */
 export async function recordCodexCapability(db: DynamoDBDocumentClient, table: string, imageVersion: string, codexVersion: string, at = new Date()) {
   if (!/^[\w.-]{1,64}$/.test(imageVersion) || !/^\d+\.\d+\.\d+$/.test(codexVersion)) throw new Error('Invalid image capability');
-  await db.send(new PutCommand({ TableName: table, Item: { ...imageCapabilityKey(imageVersion), imageVersion, codex: true, codexVersion, recordedAt: at.toISOString() } }));
+  await db.send(new PutCommand({ TableName: table, Item: { ...imageCapabilityKey(imageVersion), imageVersion, codex: true, codexVersion, codexLoginPort: 8082, recordedAt: at.toISOString() } }));
 }

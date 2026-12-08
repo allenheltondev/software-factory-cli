@@ -121,10 +121,12 @@ const TABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FAMILIES = { 4: 'ip', 6: 'ip6' };
 
 /**
- * One nftables rule per endpoint of the family, and one for the hook port on loopback: drop
- * for every uid but 0. `family` is 4 (the `ip` table) or 6 (`ip6`).
+ * One nftables rule per endpoint of the family, and one for the hook port and each of
+ * `localPorts` on loopback: drop for every uid but 0. `family` is 4 (the `ip` table) or 6 (`ip6`).
+ * `localPorts` are a native worker's sign-in listeners (8081 Claude's, 8082 Codex's): one CLI's
+ * identity must not drive the other's sign-in (docs/shared-subscription-worker.md).
  */
-export function filterRules({ endpoints, hookPort, family = 4 }) {
+export function filterRules({ endpoints, hookPort, localPorts = [], family = 4 }) {
   const keyword = FAMILIES[family];
   if (!keyword) throw new Error('the address family is not 4 or 6');
   const rules = endpoints
@@ -145,13 +147,21 @@ export function filterRules({ endpoints, hookPort, family = 4 }) {
       text: `meta skuid != 0 oifname "lo" tcp dport ${hookPort} counter drop`,
     });
   }
+  for (const port of localPorts) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || port === hookPort) throw new Error('a local port is not a port number');
+    rules.push({
+      what: `local port ${port} (sign-in listener)`,
+      match: ['skuid != 0', 'oifname "lo"', `dport ${port}`, 'drop'],
+      text: `meta skuid != 0 oifname "lo" tcp dport ${port} counter drop`,
+    });
+  }
   return rules;
 }
 
 /** One family's table as one `nft -f` script: created, emptied and filled in one transaction. */
-export function filterRuleset({ table, endpoints, hookPort, family = 4 }) {
+export function filterRuleset({ table, endpoints, hookPort, localPorts = [], family = 4 }) {
   if (!TABLE_NAME.test(table)) throw new Error('the nftables table name is not usable');
-  const rules = filterRules({ endpoints, hookPort, family });
+  const rules = filterRules({ endpoints, hookPort, localPorts, family });
   const keyword = FAMILIES[family];
   return [
     `table ${keyword} ${table}`,
@@ -167,11 +177,11 @@ export function filterRuleset({ table, endpoints, hookPort, family = 4 }) {
 }
 
 /** Which of one family's rules `nft list table` output does not show. Pure. */
-export function missingRules(listing, { endpoints, hookPort, family = 4 }) {
+export function missingRules(listing, { endpoints, hookPort, localPorts = [], family = 4 }) {
   const text = String(listing);
   if (!/hook output/.test(text)) return [`the ${FAMILIES[family] ?? '?'} table has no chain on the output hook`];
   const lines = text.split('\n');
-  return filterRules({ endpoints, hookPort, family })
+  return filterRules({ endpoints, hookPort, localPorts, family })
     .filter((rule) => !lines.some((line) => rule.match.every((part) => line.includes(part))))
     .map((rule) => `no rule drops non-root traffic to ${rule.what}`);
 }
@@ -211,7 +221,7 @@ const readOwnStatus = () => readFileSync('/proc/self/status', 'utf8');
  *   failed install (nft -f without CAP_NET_ADMIN exits 1 and prints nothing)
  * @returns {{ install(): { ok: boolean, problem?: string }, check(): { ok: boolean, problems: string[] }, remove(): void, describe(): object }}
  */
-export function createNftFilter({ endpoints, hookPort, table = 'updraft_isolation', nft = 'nft', spawnSync = nodeSpawnSync, readStatus = readOwnStatus }) {
+export function createNftFilter({ endpoints, hookPort, localPorts = [], table = 'updraft_isolation', nft = 'nft', spawnSync = nodeSpawnSync, readStatus = readOwnStatus }) {
   const run = (args) => {
     const result = spawnSync(nft, args, { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] });
     // nft's message comes first; the lines after it only point into the input.
@@ -233,7 +243,7 @@ export function createNftFilter({ endpoints, hookPort, table = 'updraft_isolatio
     try {
       dir = mkdtempSync(path.join(tmpdir(), 'updraft-nft-'));
       const file = path.join(dir, `ruleset-${FAMILIES[family]}.nft`);
-      writeFileSync(file, filterRuleset({ table, endpoints, hookPort, family }), { mode: 0o600 });
+      writeFileSync(file, filterRuleset({ table, endpoints, hookPort, localPorts, family }), { mode: 0o600 });
       return run(['-f', file]);
     } catch (error) {
       return { ok: false, problem: error?.message ?? String(error) };
@@ -266,7 +276,7 @@ export function createNftFilter({ endpoints, hookPort, table = 'updraft_isolatio
       for (const family of families) {
         const listed = run(['list', 'table', FAMILIES[family], table]);
         if (!listed.ok) problems.push(`the packet filter's ${FAMILIES[family]} table is not there: ${listed.problem}`);
-        else problems.push(...missingRules(listed.stdout, { endpoints, hookPort, family }));
+        else problems.push(...missingRules(listed.stdout, { endpoints, hookPort, localPorts, family }));
       }
       return { ok: problems.length === 0, problems };
     },
@@ -278,6 +288,7 @@ export function createNftFilter({ endpoints, hookPort, table = 'updraft_isolatio
       table,
       endpoints: endpoints.map((e) => `${e.address}${e.port === undefined ? '' : `:${e.port}`}`),
       hookPort: hookPort ?? null,
+      ...(localPorts.length ? { localPorts: [...localPorts] } : {}),
       ipv6: ipv6.filtered === false ? ipv6.note : 'filtered',
     }),
   };
@@ -296,7 +307,10 @@ export function createNftFilter({ endpoints, hookPort, table = 'updraft_isolatio
  * escalation can all pick agents, and an enabled agent without a container is one edit away
  * from running on the host.
  */
-export function checkAgentConfig(config, { runtime = SANDBOX_RUNTIME, image = SANDBOX_IMAGE, nativeWorker = false, nativeProvider = 'claude' } = {}) {
+export function checkAgentConfig(config, { runtime = SANDBOX_RUNTIME, image = SANDBOX_IMAGE, nativeWorker = false, nativeProvider = 'claude', nativeProviders } = {}) {
+  // The providers whose profiles run on the native worker: a shared session's job names them
+  // (`nativeProviders`); a single-provider session has one (`nativeProvider`, Claude by default).
+  const onNative = nativeProviders ?? [nativeProvider === 'codex' ? 'codex' : 'claude'];
   const problems = [];
   if (config === null || typeof config !== 'object') return ['the validated config is missing'];
   const agents = config.agents && typeof config.agents === 'object' ? config.agents : {};
@@ -311,7 +325,7 @@ export function checkAgentConfig(config, { runtime = SANDBOX_RUNTIME, image = SA
       continue;
     }
     // On a native worker, the session's provider (Claude, or Codex on a ChatGPT plan) runs there.
-    const native = nativeWorker && (agent.adapter ?? name) === (nativeProvider === 'codex' ? 'codex' : 'claude');
+    const native = nativeWorker && onNative.includes(agent.adapter ?? name);
     const requiredRuntime = native ? '/opt/updraft/bin/updraft-native-worker' : runtime;
     const requiredImage = native ? 'native-claude-worker' : image;
     if (container.runtime !== requiredRuntime) problems.push(`${at}.container.runtime is ${JSON.stringify(container.runtime)}, not ${requiredRuntime}`);
@@ -699,7 +713,7 @@ export async function verifyIsolation(report, { stateDir, protectedFiles }, deps
     const errors = Array.isArray(answer.errors) ? answer.errors.map((e) => `${e?.path ? `${e.path}: ` : ''}${e?.message ?? ''}`).slice(0, 10) : [];
     fail('config', [`the config is not valid${errors.length ? `: ${errors.join('; ')}` : ''}`]);
   }
-  const configProblems = checkAgentConfig(answer.config, { runtime: iso.runtime, image: iso.image, nativeWorker: iso.nativeWorker, ...(iso.nativeProvider ? { nativeProvider: iso.nativeProvider } : {}) });
+  const configProblems = checkAgentConfig(answer.config, { runtime: iso.runtime, image: iso.image, nativeWorker: iso.nativeWorker, ...(iso.nativeProvider ? { nativeProvider: iso.nativeProvider } : {}), ...(iso.nativeProviders ? { nativeProviders: iso.nativeProviders } : {}) });
   if (configProblems.length) fail('config', configProblems);
   report.checks.config = { agents: Object.entries(answer.config.agents ?? {}).filter(([, agent]) => agent?.enabled !== false).map(([name]) => name), runtime: iso.runtime };
 

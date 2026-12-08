@@ -26,7 +26,7 @@ export function createNativeSettingsService(d: {
     /** Whether the deployed image can run this provider (Codex: verified with Codex, #125). Absent: it can. */
     available?(): Promise<boolean>;
     sessions: Pick<ClaudeSessions, 'get'> & Partial<Pick<ClaudeSessions, 'pending' | 'session'>>;
-    grant(route: NativeRoute): (() => Promise<{ url: string; token: string; port: number; expiresAt?: string }>) | undefined;
+    grant(route: NativeRoute): (() => Promise<{ url: string; token: string; port: number; legacyPort?: true; expiresAt?: string }>) | undefined;
   };
   mode: NativeModeStore;
   workers: NativeStore;

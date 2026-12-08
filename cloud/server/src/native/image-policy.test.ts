@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { GetCommand, TransactWriteCommand, DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { createImageCapabilities, createImagePolicies, imageCapabilityKey, imageDecision, recordCodexCapability, WORKER_PROTOCOL, type ImagePolicy } from './image-policy.js';
+import { codexLoginPort, createImageCapabilities, createImagePolicies, imageCapabilityKey, imageDecision, recordCodexCapability, WORKER_PROTOCOL, type ImagePolicy } from './image-policy.js';
 import { classifyReadiness } from './readiness.js';
 import { createNativeStore, type Worker } from './store.js';
 import type { Job } from '../store/store.js';
@@ -92,11 +92,11 @@ describe('image capabilities (#125)', () => {
     expect(await read('9.0')).toEqual({ codex: false });
     expect(send).toHaveBeenCalledTimes(2);
     await recordCodexCapability(dbWith(send), 'table', '10.0', '0.172.0', new Date(0));
-    expect(rows.get('NATIVE_IMAGE#10.0|CAPABILITIES')).toMatchObject({ ...imageCapabilityKey('10.0'), imageVersion: '10.0', codex: true, codexVersion: '0.172.0' });
+    expect(rows.get('NATIVE_IMAGE#10.0|CAPABILITIES')).toMatchObject({ ...imageCapabilityKey('10.0'), imageVersion: '10.0', codex: true, codexVersion: '0.172.0', codexLoginPort: 8082 });
     expect(rows.has('NATIVE_IMAGE#10.0|POLICY')).toBe(false);
-    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0' });
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', codexLoginPort: 8082 });
     send.mockClear();
-    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0' });
+    expect(await read('10.0')).toEqual({ codex: true, codexVersion: '0.172.0', codexLoginPort: 8082 });
     expect(send).not.toHaveBeenCalled();
     clock = 120_000;
     await read('10.0');
@@ -104,6 +104,10 @@ describe('image capabilities (#125)', () => {
     // A record for another version, or a malformed one, grants nothing.
     rows.set('NATIVE_IMAGE#11.0|CAPABILITIES', { pk: 'NATIVE_IMAGE#11.0', sk: 'CAPABILITIES', imageVersion: '10.0', codex: true });
     expect(await read('11.0')).toEqual({ codex: false });
+    // A record from an image before the per-CLI sign-in ports: Codex there listens on 8081.
+    rows.set('NATIVE_IMAGE#8.0|CAPABILITIES', { pk: 'NATIVE_IMAGE#8.0', sk: 'CAPABILITIES', imageVersion: '8.0', codex: true, codexVersion: '0.172.0' });
+    expect(codexLoginPort(await read('8.0'))).toBe(8081);
+    expect(codexLoginPort(await read('10.0'))).toBe(8082);
     await expect(recordCodexCapability(dbWith(send), 'table', '10.0', 'latest')).rejects.toThrow();
   });
 });

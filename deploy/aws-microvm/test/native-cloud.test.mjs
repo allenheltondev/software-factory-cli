@@ -1,11 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { cloudConfig, runnerEnvironment, startCloudWorker, TRANSIENT_BUDGET_MS } from '../native-worker/cloud.mjs';
+import { assignmentLogins, cloudConfig, cloudLogins, runnerEnvironment, startCloudWorker, TRANSIENT_BUDGET_MS } from '../native-worker/cloud.mjs';
 import { brokerResponse, transientInvokeError } from '../image/runner/worker-control.mjs';
 import { bootPayload } from '../native-worker/hooks.mjs';
 import { loginRouteFor } from '../native-worker/browser-login.mjs';
-import { nativeConfig, NATIVE_RUNTIME } from '../image/runner/native-config.mjs';
-import { checkAgentConfig, SANDBOX_RUNTIME, SANDBOX_IMAGE } from '../image/runner/isolation.mjs';
+import { nativeConfig, NATIVE_LOGIN_PORTS, NATIVE_RUNTIME, parseNativeProviders } from '../image/runner/native-config.mjs';
+import { LOGIN_PORTS } from '../native-worker/browser-login.mjs';
+import { checkAgentConfig, filterRules, missingRules, SANDBOX_RUNTIME, SANDBOX_IMAGE } from '../image/runner/isolation.mjs';
 
 const config = { region: 'us-east-1', brokerFunctionName: 'broker', workerId: 'test-worker', imageVersion: '7', workerVersion: '104',
   controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/test-abcdef' };
@@ -312,6 +313,97 @@ describe('a Codex session on the subscription worker image', () => {
     expect(nativeConfig(JSON.parse(JSON.stringify(input))).agents.reviewer.container.runtime).toBe(NATIVE_RUNTIME);
     expect(() => nativeConfig({ agents: { reviewer: input.agents.reviewer } }, 'codex')).toThrow('no enabled Codex profile');
     expect(() => nativeConfig(JSON.parse(JSON.stringify(input)), 'kiro')).toThrow();
+  });
+});
+
+// One subscription VM per installation holding both logins (docs/shared-subscription-worker.md).
+describe('a shared subscription session holding the Claude and ChatGPT logins', () => {
+  const shared = { ...config, logins: ['claude', 'codex'] };
+  it('accepts a run hook naming its logins, and no mix with the single-provider form', () => {
+    expect(cloudConfig(shared)).toEqual(shared);
+    expect(cloudLogins(shared)).toEqual(['claude', 'codex']);
+    expect(cloudLogins({ ...config, logins: ['codex', 'claude'] })).toEqual(['claude', 'codex']);
+    expect(cloudLogins(config)).toEqual(['claude']);
+    expect(cloudLogins({ ...config, provider: 'codex' })).toEqual(['codex']);
+    for (const logins of [[], ['kiro'], ['claude', 'claude'], 'claude', null, [1]]) expect(() => cloudConfig({ ...config, logins })).toThrow();
+    expect(() => cloudConfig({ ...shared, provider: 'codex' })).toThrow();
+  });
+  it('runs a job only on logins Cloud named and the VM holds and serves', () => {
+    expect(assignmentLogins(shared, ['codex', 'claude'])).toEqual(['claude', 'codex']);
+    expect(assignmentLogins(shared, ['codex'])).toEqual(['codex']);
+    expect(assignmentLogins(shared, ['codex'], ['claude'])).toBeUndefined(); // Codex refused on this VM
+    expect(assignmentLogins({ ...config, logins: ['claude'] }, ['codex'])).toBeUndefined();
+    for (const named of [undefined, [], ['claude', 'claude'], ['kiro'], 'claude']) expect(assignmentLogins(shared, named)).toBeUndefined();
+  });
+  it('tells the root runner the job\'s logins, never the job itself', () => {
+    expect(runnerEnvironment(shared, { payload: {} }, {}, ['claude', 'codex']).UPDRAFT_NATIVE_PROVIDERS).toBe('claude,codex');
+    expect(runnerEnvironment(shared, { payload: {} }, { UPDRAFT_NATIVE_PROVIDERS: 'codex' }, ['claude']).UPDRAFT_NATIVE_PROVIDERS).toBe('claude');
+    expect(runnerEnvironment(shared, { payload: {} }, {}, ['codex'])).not.toHaveProperty('UPDRAFT_NATIVE_PROVIDER');
+    expect(runnerEnvironment(config, { payload: {} }, {}, ['codex'])).not.toHaveProperty('UPDRAFT_NATIVE_PROVIDERS');
+  });
+  it('reports each login on its own and launches the runner with the assignment\'s logins', async () => {
+    const authStatus = vi.fn(async (provider) => provider === 'codex' ? 'auth-required' : 'connected');
+    const calls = [];
+    const child = fakeChild();
+    const launch = vi.fn(() => child);
+    let polls = 0;
+    const worker = await startCloudWorker(shared, 'mvm-native', { authStatus, providers: () => ['claude', 'codex'] }, {
+      call: async (p) => {
+        calls.push(p);
+        if (p.op === 'poll' && ++polls === 1) return { ok: true, request: { payload: { broker: { jobId: 'job_1' } } }, logins: ['claude'] };
+        return { ok: true, busy: false };
+      }, launch, interval: 5,
+    });
+    await until(() => launch.mock.calls.length === 1);
+    expect(launch.mock.calls[0][1]).toEqual(['claude']);
+    child.emit('close');
+    await worker.close();
+    expect(calls[0]).toMatchObject({ op: 'register', auth: 'connected', logins: { claude: 'connected', codex: 'auth-required' } });
+  });
+  it('stops, without running it, an assignment naming a login the VM does not hold', async () => {
+    const launch = vi.fn();
+    const worker = await startCloudWorker({ ...config, logins: ['claude'] }, 'mvm-native', { authStatus: async () => 'connected' }, {
+      call: async (p) => p.op === 'poll' ? { ok: true, request: { payload: {} }, logins: ['codex'] } : { ok: true, busy: false }, launch, interval: 5,
+    });
+    await worker.done;
+    expect(launch).not.toHaveBeenCalled();
+  });
+  it('keeps the single-provider heartbeat exactly as before', async () => {
+    const calls = [];
+    const worker = await startCloudWorker(config, 'mvm-native', { authStatus: async () => 'connected' }, {
+      call: async (p) => { calls.push(p); return { ok: true, busy: false }; }, launch: vi.fn(), interval: 5,
+    });
+    await until(() => calls.some((p) => p.op === 'poll'));
+    await worker.close();
+    expect(calls.every((p) => !('logins' in p))).toBe(true);
+  });
+  it('moves both providers\' profiles to the native worker for a job on both logins, each needing a profile', () => {
+    const input = { agents: {
+      claude: { container: { image: 'other', env: ['ANTHROPIC_API_KEY'] } },
+      codex: { adapter: 'codex', model: 'gpt-5.5', container: { image: 'other', env: ['CODEX_API_KEY'] } },
+    } };
+    const both = nativeConfig(JSON.parse(JSON.stringify(input)), ['claude', 'codex']);
+    expect(both.agents.claude.container.runtime).toBe(NATIVE_RUNTIME);
+    expect(both.agents.codex.container).toEqual({ runtime: NATIVE_RUNTIME, image: 'native-claude-worker', network: 'none', env: [] });
+    expect(checkAgentConfig(both, { nativeWorker: true, nativeProviders: ['claude', 'codex'] })).toEqual([]);
+    expect(checkAgentConfig(both, { nativeWorker: true, nativeProviders: ['claude'] })).not.toEqual([]);
+    expect(() => nativeConfig({ agents: { claude: input.agents.claude } }, ['claude', 'codex'])).toThrow('no enabled Codex profile');
+    expect(() => nativeConfig(JSON.parse(JSON.stringify(input)), [])).toThrow();
+    expect(parseNativeProviders('codex,claude')).toEqual(['claude', 'codex']);
+    for (const text of ['', 'kiro', 'claude,claude', 'claude,']) expect(() => parseNativeProviders(text)).toThrow();
+  });
+  it('drops loopback connections from every non-root identity to both sign-in listeners', () => {
+    expect(NATIVE_LOGIN_PORTS).toEqual([LOGIN_PORTS.claude, LOGIN_PORTS.codex]);
+    const rules = filterRules({ endpoints: [], hookPort: 9000, localPorts: NATIVE_LOGIN_PORTS });
+    expect(rules.map((r) => r.text)).toEqual([9000, 8081, 8082].map((port) => `meta skuid != 0 oifname "lo" tcp dport ${port} counter drop`));
+    expect(missingRules('hook output\n meta skuid != 0 oifname "lo" tcp dport 9000 counter drop', { endpoints: [], hookPort: 9000, localPorts: [8081] }))
+      .toEqual(['no rule drops non-root traffic to local port 8081 (sign-in listener)']);
+    expect(() => filterRules({ endpoints: [], hookPort: 9000, localPorts: [9000] })).toThrow();
+  });
+  it('mounts Codex\'s own access point on a persistent worker', () => {
+    expect(bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', codexAccessPointId: 'fsap-87654321' })).codexAccessPointId).toBe('fsap-87654321');
+    expect(() => bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', codexAccessPointId: 'fsap-12345678' }))).toThrow();
+    expect(() => bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', codexAccessPointId: '../x' }))).toThrow();
   });
 });
 

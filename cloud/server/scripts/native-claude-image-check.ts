@@ -59,8 +59,10 @@ export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image
         endpoint.password || endpoint.port || endpoint.pathname !== '/' || endpoint.search || endpoint.hash) {
       throw new Error('AWS returned an unexpected smoke worker endpoint');
     }
+    // Each CLI's sign-in listener has its own port (Claude 8081, Codex 8082), run as its own identity.
+    const port = provider === 'codex' ? 8082 : 8081;
     const grant = await client.send(new CreateMicrovmAuthTokenCommand({
-      microvmIdentifier: id, expirationInMinutes: 5, allowedPorts: [{ port: 8081 }],
+      microvmIdentifier: id, expirationInMinutes: 5, allowedPorts: [{ port }],
     }), { abortSignal: signal });
     const token = grant.authToken?.['X-aws-proxy-auth'];
     if (!token) throw new Error('AWS returned no browser grant');
@@ -72,8 +74,8 @@ export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image
     await hook.body?.cancel();
     if (![401, 403].includes(hook.status)) throw new Error(`browser grant did not deny the lifecycle port: HTTP ${hook.status}`);
     if (provider === 'codex') {
-      if (!await routeOpens(endpoint, token, '/codex-login')) throw new Error('the Codex worker did not serve its sign-in route');
-      if (await routeOpens(endpoint, token, '/claude-login')) throw new Error('the Codex worker served the Claude sign-in route');
+      if (!await routeOpens(endpoint, token, '/codex-login', port)) throw new Error('the Codex worker did not serve its sign-in route');
+      if (await routeOpens(endpoint, token, '/claude-login', port)) throw new Error('the Codex worker served the Claude sign-in route');
     } else await verifyLoginPrompt(endpoint, token);
   } catch (error) {
     throw new Error(`${label} sign-in smoke failed for version ${image.version} (worker ${id}, logs ${image.logGroup}): ${error instanceof Error ? error.message : 'unknown error'}`, { cause: error });
@@ -83,12 +85,12 @@ export async function checkNativeClaudeImage(client: LambdaMicrovmsClient, image
 }
 
 /** Whether the worker accepts a browser socket on `path`; closed at once, so nothing runs behind it. */
-async function routeOpens(endpoint: URL, token: string, path: '/codex-login' | '/claude-login'): Promise<boolean> {
+async function routeOpens(endpoint: URL, token: string, path: '/codex-login' | '/claude-login', port: number): Promise<boolean> {
   const url = new URL(path, endpoint);
   url.protocol = 'wss:';
   const Socket = WebSocket as unknown as new (url: URL, options: { protocols: string[]; headers: Record<string, string> }) => WebSocket;
   const ws = new Socket(url, {
-    protocols: ['lambda-microvms', `lambda-microvms.authentication.${token}`, 'lambda-microvms.port.8081'],
+    protocols: ['lambda-microvms', `lambda-microvms.authentication.${token}`, `lambda-microvms.port.${port}`],
     headers: { Origin: 'null' },
   });
   try {

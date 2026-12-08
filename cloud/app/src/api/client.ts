@@ -219,6 +219,8 @@ export interface NativeClaudeLoginGrant {
   url: string;
   token: string;
   port: number;
+  /** Codex on a session retained from an image before the per-CLI ports: its listener is on 8081. */
+  legacyPort?: true;
 }
 
 export interface ClaudeWaitingRequest {

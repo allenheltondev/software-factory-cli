@@ -112,6 +112,16 @@ describe('disposable worker Codex sign-in (official device code)', () => {
     expect(report).toHaveBeenCalledWith('codex_auth_status_wrong_method');
   });
 
+  it('signs an expired login in again in place, on the running VM', async () => {
+    const socket = Object.assign(new EventEmitter(), { readyState: 1, close: vi.fn(), send: vi.fn() });
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    const launch = vi.fn(() => child);
+    attachCodexLogin(socket, { codex: '/trusted/codex', credentialHome: '/h', codexHome: '/c' }, async () => 'expired', launch);
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
+    expect(launch.mock.calls[0][2].env.CODEX_HOME).toBe('/c');
+    socket.emit('close');
+  });
+
   it('does not start a login when Codex is already signed in with ChatGPT', async () => {
     const socket = Object.assign(new EventEmitter(), { readyState: 1, close: vi.fn(), send: vi.fn() });
     const launch = vi.fn();
@@ -194,7 +204,8 @@ describe('native Codex worker policy', () => {
   });
 
   it('gives Codex its own private home, apart from Claude\'s: no inherited keys, tokens, CAs or endpoints', () => {
-    expect(codexEnv({ credentialHome: '/mnt/native/home' })).toEqual({ PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/mnt/native/home/codex', CODEX_HOME: '/mnt/native/home/codex' });
+    // Its own home tree, a sibling of Claude's (docs/shared-subscription-worker.md), never inside it.
+    expect(codexEnv({ credentialHome: '/mnt/native/home', codexHome: '/mnt/codex/home' })).toEqual({ PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', HOME: '/mnt/codex/home', CODEX_HOME: '/mnt/codex/home' });
   });
 
   it('switches off every feature that adds a tool or call path (audited at openai/codex rust-v0.172.0)', () => {
