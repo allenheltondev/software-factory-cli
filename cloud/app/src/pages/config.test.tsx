@@ -603,7 +603,7 @@ describe('connected agents, teams and exceptions (#193)', () => {
     expect(within(screen.getByTestId('review-claude')).getByRole('checkbox', { name: 'Claude Code' })).toBeChecked();
     expect(screen.getByTestId('review-summary')).toHaveTextContent(/Independent review/);
     // A Claude subscription is a separate route, never a silent fallback here.
-    expect(within(card).getByRole('link', { name: /Use your Claude subscription/ })).toHaveAttribute('href', '/installations/55/claude');
+    expect(within(card).getByRole('link', { name: /Use your Claude subscription/ })).toHaveAttribute('href', '/installations/55/subscriptions');
   });
 
   it('shows a provider this deployment no longer runs honestly, and keeps the settings that name it', async () => {
@@ -1044,17 +1044,17 @@ describe('the page and the compiled config agree (#193)', () => {
     const first = configPage(available);
     const codex = await screen.findByTestId('provider-codex');
     const link = await within(codex).findByRole('link', { name: /Use your ChatGPT plan →/ });
-    expect(link).toHaveAttribute('href', '/installations/55/codex');
+    expect(link).toHaveAttribute('href', '/installations/55/subscriptions');
     expect(link).toHaveTextContent('Instead of an API key');
     await waitFor(() => expect(codex).toHaveTextContent('Needs sign-in'));
-    expect(within(screen.getByTestId('provider-claude')).getByRole('link', { name: /Use your Claude subscription/ })).toHaveAttribute('href', '/installations/55/claude');
+    expect(within(screen.getByTestId('provider-claude')).getByRole('link', { name: /Use your Claude subscription/ })).toHaveAttribute('href', '/installations/55/subscriptions');
     expect(within(screen.getByTestId('provider-claude')).queryByRole('link', { name: /ChatGPT/ })).toBeNull();
     first.unmount();
     for (const nativeClaude of [async () => ({ ...base, codexAvailable: false }), async () => base, async () => { throw new Error('down'); }]) {
       const { unmount } = configPage(fakeApi({ config: vi.fn().mockResolvedValue(twoAgents()), nativeClaude }));
       await screen.findByTestId('provider-codex');
       await waitFor(() => expect(chatgpt()).toBeNull());
-      expect(within(screen.getByTestId('provider-claude')).getByRole('link', { name: /Use your Claude subscription/ })).toHaveAttribute('href', '/installations/55/claude');
+      expect(within(screen.getByTestId('provider-claude')).getByRole('link', { name: /Use your Claude subscription/ })).toHaveAttribute('href', '/installations/55/subscriptions');
       unmount();
     }
   });

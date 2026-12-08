@@ -143,12 +143,12 @@ export function AgentKeysPage({ api = defaultApi }: { api?: Api }) {
       {/* Subscriptions instead of keys: one row each, the link and its status on one line. */}
       <section className="flex flex-col divide-y divide-border rounded-lg border border-dashed border-border" aria-label="Use a subscription instead of a key">
         <div className="flex min-h-11 items-center px-4">
-          <Link className="auth-link inline-flex min-h-11 items-center" to={'/installations/' + id + '/claude'} state={{ connectClaude: true }}>Connect Claude account →</Link>
+          <Link className="auth-link inline-flex min-h-11 items-center" to={'/installations/' + id + '/subscriptions'} state={{ connectClaude: true }}>Connect Claude account →</Link>
         </div>
         {codex.available && (
           // The label stays on one line; at narrow widths the badge drops below it.
           <div className="flex min-h-11 flex-wrap items-center justify-between gap-x-3 px-4" data-testid="codex-chatgpt">
-            <Link className="auth-link inline-flex min-h-11 items-center whitespace-nowrap" to={'/installations/' + id + '/codex'}>Connect ChatGPT account →</Link>
+            <Link className="auth-link inline-flex min-h-11 items-center whitespace-nowrap" to={'/installations/' + id + '/subscriptions'}>Connect ChatGPT account →</Link>
             {codex.status && <StatusBadge tone={codex.status === 'Connected' ? 'success' : 'warning'} className="-mt-1 mb-2.5 shrink-0 whitespace-nowrap xs:my-0">{codex.status}</StatusBadge>}
           </div>
         )}

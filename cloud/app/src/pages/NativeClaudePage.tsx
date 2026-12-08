@@ -134,21 +134,21 @@ const triggerKey = (t: NativeClaudeTrigger) =>
   JSON.stringify([t.repositoryId, t.repository.toLowerCase(), t.label.toLowerCase()]);
 export function NativeClaudePage({ api = defaultApi }: { api?: Api }) {
   const { id } = useParams();
-  const calls = useMemo<SubscriptionApi>(() => ({
+  const calls = useMemo(() => claudeCalls(api), [api]);
+  return <SubscriptionConnectionPage key={id} api={calls} source={api} provider={CLAUDE} />;
+}
+function claudeCalls(api: Api): SubscriptionApi {
+  return {
     view: (...a) => api.nativeClaude(...a),
     setMode: (...a) => api.setNativeClaudeMode(...a),
     login: (...a) => api.nativeClaudeLogin(...a),
     waiting: (...a) => api.nativeClaudeWaiting(...a),
     start: (...a) => api.nativeClaudeStart(...a),
     restart: (...a) => api.nativeClaudeRestart(...a),
-  }), [api]);
-  return <SubscriptionConnectionPage key={id} api={calls} source={api} provider={CLAUDE} />;
+  };
 }
-
-/** Connect ChatGPT (#125): the Codex CLI on the owner's ChatGPT plan, beside Claude's page. */
-export function NativeCodexPage({ api = defaultApi }: { api?: CodexApi }) {
-  const { id } = useParams();
-  const calls = useMemo<SubscriptionApi>(() => ({
+function codexCalls(api: CodexApi): SubscriptionApi {
+  return {
     view: (...a) => api.nativeCodex(...a),
     // Codex's routing is always a list of triggers.
     setMode: (installationId, enabled, routing) => api.setNativeCodexMode(installationId, enabled, Array.isArray(routing) ? routing : undefined),
@@ -156,12 +156,80 @@ export function NativeCodexPage({ api = defaultApi }: { api?: CodexApi }) {
     waiting: (...a) => api.nativeCodexWaiting(...a),
     start: (...a) => api.nativeCodexStart(...a),
     restart: (...a) => api.nativeCodexRestart(...a),
-  }), [api]);
+  };
+}
+
+/** Connect ChatGPT (#125): the Codex CLI on the owner's ChatGPT plan, beside Claude's page. */
+export function NativeCodexPage({ api = defaultApi }: { api?: CodexApi }) {
+  const { id } = useParams();
+  const calls = useMemo(() => codexCalls(api), [api]);
   return <SubscriptionConnectionPage key={id} api={calls} source={api} provider={CODEX} />;
 }
 
-function SubscriptionConnectionPage({ api, source, provider: t }: { api: SubscriptionApi; source: object; provider: Provider }) {
+/**
+ * One Subscriptions page (#123): the installation's shared session holds the Claude login and
+ * the ChatGPT login (docs/shared-subscription-worker.md), each signed in and routed on its own.
+ * While one is signing in, the other is hidden so the sign-in has the page to itself.
+ */
+export function SubscriptionsPage({ api = defaultApi }: { api?: Api & CodexApi }) {
   const { id } = useParams();
+  const installationId = Number(id);
+  const claude = useMemo(() => claudeCalls(api), [api]);
+  const codex = useMemo(() => codexCalls(api), [api]);
+  const [active, setActive] = useState<Provider['id']>();
+  const [missing, setMissing] = useState<Record<Provider['id'], boolean>>({ claude: false, codex: false });
+  const [params] = useSearchParams();
+  const candidate = api as Partial<PackageRegistriesApi>;
+  const registriesApi = candidate.packageRegistries && candidate.setPackageRegistries ? (candidate as PackageRegistriesApi) : undefined;
+  const section = useMemo(() => (provider: Provider['id']): Section => ({
+    onFlow: (on) => setActive((current) => (on ? provider : current === provider ? undefined : current)),
+    onRequestMissing: (gone) => setMissing((m) => (m[provider] === gone ? m : { ...m, [provider]: gone })),
+  }), []);
+  const sections = useMemo(() => ({ claude: section('claude'), codex: section('codex') }), [section]);
+  return (
+    <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
+      {!active && <ClaudeNavigation />}
+      {!active && (
+        <Link className="auth-link" to={`/installations/${id}/keys`}>
+          ← Agent keys
+        </Link>
+      )}
+      {!active && (
+        <header>
+          <h1 className="text-2xl font-semibold">Subscriptions</h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Run Claude and Codex on your own Claude and ChatGPT plans instead of API keys. One environment holds both
+            sign-ins; each is connected and routed on its own, so a job can implement on one and review on the other.
+          </p>
+        </header>
+      )}
+      {params.get('request') && missing.claude && missing.codex && (
+        <Alert variant="error">Could not load the waiting job. You can still connect your accounts.</Alert>
+      )}
+      <div hidden={active !== undefined && active !== 'claude'}>
+        <SubscriptionConnectionPage key={`claude-${id}`} api={claude} source={api} provider={CLAUDE} section={sections.claude} />
+      </div>
+      <div hidden={active !== undefined && active !== 'codex'}>
+        <SubscriptionConnectionPage key={`codex-${id}`} api={codex} source={api} provider={CODEX} section={sections.codex} />
+      </div>
+      {!active && registriesApi && Number.isSafeInteger(installationId) && installationId > 0 && (
+        <PackageRegistries api={registriesApi} installationId={installationId} />
+      )}
+    </div>
+  );
+}
+
+/** A provider drawn inside the Subscriptions page rather than as a page of its own. */
+interface Section {
+  onFlow(active: boolean): void;
+  /** The `?request=` job is not this provider's (the page says so once, if neither has it). */
+  onRequestMissing(missing: boolean): void;
+}
+
+function SubscriptionConnectionPage({ api, source, provider: t, section }: { api: SubscriptionApi; source: object; provider: Provider; section?: Section }) {
+  const { id } = useParams();
+  // Inside the Subscriptions page, a deployment without this provider's endpoints shows nothing for it.
+  const [absent, setAbsent] = useState(false);
   // Shown when the client can load the list (the real one always can).
   const candidate = source as Partial<PackageRegistriesApi>;
   const registriesApi = candidate.packageRegistries && candidate.setPackageRegistries ? (candidate as PackageRegistriesApi) : undefined;
@@ -192,6 +260,9 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
   const [generationChanged, setGenerationChanged] = useState(false);
   const grantRequested = useRef(false);
   const generation = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    section?.onFlow(phase !== 'idle');
+  }, [section, phase]);
   useEffect(() => {
     if (phase === 'idle' && restoreFocus.current) {
       restoreFocus.current = false;
@@ -255,7 +326,8 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
           } catch (err) {
             if (err instanceof ApiError && [401, 403].includes(err.status)) throw err;
             requestMissing = err instanceof ApiError && err.status === 404;
-            if (live) setError(t.waitingLoadError);
+            if (live && section && requestMissing) section.onRequestMissing(true);
+            else if (live) setError(t.waitingLoadError);
           }
         }
         if (!next.startupFailed && !next.retired) recoveryRequested.current = false;
@@ -317,6 +389,10 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
       } catch (err) {
         if (live) {
           terminal = err instanceof ApiError && [401, 403, 404].includes(err.status);
+          if (terminal && section && err instanceof ApiError && err.status === 404 && t.id === 'codex') {
+            setAbsent(true);
+            return;
+          }
           if (terminal) {
             flow.current = false;
             setPhase('idle');
@@ -348,7 +424,7 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
       window.removeEventListener('focus', wake);
       document.removeEventListener('visibilitychange', wake);
     };
-  }, [api, t, installationId, requestId, connectRequested, navigate, location.pathname, location.search]);
+  }, [api, t, section, installationId, requestId, connectRequested, navigate, location.pathname, location.search]);
   useEffect(() => {
     const receive = (event: MessageEvent) => {
       if (
@@ -394,7 +470,7 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
       const replacement = view?.upgrade ?? view?.updateAvailable ?? view?.recovery;
       if (replacement?.state === 'stopping') return;
       const updated =
-        replacement?.state === 'required'
+        replacement?.state === 'required' || view?.sessionHoldsLogin === false
           ? await api.restart(installationId)
           : await api.start(installationId);
       if (version === revision.current) setView(updated);
@@ -429,7 +505,13 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
     view?.worker?.online === true &&
     view.worker.status === 'connected' &&
     phase === 'idle';
-  const upgradeBusy = view?.upgrade ? (view.upgradeBlocked ?? Boolean(view.worker?.busy)) : Boolean(view?.worker?.busy);
+  const upgradeBusy = view?.upgrade
+    ? (view.upgradeBlocked ?? Boolean(view.worker?.busy))
+    : view?.sessionHoldsLogin === false
+      ? Boolean(view.restartBlocked ?? view.worker?.busy)
+      : Boolean(view?.worker?.busy);
+  const other = t.id === 'claude' ? 'ChatGPT' : 'Claude';
+  if (absent) return null;
   // Claude's page defaults to every Claude workflow: a saved list (an earlier choice) is kept as it is.
   const everyWorkflow = t.id === 'claude' && (view?.all === true || (view?.triggers ?? []).length === 0);
   const routing = draft ?? (everyWorkflow ? { all: true, list: view?.excluded ?? [] } : { all: false, list: view?.triggers ?? [] });
@@ -441,14 +523,14 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
   // Saved entries no longer published stay listed, so they can be cleared.
   const options = new Map([...((routing.all ? view?.excluded : view?.triggers) ?? []).map((t) => [triggerKey(t), t] as const), ...available]);
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
-      {phase === 'idle' && t.id === 'claude' && <ClaudeNavigation />}
-      {phase === 'idle' && (
+    <div className={section ? 'flex flex-col gap-6' : 'mx-auto flex w-full max-w-3xl flex-col gap-6'}>
+      {phase === 'idle' && !section && t.id === 'claude' && <ClaudeNavigation />}
+      {phase === 'idle' && !section && (
         <Link className="auth-link" to={`/installations/${id}/keys`}>
           ← Agent keys
         </Link>
       )}
-      {phase === 'idle' && (
+      {phase === 'idle' && !section && (
         <header>
           <h1 ref={title} tabIndex={-1} className="text-2xl font-semibold">
             {t.title}
@@ -456,6 +538,14 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
           <p className="mt-2 text-sm text-muted-foreground">
             {t.subtitle}
           </p>
+        </header>
+      )}
+      {phase === 'idle' && section && (
+        <header className="border-t border-border pt-6 first:border-t-0 first:pt-0">
+          <h2 ref={title} tabIndex={-1} className="text-xl font-semibold">
+            {t.title}
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">{t.subtitle}</p>
         </header>
       )}
       {error && <Alert variant="error">{error}</Alert>}
@@ -552,6 +642,13 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                   )}
                   {view.startupFailed && (
                     <Alert variant="error">{t.startupFailed}</Alert>
+                  )}
+                  {view.sessionHoldsLogin === false && !view.retired && (
+                    <p role="status">
+                      Your current environment was started before it could hold both sign-ins, so it has only your{' '}
+                      {other} login. {t.reconnect} restarts it: the next environment holds both, and you sign in to{' '}
+                      {other} again too.
+                    </p>
                   )}
                   {upgradeBusy && !ready && (
                     <p role="status">Wait for the current job to finish before reconnecting.</p>
@@ -789,28 +886,7 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                   </CardBody>
                 </Card>
               )}
-              {t.id === 'claude' && view.codexAvailable === true && (
-                <Card>
-                  <CardHeader>
-                    <CardTitle>Connect ChatGPT</CardTitle>
-                  </CardHeader>
-                  <CardBody className="flex flex-col gap-3">
-                    <p className="text-sm text-muted-foreground">
-                      Run Codex on your ChatGPT plan instead of an OpenAI API key. It has its own environment and sign-in,
-                      next to this one.
-                    </p>
-                    <Link className="auth-link" to={`/installations/${installationId}/codex`}>
-                      ChatGPT account →
-                    </Link>
-                  </CardBody>
-                </Card>
-              )}
-              {t.id === 'codex' && (
-                <Link className="auth-link" to={`/installations/${installationId}/claude`}>
-                  Claude account →
-                </Link>
-              )}
-              {view.configured && registriesApi && (
+              {view.configured && registriesApi && !section && (
                 <PackageRegistries api={registriesApi} installationId={installationId} />
               )}
               {!view.configured && (

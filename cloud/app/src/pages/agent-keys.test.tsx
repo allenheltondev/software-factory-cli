@@ -198,8 +198,8 @@ describe('AgentKeysPage', () => {
 
     it('links to the Codex page when the deployment can run Codex on a ChatGPT plan, and leaves Claude\'s link as it was', async () => {
       show(fakeApi({ agentKeys: async () => view(), nativeClaude: async () => ({ ...base, codexAvailable: true }) }));
-      expect(await screen.findByRole('link', { name: 'Connect ChatGPT account →' })).toHaveAttribute('href', '/installations/55/codex');
-      expect(screen.getByRole('link', { name: 'Connect Claude account →' })).toHaveAttribute('href', '/installations/55/claude');
+      expect(await screen.findByRole('link', { name: 'Connect ChatGPT account →' })).toHaveAttribute('href', '/installations/55/subscriptions');
+      expect(screen.getByRole('link', { name: 'Connect Claude account →' })).toHaveAttribute('href', '/installations/55/subscriptions');
     });
 
     it('is hidden when Codex is not available, and when the read fails', async () => {

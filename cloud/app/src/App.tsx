@@ -1,4 +1,4 @@
-import { Link, Route, Routes } from 'react-router';
+import { Link, Navigate, Route, Routes, useLocation, useParams } from 'react-router';
 import { EmptyState } from '@readysetcloud/ui';
 import { AuthProvider } from '@readysetcloud/ui/auth';
 import type { ApiClient } from './api/client';
@@ -10,7 +10,7 @@ import { InstallationsPage } from './pages/InstallationsPage';
 import { GitHubCallbackPage } from './pages/GitHubCallbackPage';
 import { AgentKeysPage } from './pages/AgentKeysPage';
 import { RoutinesPage } from './pages/RoutinesPage';
-import { NativeClaudePage, NativeCodexPage } from './pages/NativeClaudePage';
+import { SubscriptionsPage } from './pages/NativeClaudePage';
 import { WorkflowPage } from './pages/WorkflowPage';
 import { JobPage } from './pages/JobPage';
 import { AdminPage } from './pages/AdminPage';
@@ -62,8 +62,9 @@ export function App({ api }: { api?: ApiClient }) {
           <Route path="installations/:id/workflows/:workflowId" element={<WorkflowPage api={api} />} />
           <Route path="installations/:id/keys" element={<AgentKeysPage api={api} />} />
           <Route path="installations/:id/routines" element={<RoutinesPage api={api} />} />
-          <Route path="installations/:id/claude" element={<NativeClaudePage api={api} />} />
-          <Route path="installations/:id/codex" element={<NativeCodexPage api={api} />} />
+          <Route path="installations/:id/subscriptions" element={<SubscriptionsPage api={api} />} />
+          <Route path="installations/:id/claude" element={<SubscriptionsRedirect />} />
+          <Route path="installations/:id/codex" element={<SubscriptionsRedirect />} />
           <Route path="installations/:id/config" element={<ConfigPage api={api} />} />
           <Route path="installations/:id/config/history" element={<ConfigHistoryPage api={api} />} />
           <Route path="admin" element={<AdminPage api={api} />} />
@@ -73,4 +74,11 @@ export function App({ api }: { api?: ApiClient }) {
       </Routes>
     </AuthProvider>
   );
+}
+
+/** The Claude and ChatGPT pages became one Subscriptions page (#123): old links keep their `?request=` and entry state. */
+function SubscriptionsRedirect() {
+  const { id } = useParams();
+  const { search, state } = useLocation();
+  return <Navigate replace to={{ pathname: `/installations/${id}/subscriptions`, search }} state={state} />;
 }

@@ -247,7 +247,7 @@ export function ConfigPage({ api = defaultApi }: { api?: ConfigApi }) {
         </div>
         <span className="flex flex-wrap gap-4">
           {/* On the simple page the Claude card has this link, beside the key it replaces. */}
-          {!simple && <Link className="auth-link" to={`/installations/${installationId}/claude`}>Claude subscription routing</Link>}
+          {!simple && <Link className="auth-link" to={`/installations/${installationId}/subscriptions`}>Subscription routing</Link>}
           {!simple && isSimple(config) && (
             <button type="button" className="auth-link" onClick={() => setMode('simple')}>
               Simple view

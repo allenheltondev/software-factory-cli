@@ -1,9 +1,11 @@
 # One subscription VM per installation, holding both logins
 
-**Status: design reviewed 2026-12-08.** Decisions from review are at the end. **Built:** the
-per-CLI identity split and the worker's side of a shared session (run hook `logins`, per-login
-readiness, the job's logins from the assignment), checked by `security-check.mjs`. **Not built
-yet:** everything under "Cloud" below (sessions, waits, dispatch, the console page).
+**Status: built 2026-12-08, not yet run against real accounts.** Decisions from review are at the
+end. The per-CLI identity split and the worker's side of a shared session (run hook `logins`,
+per-login readiness, the job's logins from the assignment) are checked by `security-check.mjs`;
+Cloud's side (the session's `logins`, per-login waits and readiness, independent dispatch, the
+enqueue fence on both routings, the broker's key drop, the image's `logins` capability and the
+Subscriptions page) is covered by the server and console tests.
 
 Today Cloud runs a managed session per installation **and provider**
 ([codex-subscription.md](codex-subscription.md), "Cloud: a Codex session per installation"): Claude
@@ -216,8 +218,9 @@ In `cloud/server/src/jobs/launch.ts`, with `claudeTakes` from the routing change
    for a delivery that provider could take, the delivery fails retryably; nothing falls back to an
    API key.
 4. Pinned work (a revision, a CI fix, a console retry) inherits its origin's `logins` and worker.
-   Origins on `managed-codex-<id>` move to `managed-<id>` once no Codex-only session is live: the
-   same ChatGPT subscription on another VM, never an API key.
+   Origins on `managed-codex-<id>` move to `managed-<id>` with `logins: ["codex"]`: no new work goes
+   to a Codex-only VM, so it runs on the same ChatGPT subscription on the shared VM, never on an API
+   key.
 5. **Keys.** The launcher records `agentKeys` without the key of every provider in `logins`, and the
    broker (`jobAgentKeys`) drops them again from `job.native.logins` (falling back to the worker id's
    provider for older jobs). The keys of agents not on a subscription stay BYOK.
@@ -235,8 +238,12 @@ One page, *Subscriptions* (`/installations/<id>/subscriptions`; `/claude` and `/
 it), as issue #123 planned: one session status (starting, running until, offline) and a card per
 account (Claude, ChatGPT), each with its own state, its own Sign in button opening its own private
 frame, and its own routing choices (Claude's every-workflow / pick-list from the routing change;
-Codex's pick list). Starting the VM is one action shared by both cards. Agent keys and waiting
-notices link here.
+Codex's pick list). Starting the VM is one action shared by both cards. Agent keys, readiness
+fixes and waiting notices link here. A waiting notice's `?request=` is looked up by both cards; the
+page says the request is missing only when neither has it. Where the live session was started
+before it could hold ChatGPT (`sessionHoldsLogin: false`), the ChatGPT card says so and its
+*Reconnect ChatGPT* restarts the session (the next one holds both, and Claude is signed in again
+too); it is disabled while that session has active, settling or queued work (`restartBlocked`).
 
 ## Rollout
 
@@ -250,8 +257,8 @@ notices link here.
    `CODEX_SESSION` is requested, and no new work is dispatched to `managed-codex-<id>`. The deploy
    still retires nothing:
    - a live Claude session without `logins` keeps serving Claude until it ends (at most eight hours);
-     *Connect ChatGPT* on that installation says the next session will hold both logins, and
-     *Restart with ChatGPT* uses the existing idle-only restart fence (never with active, settling or
+     the ChatGPT card on that installation says the next session will hold both logins, and its
+     *Reconnect ChatGPT* uses the existing idle-only restart fence (never with active, settling or
      queued work);
    - a live Codex-only session is left to end on its own idle or lifetime deadline. Cleanup, capacity
      settlement and retirement still read `CODEX_SESSION` rows and Codex leases so it ends cleanly,

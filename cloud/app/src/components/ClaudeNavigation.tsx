@@ -7,7 +7,7 @@ export function ClaudeNavigation() {
   return (
     <nav aria-label="Claude settings" className="flex flex-wrap gap-2 border-b border-border pb-3">
       {[
-        { to: `${base}/claude`, label: 'Subscription' },
+        { to: `${base}/subscriptions`, label: 'Subscriptions' },
         { to: `${base}/routines`, label: 'Scheduled tasks' },
       ].map(({ to, label }) => (
         <NavLink key={to} to={to} className={({ isActive }) =>

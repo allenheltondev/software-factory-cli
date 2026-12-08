@@ -235,6 +235,10 @@ export interface NativeClaudeView {
   available?: boolean;
   /** Claude's page: whether Connect ChatGPT can be offered on this deployment. */
   codexAvailable?: boolean;
+  /** The live session was started before it could hold this login (a Claude-only one): Restart adds it. */
+  sessionHoldsLogin?: false;
+  /** With `sessionHoldsLogin`: a job is running or queued there, so Restart waits for it. */
+  restartBlocked?: boolean;
   /** A reserved session is booting; readiness still requires its live heartbeat. */
   preparing?: boolean;
   startupFailed?: boolean;

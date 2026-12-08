@@ -124,7 +124,7 @@ describe('repository readiness in the console (#137)', () => {
     expect(screen.getByTestId('readiness-acme/web').querySelector('summary')).toHaveTextContent('Paused');
   });
 
-  it('shows the Codex subscription check under its own name, with its fix on the ChatGPT page (#200)', async () => {
+  it('shows the Codex subscription check under its own name, with its fix on the Subscriptions page (#200)', async () => {
     show(vi.fn().mockResolvedValue(report({
       repositories: [{
         repository: 'acme/web', repositoryId: 9, status: 'action_needed',
@@ -140,7 +140,7 @@ describe('repository readiness in the console (#137)', () => {
     expect(codex).toHaveTextContent('Codex subscription');
     expect(codex).not.toHaveTextContent('Claude');
     expect(codex).toHaveTextContent('Failing');
-    expect(within(codex).getByRole('link', { name: 'Sign in with ChatGPT' })).toHaveAttribute('href', '/installations/55/codex');
+    expect(within(codex).getByRole('link', { name: 'Sign in with ChatGPT' })).toHaveAttribute('href', '/installations/55/subscriptions');
     // Claude's check keeps its heading.
     expect(within(web).getByTestId('check-subscription')).toHaveTextContent('Claude subscription');
   });
