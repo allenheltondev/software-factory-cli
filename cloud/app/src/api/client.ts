@@ -259,6 +259,8 @@ export interface NativeClaudeView {
   /** Claude's page: every Claude workflow uses the subscription, less `excluded`. Absent on Codex's. */
   all?: boolean;
   excluded?: NativeClaudeTrigger[];
+  /** Claude's page: listed triggers whose Codex workflows run on the ChatGPT plan (Codex routing on). */
+  codexHeld?: NativeClaudeTrigger[];
   configured: boolean;
   enabled: boolean;
   repository?: string;

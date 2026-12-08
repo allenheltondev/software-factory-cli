@@ -68,12 +68,18 @@ export function createNativeSettingsService(d: {
    * subscription holds. A hold counts only where the other provider could take the trigger (its
    * workflow needs that provider's key too); the holds are read only while that routing is on.
    */
-  async function offeredTriggers(tenant?: Tenant): Promise<NativeTrigger[]> {
+  /**
+   * `offered`: what this provider's list may choose (held ones left out). `eligible`: every trigger
+   * whose workflows need this provider's key, held or not: Claude's page may keep any of them on the
+   * API key, since a held label can also carry another actor's workflow that only Claude can take
+   * (route.ts, claudeTakes; Codex still takes its own). `held`: those the other subscription holds.
+   */
+  async function triggerChoices(tenant?: Tenant): Promise<{ offered: NativeTrigger[]; eligible: NativeTrigger[]; held: NativeTrigger[] }> {
     const all = await availableTriggers(tenant);
-    const offer = (list: typeof all) => list.map(({ shared: _shared, ...t }) => t);
-    if (!d.otherTriggers || !tenant) return offer(all);
-    const taken = await d.otherTriggers(tenant.installationId).catch(() => [] as NativeTrigger[]);
-    return offer(all.filter((t) => !(t.shared && taken.some((other) => sameNativeTrigger(other, t)))));
+    const strip = (list: typeof all) => list.map(({ shared: _shared, ...t }) => t);
+    const taken = d.otherTriggers && tenant ? await d.otherTriggers(tenant.installationId).catch(() => [] as NativeTrigger[]) : [];
+    const isHeld = (t: (typeof all)[number]) => t.shared && taken.some((other) => sameNativeTrigger(other, t));
+    return { offered: strip(all.filter((t) => !isHeld(t))), eligible: strip(all), held: strip(all.filter(isHeld)) };
   }
 
   /**
@@ -106,7 +112,7 @@ export function createNativeSettingsService(d: {
     const [mode, worker, available] = await Promise.all([
       d.mode.snapshot(r.installationId, r.workerId),
       d.workers.get(r.installationId, r.workerId),
-      offeredTriggers(membership?.tenant),
+      triggerChoices(membership?.tenant),
     ]);
     const stale = !worker || worker.microvmId !== r.microvmId || worker.imageVersion !== r.imageVersion || worker.fenced === true || now() - worker.heartbeatAt > 60_000;
     const managed = r !== d.route ? d.managed : undefined;
@@ -144,7 +150,10 @@ export function createNativeSettingsService(d: {
       triggers: mode.triggers ?? legacyNativeTriggers(r),
       // Claude's page: every Claude workflow uses the subscription, less these (route.ts, claudeTakes).
       ...(provider === 'claude' ? { all: mode.all === true, excluded: mode.excluded ?? [] } : {}),
-      availableTriggers: available,
+      // Claude's page lists every Claude trigger, marking those whose Codex workflows the ChatGPT
+      // plan takes; its list of picks may still choose only the others (`update`).
+      availableTriggers: provider === 'claude' ? available.eligible : available.offered,
+      ...(provider === 'claude' ? { codexHeld: available.held } : {}),
       repository: r.repository,
       labels: r.labels,
       worker: worker ? {
@@ -269,14 +278,17 @@ export function createNativeSettingsService(d: {
       const triggers = all ? undefined : selection ? unique(selection) : mode.triggers;
       const excluded = everyWorkflow ? unique(everyWorkflow.excluded) : mode.excluded ?? [];
       if (selection || everyWorkflow) {
-        const available = await offeredTriggers(context.tenant);
+        const choices = await triggerChoices(context.tenant);
         const reachable = new Set(context.repositories.map((repo) => repo.id));
-        const offered = (item: NativeTrigger) => reachable.has(item.repositoryId) && available.some((trigger) => sameNativeTrigger(trigger, item));
+        const within = (list: NativeTrigger[]) => (item: NativeTrigger) => reachable.has(item.repositoryId) && list.some((trigger) => sameNativeTrigger(trigger, item));
+        const offered = within(choices.offered);
+        // Any Claude trigger may be kept on the API key, a held one included (triggerChoices).
+        const excludable = within(choices.eligible);
         if (selection?.some((item) => !offered(item))) {
           throw new FlowError('invalid_settings', 409, 'Choose triggers from reachable repositories in the active configuration');
         }
         // An exclusion already saved may name a trigger since unpublished: it is kept, never refused.
-        if (everyWorkflow?.excluded.some((item) => !offered(item) && !(mode.excluded ?? []).some((kept) => sameNativeTrigger(kept, item)))) {
+        if (everyWorkflow?.excluded.some((item) => !excludable(item) && !(mode.excluded ?? []).some((kept) => sameNativeTrigger(kept, item)))) {
           throw new FlowError('invalid_settings', 409, 'Keep on the API key only triggers from reachable repositories in the active configuration');
         }
       }

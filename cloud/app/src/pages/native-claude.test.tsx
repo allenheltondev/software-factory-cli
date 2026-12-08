@@ -116,6 +116,20 @@ describe('guided Claude connection', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(setNativeClaudeMode).toHaveBeenCalledWith(55, false, { all: true, excluded: [] }));
   });
+  it('marks a label whose Codex workflows use the ChatGPT plan, and still lets it be kept on the API key', async () => {
+    const user = userEvent.setup();
+    const held: NativeClaudeView = { ...ready, triggers: [], all: true, excluded: [], codexHeld: [trigger] };
+    const setNativeClaudeMode = vi.fn().mockResolvedValue({ ...held, excluded: [trigger] });
+    show(fakeApi({ nativeClaude: async () => held, setNativeClaudeMode }));
+    const box = await screen.findByRole('checkbox', { name: /its Codex workflows use the ChatGPT plan/ });
+    expect(box).toBeEnabled();
+    await user.click(box);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(setNativeClaudeMode).toHaveBeenCalledWith(55, false, { all: true, excluded: [trigger] }));
+    // A list of picks cannot take it from Codex.
+    await user.click(screen.getByRole('radio', { name: /Only the ones I pick/ }));
+    expect(screen.getByRole('checkbox', { name: /on the ChatGPT plan/ })).toBeDisabled();
+  });
   it('requires confirmation before enabling billing', async () => {
     const user = userEvent.setup();
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);

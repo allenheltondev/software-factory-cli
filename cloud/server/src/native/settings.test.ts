@@ -162,15 +162,18 @@ describe('Claude subscription mode in the installation app', () => {
     expect(codexHolds({ enabled: true, revision: 1 })).toEqual([]);
   });
 
-  it('lists for Claude a trigger a Codex selection names that Codex could not take, and lets the owner keep it on the API key', async () => {
+  it('lets Claude’s page keep any Claude trigger on the API key, marking those whose Codex workflows the ChatGPT plan takes', async () => {
     const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
     member.mockResolvedValue({ tenant });
     configContext.mockResolvedValue({ tenant, repositories: [{ id: 9 }, { id: 10 }] });
     const getConfigVersion = vi.fn().mockResolvedValue({ dispatch: { repositories: {
-      // Republished as Claude-only since Codex chose it: Codex cannot take it.
+      // Republished as Claude-only since Codex chose it: Codex cannot take it, so it is not held.
       'acme/claude': { id: 9, keys: ['ANTHROPIC_API_KEY'], triggers: [{ label: 'updraft' }] },
-      // Needs both keys: Codex takes it while its routing is on, so Claude's page does not offer it.
-      'acme/both': { id: 10, keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], triggers: [{ label: 'updraft' }] },
+      // One label, two actors: pat's workflow needs both keys (Codex takes it), sam's only Claude's.
+      'acme/both': { id: 10, keys: ['ANTHROPIC_API_KEY'], triggers: [
+        { label: 'updraft', actors: ['pat'], keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] },
+        { label: 'updraft', actors: ['sam'] },
+      ] },
     } } });
     const stale = { repository: 'acme/claude', repositoryId: 9, label: 'updraft' };
     const held = { repository: 'acme/both', repositoryId: 10, label: 'updraft' };
@@ -179,10 +182,13 @@ describe('Claude subscription mode in the installation app', () => {
       setEnabled: async (_, __, ___, expected) => { saved.push(expected); return true; } };
     const service = createNativeSettingsService({ github, route, mode: modeStore, workers, store: { getConfigVersion }, now: () => now,
       otherTriggers: async () => [stale, held] });
-    expect(await service.view(caller, 55)).toMatchObject({ availableTriggers: [stale] });
-    await service.update(caller, 55, true, undefined, { excluded: [stale] });
-    expect(saved.at(-1)).toMatchObject({ all: true, excluded: [stale] });
-    await expect(service.update(caller, 55, true, undefined, { excluded: [held] })).rejects.toThrow('reachable repositories');
+    expect(await service.view(caller, 55)).toMatchObject({ availableTriggers: [stale, held], codexHeld: [held] });
+    // sam's Claude-only workflow on the held label runs on Claude: the owner can keep it on the API key.
+    await service.update(caller, 55, true, undefined, { excluded: [stale, held] });
+    expect(saved.at(-1)).toMatchObject({ all: true, excluded: [stale, held] });
+    // A list of picks still cannot choose a held trigger: one route per trigger there, as before.
+    await expect(service.update(caller, 55, true, [held])).rejects.toThrow('reachable repositories');
+    expect(await service.update(caller, 55, true, [stale])).toBeDefined();
     member.mockResolvedValue(undefined);
     configContext.mockResolvedValue({});
   });

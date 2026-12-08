@@ -30,10 +30,11 @@ describe('Claude subscription for every Claude workflow', () => {
     const payload = { action: 'labeled', issue: { number: 12 }, label: { name: 'updraft' }, sender: { login: 'pat' }, repository: { id: 9, full_name: 'acme/web' } };
     return { installationId: 55, deliveryId, body: JSON.stringify(payload), payload, ...overrides };
   };
-  async function publish(keys: string[]) {
-    const version = await store.createConfigVersion(55, { sha256: keys.join(), files: [], publishedBy: 's', publishedAt: '', dispatch: dispatchRules({
+  /** `null`: a version published before keys were recorded with it (its bundle says them). */
+  async function publish(keys: string[] | null) {
+    const version = await store.createConfigVersion(55, { sha256: keys?.join() ?? 'legacy', files: [], publishedBy: 's', publishedAt: '', dispatch: dispatchRules({
       dispatch: { allowedActors: ['pat'] }, repositories: { 'acme/web': { id: 9, workflows: [{ trigger: { label: 'updraft' } }] } },
-    }, { keysFor: () => keys }) });
+    }, keys ? { keysFor: () => keys } : {}) });
     await store.markConfigReady(55, version as number);
     await store.activateConfig(55, version as number);
   }
@@ -65,6 +66,21 @@ describe('Claude subscription for every Claude workflow', () => {
     const result = await createLauncher(deps)(request());
     expect(result).toMatchObject({ status: 202, disposition: 'launched', jobId: waitingId(55, 'delivery-1') });
     expect((await store.getJob(result.jobId!))!.native?.workerId).toBe('managed-55');
+    expect(runs).toEqual([]);
+  });
+
+  it('routes a workflow published before keys were recorded on what its bundle says it runs', async () => {
+    await publish(null);
+    const forEvent = vi.fn(async () => ['ANTHROPIC_API_KEY']);
+    deps.bundleKeys = { forEvent } as unknown as NonNullable<LaunchDeps['bundleKeys']>;
+    deps.resolveNative = async () => binding('claude', { all: true });
+    const result = await createLauncher(deps)(request());
+    expect(result).toMatchObject({ disposition: 'launched', jobId: waitingId(55, 'delivery-1') });
+    const job = (await store.getJob(result.jobId!))!;
+    expect(job.native?.workerId).toBe('managed-55');
+    // Read once, and the same keys are the job's: its own provider's dropped, as for any subscription job.
+    expect(forEvent).toHaveBeenCalledTimes(1);
+    expect(job.agentKeys).toEqual([]);
     expect(runs).toEqual([]);
   });
 

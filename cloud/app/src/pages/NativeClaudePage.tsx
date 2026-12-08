@@ -436,6 +436,7 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
   const selection = routing.list;
   const routingToSave = (): NativeRouting => (routing.all ? { all: true, excluded: routing.list } : routing.list);
   const available = new Map((view?.availableTriggers ?? []).map((t) => [triggerKey(t), t]));
+  const codexHeld = new Set((view?.codexHeld ?? []).map(triggerKey));
   // Saved entries no longer published stay listed, so they can be cleared.
   const options = new Map([...((routing.all ? view?.excluded : view?.triggers) ?? []).map((t) => [triggerKey(t), t] as const), ...available]);
   return (
@@ -740,7 +741,12 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                             type="checkbox"
                             checked={checked}
                             disabled={
-                              !view.owner || busy || Boolean(view.worker?.busy) || (!available.has(key) && !listed)
+                              !view.owner ||
+                              busy ||
+                              Boolean(view.worker?.busy) ||
+                              (!available.has(key) && !listed) ||
+                              // A list of picks takes a trigger Codex holds only away from Codex: not offered.
+                              (!routing.all && codexHeld.has(key) && !listed)
                             }
                             onChange={(event) => {
                               const add = routing.all ? !event.target.checked : event.target.checked;
@@ -753,6 +759,11 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                           <span>
                             {trigger.repository} · {trigger.label}
                             {!available.has(key) && ' (no longer published)'}
+                            {available.has(key) &&
+                              codexHeld.has(key) &&
+                              (routing.all
+                                ? ' · its Codex workflows use the ChatGPT plan'
+                                : ' (on the ChatGPT plan)')}
                           </span>
                         </label>
                       );
