@@ -803,7 +803,7 @@ let prompt = ''; process.stdin.on('data', (x) => prompt += x); process.stdin.on(
     assert.equal(fs.statSync(lockFile).uid, claudeUid, label);
   }
   results.push('startup as the image runs it: root-owned workRoot, fresh disposable tmpfs home and earlier durable home with a root-owned lock, each with and without Codex, start and run');
-  console.log(JSON.stringify({ passed: results, limitations: ['Synthetic Claude and Codex CLIs, not a model call; the real Codex tool surface under these flags needs live verification', 'Local durable directories, not deployed EFS access points', 'The loopback drop for the sign-in ports is nftables, checked by the runner self-test and unit tests, not here', 'No AWS replacement or subscription end-to-end proof'] }, null, 2));
+  console.log(JSON.stringify({ passed: results, limitations: ['Synthetic Claude and Codex CLIs, not a model call; the real Codex tool surface under these flags needs live verification', 'Local durable directories, not deployed EFS access points', 'The loopback drop for the sign-in ports is nftables: installed and proved with real connections at every boot (login-ports.mjs), and unit-tested, not here', 'No AWS replacement or subscription end-to-end proof'] }, null, 2));
 } finally {
   await probe?.close();
   await service?.close();

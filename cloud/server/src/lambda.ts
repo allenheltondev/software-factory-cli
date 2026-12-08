@@ -188,7 +188,8 @@ const app = createApp({
             sessions: { ...managedWorker.sessions,
               // A sign-in request parked on a Codex-only session before is still found.
               get: async (id: number, job: string) => (await managedWorker.sessions.get(id, job)) ?? managedCodexWorker.sessions.get(id, job) },
-            grant: (route) => browserLoginGrant(managedWorker.imageArn, route, '/codex-login') },
+            // Codex's listener port is the session image's (8082; 8081 before the per-CLI ports).
+            grant: (route) => browserLoginGrant(managedWorker.imageArn, route, '/codex-login', managedCodexWorker.loginPort) },
           modeWorkerId: (id) => managedWorkerId(id, 'codex'),
           mode: createNativeModeStore(tableName), workers: createNativeStore(tableName) }) } : {}),
         workflows: createWorkflowService({ store: createDynamoWorkflowStore(tableName), jobs: store, pauses: store, github }),

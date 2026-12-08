@@ -1,4 +1,4 @@
-import { createImageCapabilities, createImagePolicies, imageDecision, type ImageCapabilityReader } from './image-policy.js';
+import { codexLoginPort, createImageCapabilities, createImagePolicies, imageDecision, type ImageCapabilityReader } from './image-policy.js';
 import { createHmac } from 'node:crypto';
 import {
   GetMicrovmCommand,
@@ -61,6 +61,15 @@ export function managedClaude(
   /** Whether a new session on this image version holds both logins. */
   async function shared(version = imageVersion!): Promise<boolean> {
     return (await capabilities(version)).logins;
+  }
+  /**
+   * The sign-in listener's port on a VM of this image version: Claude's is 8081 on every image;
+   * Codex's is 8082, or 8081 on an image from before the port split (image-policy.ts). A retained
+   * session keeps its image, so its grant follows that image, not the deployed one.
+   */
+  async function loginPort(version: string): Promise<8081 | 8082> {
+    if (provider !== 'codex') return 8081;
+    return codexLoginPort(await capabilities(version));
   }
   const sessions = createManagedSessions(env.TABLE_NAME ?? '', undefined, provider);
   const workers = createNativeStore(env.TABLE_NAME ?? '');
@@ -505,6 +514,7 @@ export function managedClaude(
     available,
     shared,
     holds,
+    loginPort,
     route,
     start,
     stop,

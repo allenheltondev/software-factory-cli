@@ -28,7 +28,7 @@ export function createNativeSettingsService(d: {
     sessions: Pick<ClaudeSessions, 'get'> & Partial<Pick<ClaudeSessions, 'pending' | 'session'>>;
     /** Whether the installation's live session holds this page's login (a Claude-only one from before does not). */
     holds?(id: number, login: NativeProvider): Promise<boolean>;
-    grant(route: NativeRoute): (() => Promise<{ url: string; token: string; port: number; expiresAt?: string }>) | undefined;
+    grant(route: NativeRoute): (() => Promise<{ url: string; token: string; port: number; legacyPort?: true; expiresAt?: string }>) | undefined;
   };
   mode: NativeModeStore;
   workers: NativeStore;

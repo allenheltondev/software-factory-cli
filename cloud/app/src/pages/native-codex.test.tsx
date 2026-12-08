@@ -83,6 +83,11 @@ describe('Connect ChatGPT', () => {
 });
 
 describe('isolated ChatGPT device-code document', () => {
+  it("accepts Claude's port 8081 only for a session the server flags as on an image before the split", () => {
+    expect(() => codexLoginFrame({ ...grant, port: 8081, legacyPort: true })).not.toThrow();
+    expect(() => codexLoginFrame({ ...grant, port: 8082, legacyPort: true })).not.toThrow();
+    expect(() => codexLoginFrame({ ...grant, port: 9000, legacyPort: true })).toThrow();
+  });
   it.each([
     { url: 'wss://worker.on.aws/claude-login' },
     { url: 'https://worker.on.aws/codex-login' },
