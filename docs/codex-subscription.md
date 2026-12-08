@@ -89,8 +89,9 @@ away from repository code. Codex uses the same boundary:
 
 ```text
 root supervisor
-  ├─ official Codex CLI, native binary (credential UID 1001), private cwd
-  │    HOME = CODEX_HOME = <credential home>/codex (0700; auth.json, CLI-owned)
+  ├─ official Codex CLI, native binary (its own credential UID 1002), private cwd
+  │    HOME = CODEX_HOME = /var/lib/updraft-native-codex/home (0700; auth.json, CLI-owned),
+  │    a sibling of Claude's home (UID 1001), each beneath its own private local parent
   │    only MCP tool: updraft.exec ──► trusted shim ──► private Unix socket
   └─ bubblewrap job sandbox (UID 1000): worktree mounts only, fresh HOME,
        new PID/mount/user/network namespaces, no credential home, no network
@@ -173,16 +174,21 @@ Other parts of the boundary:
   (`codex-rs/hooks/src/engine/mod.rs`); on top of that the supervisor refuses to start Codex (and
   reports it unavailable) if `hooks.json` or `hooks` exists in CODEX_HOME. Only the credential
   identity can write there.
-- **Separate home.** Codex has its own 0700 home (`HOME = CODEX_HOME = <credential home>/codex`),
-  so it never starts in Claude's home. Both CLIs still run as one credential identity, so a
-  breakout of one CLI process could read the other's login. A separate UID per CLI (and a
-  separate EFS access point) is a follow-up.
+- **Separate identity and home.** Codex runs as its own credential identity (UID/GID 1002,
+  `updraft-codex`) in its own home (`HOME = CODEX_HOME = /var/lib/updraft-native-codex/home`), a
+  sibling of Claude's (1001, `/var/lib/updraft-native-auth/home`). Each home has its own private
+  local parent, its own storage (a tmpfs or an EFS access point of its own), its own supervisor
+  lock and its own sign-in listener, so a breakout of one CLI process reaches only its own login
+  ([shared-subscription-worker.md](shared-subscription-worker.md) has the threat model). The
+  worker config names Codex's identity and home with its executable, or the worker refuses to
+  start; a Codex login left in Claude's home from before the split stops Codex (never read or
+  moved) until an operator signs it out and removes it.
 - **Native binary.** The worker config names the official native executable (resolved by
   `install.sh` from the platform package, as `bin/codex.js` resolves it), and `trustedFile`
   checks that binary and its directories; the npm wrapper is refused.
-- **Root never touches credential-writable paths.** CODEX_HOME is created by the credential
-  identity (`setpriv … mkdir -m 0700`), then only `lstat`-checked by root (a real directory it
-  owns, private); a link stops startup. The credential home's lock is taken as the credential
+- **Root never touches credential-writable paths.** Each home is created by the mount step for its
+  own identity, then only `lstat`-checked by root (a real directory that identity owns, private)
+  before root opens anything in it; a link stops startup. The credential home's lock is taken as the credential
   identity. A lock file left by an earlier supervisor (root 0600) is handed over in place: root
   opens it with `O_NOFOLLOW`, checks the open descriptor (a regular file, one link, owned by root)
   and `fchown`s it, keeping the inode so an old supervisor still holding it still excludes the new
@@ -214,8 +220,9 @@ Codex version the image pins (the build guard catches a key that release does no
 
 ## Hosted sign-in
 
-The private sign-in listener (`browser-login.mjs`, port 8081, opaque-origin frame, short-lived
-port-scoped AWS grant) gains `/codex-login` when the worker has Codex installed. It runs the
+Codex has its own private sign-in listener (`browser-login.mjs`, port 8082, run as Codex's own
+identity, opaque-origin frame, short-lived grant scoped to that port; Claude's stays on 8081). It
+serves `/codex-login` when the worker has Codex installed. It runs the
 official `codex login --device-auth` as the credential identity, reads only the verification
 page (exactly `https://auth.openai.com/codex/device`) and a plain one-time code from the CLI's
 output, and sends those two values to the frame over the direct browser-to-worker WebSocket. The
@@ -335,8 +342,8 @@ longer knows can never ship.
 
 The readiness checklist reports Codex's session as its own check (`codex-subscription`, #200).
 
-Still to do: a separate credential UID per CLI, and a connected-account page shared with
-Claude's (#123).
+Still to do: one subscription session holding both logins, and a connected-account page shared
+with Claude's (#123); see [shared-subscription-worker.md](shared-subscription-worker.md).
 
 ## Verify live, with a real ChatGPT account
 

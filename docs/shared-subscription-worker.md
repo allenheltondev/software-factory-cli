@@ -1,6 +1,9 @@
 # One subscription VM per installation, holding both logins
 
-**Status: design reviewed 2026-12-08; implementation in progress.** Decisions from review are at the end.
+**Status: design reviewed 2026-12-08.** Decisions from review are at the end. **Built:** the
+per-CLI identity split and the worker's side of a shared session (run hook `logins`, per-login
+readiness, the job's logins from the assignment), checked by `security-check.mjs`. **Not built
+yet:** everything under "Cloud" below (sessions, waits, dispatch, the console page).
 
 Today Cloud runs a managed session per installation **and provider**
 ([codex-subscription.md](codex-subscription.md), "Cloud: a Codex session per installation"): Claude
@@ -56,8 +59,9 @@ one cannot see the other's files through it.
   `codexAuthModule`, or Codex is refused. All three identities (job, Claude, Codex) must differ in
   both UID and GID, each `>= 1000`; `codexHome` must be canonical, private to `codexUid`, with a
   private local parent owned by `codexUid`, and disjoint from `credentialHome` and `workRoot` in both
-  directions. A config naming `codex` without its own identity fails closed (no Codex), so an older
-  `/etc/updraft-native-worker.json` cannot silently run Codex as 1001.
+  directions. A config naming `codex` without its own identity is refused whole (the worker does not
+  start), so an older `/etc/updraft-native-worker.json` cannot silently run Codex as 1001.
+  `install.sh` writes all five Codex keys together.
 - `codexEnv(c)` uses `c.codexHome`. Every Codex `startAs`/`runAs`/`captureAs`, the session directory,
   `removeAs`, `checkCodexHome` and the tool socket owner use `codexUid`.
 - The supervisor takes **one lock per home**, each as that home's identity (`adoptLock` unchanged per
@@ -135,10 +139,14 @@ CLIs. It gains a third identity and two homes, each with its own synthetic login
    `workRoot`; a Codex parent not private to `codexUid`.
 7. A leftover `<credential home>/codex` stops Codex with its fixed reason and leaves the directory
    untouched; Claude still runs.
-8. Loopback connections from 1001 and 1002 to 8081, 8082 and 9000 are dropped (where the runner can
-   install nftables; unsupported families fail, never skip, as today).
-9. One Updraft run on one supervisor: a Claude session then a Codex session (implement, then review),
-   each starting only its own CLI as its own UID, with the right login checked before each.
+8. Loopback connections from 1001 and 1002 to 8081, 8082 and 9000 are dropped. This is the
+   runner's nftables filter, installed and listed back by its isolation self-test before each job;
+   its rules are unit-tested (`native-cloud.test.mjs`). `security-check.mjs` does not install
+   nftables.
+9. One supervisor serves both: a Claude session and a Codex session each start only their own CLI,
+   as their own UID, with their own login checked before each. (The supervisor runs one session at
+   a time, so a CLI never runs beside the other's session; what does run beside it is the other's
+   sign-in listener, which item 3 stands in for with a live process of the other identity.)
 
 The CI job must pass before the image build records the capability below.
 

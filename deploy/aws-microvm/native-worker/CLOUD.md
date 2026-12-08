@@ -70,7 +70,8 @@ opaque-origin browser frame connects directly to port 8081 with a five-minute AW
 runs only the official subscription login command and shows only its official sign-in link.
 The authorization code goes directly from the frame to the worker. Updraft's API receives
 only normal worker readiness. Confirm the deployed gateway strips AWS WebSocket subprotocols
-and that a port-8081 grant denies the lifecycle port. Do this and the authenticated
+and that a port-8081 grant denies the lifecycle port. Codex's sign-in listener is on 8082, as
+Codex's own identity, with a grant scoped to that port. Do this and the authenticated
 isolation check in a controlled pilot before enabling the production switch. The console
 does not provision or rotate the MicroVM binding.
 
