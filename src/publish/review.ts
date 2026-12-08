@@ -15,7 +15,7 @@
 // A verdict for a commit that is no longer the head is recorded as stale and changes nothing.
 //
 // Same lease and attempt fence around every write as publication and the revision push.
-import { observeLiveHead } from '../poller/head-lag.js';
+import { branchSha, observeLiveHead } from '../poller/head-lag.js';
 import { appendFile } from 'node:fs/promises';
 import { DEFAULT_MAX_REVISIONS, autoMergeMethod, ciSettings, reviewActive, reviseActive, type RepositoryConfig, type UpdraftConfig } from '../config/schema.js';
 import { recordError, transaction } from '../db/database.js';
@@ -323,16 +323,36 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
     const round = structured ? reviewRound(deps.db, runId) : 0;
     const login = await workerLogin(deps.api);
     /**
-     * After a review of a newer head that is not an approval: the worker's own approvals of
+     * The pull request's head right now: null when it is closed or its branch is gone. The branch's
+     * git ref decides where it can be read, since a pull request's head can lag a push (#197);
+     * otherwise the pull request's own head.
+     */
+    const liveHead = async (): Promise<string | null> => {
+      hold();
+      const live = await deps.api.getPullRequest(repoRef, prNumber);
+      if (live.state !== 'open') return null;
+      const ref = await branchSha(deps.api, repoRef, request.pullRequest.branch);
+      return ref === undefined ? live.headSha : ref;
+    };
+    /**
+     * After a review of the current head that is not an approval: the worker's own approvals of
      * earlier commits are dismissed, so an approval never outlives the commit it was for. Only
+     * while this review's commit is still the live head (a review that finished late, after a
+     * newer head was reviewed, dismisses nothing), and never an approval of the live head. Only
      * reviews by the worker that carry its marker; a person's review is never touched. Best effort.
      */
     const dismissOutdatedApprovals = async (posted: PullRequestReviewSummary) => {
       if (posted.state === 'APPROVED' || !deps.api.dismissPullRequestReview) return;
       try {
+        const live = await liveHead();
+        if (live !== headSha) {
+          await runLog([`kept earlier approvals: the pull request is at ${live ? short(live) : 'no open head'} now, not the reviewed ${short(headSha)}`]);
+          return;
+        }
         hold();
         const stale = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter(
-          (r) => r.id !== posted.id && r.state === 'APPROVED' && r.commitId !== headSha && sameLogin(r.user, login) && r.body.includes('<!-- updraft-review: '),
+          (r) =>
+            r.id !== posted.id && r.state === 'APPROVED' && r.commitId !== headSha && r.commitId !== live && sameLogin(r.user, login) && r.body.includes('<!-- updraft-review: '),
         );
         for (const r of stale) {
           hold();
@@ -354,7 +374,11 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
       try {
         hold();
         const marker = reviewMarker(runId);
-        const own = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter((r) => r.state === 'APPROVED' && r.body.includes(marker) && sameLogin(r.user, login));
+        // Only this run's own approval, of the commit it reviewed (approvals are always pinned to it):
+        // whatever order reviews finish in, another run's approval, of this head or any other, is never touched.
+        const own = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter(
+          (r) => r.state === 'APPROVED' && r.commitId === headSha && r.body.includes(marker) && sameLogin(r.user, login),
+        );
         for (const r of own) {
           hold();
           await deps.api.dismissPullRequestReview(repoRef, prNumber, r.id, `Updraft recorded this review's verdict as changes requested: a blocker is still open for ${short(headSha)}.`);
@@ -386,13 +410,11 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
         const publisher = getPublication(deps.db, watched.sourceRunId)?.publisher ?? null;
         let form: ReviewForm = COMMENT_FORM;
         if (publisher?.kind === 'user') {
-          hold();
-          const live = await deps.api.getPullRequest(repoRef, prNumber);
           form = chooseReviewForm({
             publisher,
             reviewer: login,
             verdict,
-            liveHead: live.state === 'open' ? live.headSha : null,
+            liveHead: await liveHead(),
             headSha,
             heldForPerson: holdForPerson,
             // This review's own checks count, as they will when its verdict is recorded for this

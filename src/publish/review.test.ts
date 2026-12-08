@@ -2120,6 +2120,32 @@ describe('reviews of a pull request a person published (publishAs user)', () => 
     expect(s.gh.reviews[1]!.state).toBe('DISMISSED');
   });
 
+  it('never dismisses the approval of the current head when an older head\'s review finishes after it', async () => {
+    const s = asPerson();
+    // A reviews H1; before A is posted, H2 is pushed and B reviews it.
+    const [jobA] = s.schedule();
+    const a = s.reviewed(jobA!, 'changes-requested');
+    const b = nextRound(s, 'ready-to-merge', 'Blockers: none');
+    // B finishes first: a formal approval of H2.
+    await postReview(s.deps, b);
+    expect(s.gh.reviews[0]).toMatchObject({ state: 'APPROVED' });
+    // A finishes late: a comment for H1, which leaves B's approval of the live head alone.
+    expect(await postReview(s.deps, a)).toMatchObject({ status: 'published', review: { outcome: 'stale' } });
+    expect(s.gh.writes.filter((w) => /^(review|dismiss)/.test(w))).toEqual([`review #${PR} APPROVE at ${H2}`, `review #${PR} COMMENT at ${H1}`]);
+    expect(s.gh.reviews[0]!.state).toBe('APPROVED');
+  });
+
+  it('goes by the branch ref when the pull request\'s head lags a push: a review of the replaced commit is not an approval', async () => {
+    const s = asPerson();
+    const [job] = s.schedule();
+    const run = s.reviewed(job!, 'ready-to-merge');
+    // H2 has just been pushed: GitHub's pull request still says H1, the branch ref already says H2.
+    s.gh.branchSha = () => H2;
+    await postReview(s.deps, run);
+    expect(s.gh.writes.filter((w) => /^(review|dismiss)/.test(w))).toEqual([`review #${PR} COMMENT at ${H1}`]);
+    expect(s.gh.reviews[0]!.body).toMatch(new RegExp(`no longer at the reviewed commit \\(it is at ${H2.slice(0, 12)}\\)`));
+  });
+
   it('a legacy pull request the worker opened keeps the plain comment review', async () => {
     const s = setup();
     await s.round('ready-to-merge');

@@ -1382,21 +1382,23 @@ describe('publishRun as a person (publishAs user, github.publisher)', { timeout:
     expect(app.creates.filter((c) => c.startsWith('createPull'))).toHaveLength(0);
   });
 
+  /** A pull request on the job branch that passes every provenance check for the run; each case changes one thing. */
+  const own = (s: Scenario) => ({
+    number: 77,
+    htmlUrl: `https://github.com/${FULL}/pull/77`,
+    state: 'open' as 'open' | 'closed',
+    draft: false,
+    merged: false,
+    headRef: s.branch,
+    headRepoId: REPO_ID as number | null,
+    baseRef: 'main',
+    body: `body\n\n${publicationMarker(s.runId)}`,
+    title: 't',
+    author: 'alice' as string | null,
+    authorId: 7 as number | null,
+  });
+
   it('refuses to adopt a pull request on the job branch that is not this run\'s as the recorded publisher', async () => {
-    const own = (s: Scenario) => ({
-      number: 77,
-      htmlUrl: `https://github.com/${FULL}/pull/77`,
-      state: 'open' as const,
-      draft: false,
-      merged: false,
-      headRef: s.branch,
-      headRepoId: REPO_ID as number | null,
-      baseRef: 'main',
-      body: `body\n\n${publicationMarker(s.runId)}`,
-      title: 't',
-      author: 'alice' as string | null,
-      authorId: 7 as number | null,
-    });
     const cases: Array<[string, (s: Scenario) => ReturnType<typeof own>, RegExp]> = [
       ['another account by the same login', (s) => ({ ...own(s), authorId: 66 }), /opened by alice \(account 66\), not by alice \(account 7\)/],
       ['another account', (s) => ({ ...own(s), author: 'mallory', authorId: 66 }), /opened by mallory \(account 66\)/],
@@ -1418,6 +1420,39 @@ describe('publishRun as a person (publishAs user, github.publisher)', { timeout:
       expect(person.creates, name).toEqual([]);
       expect(app.creates, name).toEqual([]);
     }
+  });
+
+  it('is unblocked by closing the conflicting pull request: an open conflict refuses, the retry after it is closed publishes', async () => {
+    const { s, app, person, d } = await setup();
+    const stray = { ...own(s), author: 'mallory', authorId: 66, body: 'opened by hand' };
+    person.pulls.push(stray);
+    const first = await publishRun(d, s.runId);
+    expect(first).toMatchObject({ status: 'failed', retryable: false });
+    expect(first.status === 'failed' && first.error).toMatch(/pull request #77 .* is open on the job branch .* opened by mallory .*Close it, then run "updraft publish /);
+    expect(person.creates).toEqual([]);
+    // A person follows the advice and closes it (unmerged). The closed pull request is ignored, never adopted.
+    stray.state = 'closed';
+    const r = await publishRun(d, s.runId);
+    expect(r.status === 'failed' ? r.error : r.status).toBe('published');
+    const opened = person.pulls.find((p) => p.number !== 77)!;
+    expect(opened).toMatchObject({ author: 'alice', authorId: 7, state: 'open' });
+    expect(getPublication(s.db, s.runId)!).toMatchObject({ prNumber: opened.number, publisher: { kind: 'user', login: 'alice', id: 7 } });
+    expect(app.creates.filter((c) => c.startsWith('createPull'))).toHaveLength(0);
+  });
+
+  it('still refuses a merged pull request on the job branch that is not this run\'s, and never adopts a closed one that is not', async () => {
+    const { s, person, d } = await setup();
+    person.pulls.push({ ...own(s), state: 'closed', merged: true, author: 'mallory', authorId: 66 });
+    const r = await publishRun(d, s.runId);
+    expect(r).toMatchObject({ status: 'failed', retryable: false });
+    expect(r.status === 'failed' && r.error).toMatch(/pull request #77 .* was merged, but it was opened by mallory .*neither adopts it nor opens another/);
+    expect(person.creates).toEqual([]);
+    expect(getPublication(s.db, s.runId)!.prNumber).toBeNull();
+    // A closed, unmerged pull request of another run: ignored, and a new one is opened, not that one recorded.
+    const other = await setup();
+    other.person.pulls.push({ ...own(other.s), state: 'closed', body: publicationMarker('run_other0') });
+    expect((await publishRun(other.d, other.s.runId)).status).toBe('published');
+    expect(getPublication(other.s.db, other.s.runId)!.prNumber).not.toBe(77);
   });
 
   it('continues a publication that already pushed before publishers were recorded as the worker, as before', async () => {

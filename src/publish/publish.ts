@@ -479,38 +479,52 @@ const RUN_MARKER = /<!-- updraft-run: (\S+) -->/;
 /**
  * The pull requests on a run's job branch that it may adopt when it publishes as a person: each
  * must have the exact head repository and base, be opened by the recorded publisher's account id,
- * and carry the run's marker. Throws PublishRefusal (a conflict) when any pull request on the
- * branch fails one of those, so a pull request someone else opened there, or one for another base
- * or run, is never recorded as this run's publication.
+ * and carry the run's marker. Only those are returned. Any other pull request on the branch that is
+ * open, or that was merged, is a conflict (PublishRefusal), so a pull request someone else opened
+ * there, or one for another base or run, is never recorded as this run's publication. One closed
+ * without being merged is ignored: it is not active, and closing it is how a person clears the
+ * conflict. A merged one is not: the job branch's commits already reached a base through a pull
+ * request this run cannot vouch for, which a person has to look at; closing cannot undo that.
  */
 export function provenPullRequests(
   found: GitHubPullRequest[],
   o: { runId: string; repoId: number; baseBranch: string; branch: string; publisher: PublisherRecord },
 ): GitHubPullRequest[] {
   const id = o.publisher.id;
+  if (found.length && id === null) {
+    throw new PublishRefusal(`the publisher ${o.publisher.login} has no recorded account id, so no pull request on the job branch ${o.branch} can be checked as this run's; refusing to adopt one`);
+  }
+  const proven: GitHubPullRequest[] = [];
   for (const p of found) {
     const why =
-      id === null
-        ? `the publisher ${o.publisher.login} has no recorded account id`
-        : p.headRepoId !== o.repoId
-          ? `its head repository is ${p.headRepoId === null ? 'deleted or unknown' : `repository ${p.headRepoId}`}, not ${o.repoId}`
-          : p.baseRef !== o.baseBranch
-            ? `it targets ${p.baseRef}, not ${o.baseBranch}`
-            : typeof p.authorId !== 'number'
-              ? `GitHub did not say which account opened it`
-              : p.authorId !== id
-                ? `it was opened by ${p.author ?? 'another account'} (account ${p.authorId}), not by ${o.publisher.login} (account ${id})`
-                : RUN_MARKER.exec(p.body)?.[1] !== o.runId
-                  ? `its body does not carry the marker of run ${o.runId}`
-                  : null;
-    if (why) {
+      p.headRepoId !== o.repoId
+        ? `its head repository is ${p.headRepoId === null ? 'deleted or unknown' : `repository ${p.headRepoId}`}, not ${o.repoId}`
+        : p.baseRef !== o.baseBranch
+          ? `it targets ${p.baseRef}, not ${o.baseBranch}`
+          : typeof p.authorId !== 'number'
+            ? `GitHub did not say which account opened it`
+            : p.authorId !== id
+              ? `it was opened by ${p.author ?? 'another account'} (account ${p.authorId}), not by ${o.publisher.login} (account ${id})`
+              : RUN_MARKER.exec(p.body)?.[1] !== o.runId
+                ? `its body does not carry the marker of run ${o.runId}`
+                : null;
+    if (!why) {
+      proven.push(p);
+      continue;
+    }
+    if (p.merged) {
       throw new PublishRefusal(
-        `pull request #${p.number} (${p.htmlUrl}) is on the job branch ${o.branch}, but ${why}; refusing to adopt it as this run's publication. ` +
-          `Close it or move it off the branch, then run "updraft publish ${o.runId}"`,
+        `pull request #${p.number} (${p.htmlUrl}) on the job branch ${o.branch} was merged, but ${why}; the branch's commits reached ${p.baseRef} through a pull request ` +
+          'this run did not open, so Updraft neither adopts it nor opens another. A person has to decide what happens to this run',
       );
     }
+    if (p.state === 'closed') continue; // closed unmerged: not active, never adopted
+    throw new PublishRefusal(
+      `pull request #${p.number} (${p.htmlUrl}) is open on the job branch ${o.branch}, but ${why}; refusing to adopt it as this run's publication. ` +
+        `Close it, then run "updraft publish ${o.runId}"`,
+    );
   }
-  return found;
+  return proven;
 }
 
 const MERGE_OPEN = '<!-- updraft-merge -->';
