@@ -1643,7 +1643,31 @@ describe('native mode changes and dispatch transactions', () => {
       const { store, table } = seed({ enabled: false, routingVersion: 4 }, { enabled: true, routingVersion: 9 });
       await store.putJob(shared(['codex']));
       expect(table.items.get('NATIVE#55#managed-55|MODE')).toMatchObject({ revision: 2, enabled: false });
+      // Codex's routing row is moved on too, so Codex's settings cannot commit on the revision they read.
+      expect(table.items.get('NATIVE#55#managed-codex-55|MODE')).toMatchObject({ revision: 2, enabled: true, routingVersion: 9 });
       expect(table.items.has(`NATIVE#55#managed-55|QUEUE#${shared(['codex']).jobId}`)).toBe(true);
+    });
+    it("refuses turning Codex off when a Codex job is enqueued on the shared worker between the settings' empty-queue read and their write", async () => {
+      const { store, table } = seed({ enabled: true, routingVersion: 4 }, { enabled: true, routingVersion: 9 });
+      const workers = createNativeStore('T', table.client);
+      const mode = createNativeModeStore('T', table.client);
+      const owner = { member: async () => ({ tenant: { installationId: 55, status: 'active' }, summary: { role: 'owner' } }), configContext: async () => ({}) } as unknown as Pick<GitHubFlows, 'member' | 'configContext'>;
+      const sharedRoute: NativeRoute = { ...route, workerId: 'managed-55', generation: 'g' };
+      const api = createNativeSettingsService({ github: owner, mode, workers, provider: 'codex', modeWorkerId: (id) => `managed-codex-${id}`,
+        managed: { route: async () => sharedRoute, start: async () => {}, sessions: { get: async () => undefined }, grant: () => undefined } });
+      // A launch commits its native putJob right after the shared worker's queue read came back
+      // empty, and nothing polls in between (#219 review).
+      const query = workers.queued;
+      let raced = false;
+      workers.queued = async (...args) => {
+        const ids = await query(...args);
+        if (!raced && args[1] === 'managed-55') { raced = true; await store.putJob(shared(['codex'])); }
+        return ids;
+      };
+      await expect(api.update({ sub: 'owner' }, 55, false)).rejects.toThrow('changed');
+      expect(raced).toBe(true);
+      expect(await mode.enabled(55, 'managed-codex-55')).toBe(true);
+      expect(await query(55, 'managed-55')).toEqual([shared(['codex']).jobId]);
     });
     it("refuses a Codex job once Codex's routing is off or changed, or the worker was fenced (its routing version moved on)", async () => {
       for (const [claude, codex] of [

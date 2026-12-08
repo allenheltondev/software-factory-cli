@@ -704,11 +704,15 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                   ...(job.native.routingVersion !== undefined ? { ':routingVersion': job.native.routingVersion } : {}) },
               } }, { Put: { TableName: T, Item: { pk: nativePartition(job.installationId, job.native.workerId),
                 sk: `QUEUE#${job.jobId}`, jobId: job.jobId, ttl: Math.ceil(job.expiresAt / 1000) + 7 * 24 * 3600 } } },
-              ...(sharedCodex(job) ? [{ ConditionCheck: {
+              // Codex's routing row is moved on as well (its revision), not only checked: Codex's
+              // settings commit on that revision, so a Codex enqueue between their empty-queue read
+              // and their write makes the write fail, as Claude's own row does for Claude's.
+              ...(sharedCodex(job) ? [{ Update: {
                 TableName: T, Key: { pk: nativePartition(job.installationId, managedWorkerId(job.installationId, 'codex')), sk: 'MODE' },
+                UpdateExpression: 'ADD revision :one',
                 ConditionExpression: routingCondition(job.native.codexRoutingVersion, true),
                 ExpressionAttributeNames: { '#enabled': 'enabled' },
-                ExpressionAttributeValues: { ':enabled': true, ...(job.native.codexRoutingVersion !== undefined ? { ':routingVersion': job.native.codexRoutingVersion } : {}) },
+                ExpressionAttributeValues: { ':one': 1, ':enabled': true, ...(job.native.codexRoutingVersion !== undefined ? { ':routingVersion': job.native.codexRoutingVersion } : {}) },
               } }] : [])] : []),
             ],
           }),
