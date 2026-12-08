@@ -475,6 +475,30 @@ describe('repository readiness (#137)', () => {
       expect(repo(readable).status).toBe('action_needed');
     });
 
+    it('leaves a Codex-only workflow unverified too while Claude\'s routing cannot be read: a legacy pinned route may take it (#200 review)', async () => {
+      // A legacy pinned Claude route (no owner-chosen triggers) takes a matching label whatever the
+      // workflow's keys, as dispatch does: a Codex-only workflow can be Claude's.
+      const r0 = codexRule(['CODEX_API_KEY']).repositories['acme/web']!;
+      const legacy: NativeBinding = { enabled: true, explicitTriggers: false, triggers: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }], readiness: async () => 'ready' };
+      const codexOn: NativeBinding = { enabled: true, explicitTriggers: true, triggers: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }], readiness: async () => 'expired' };
+      expect(routedToSubscription({ claude: legacy, codex: codexOn }, 'acme/web', r0, r0.triggers[0]!)).toBe('claude');
+      // That routing unread: the expired Codex session is not a sign-in the owner may not need.
+      const keys: AgentKeyView[] = [{ name: 'CODEX_API_KEY', configured: true, required: true }];
+      const r = await setup(world({ rules: codexRule(['CODEX_API_KEY']), keys, native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
+      const c = get(r, 'codex-subscription')!;
+      expect(c).toMatchObject({ state: 'unverified', unverified: 'read_failed', provider: 'codex', summary: expect.stringContaining('Claude subscription routing, which is decided first, could not be read') });
+      expect(c.problem).toBeUndefined();
+      expect(c.fix).toBeUndefined();
+      expect(repo(r).status).toBe('unknown');
+      // CODEX_API_KEY not set: unknown (Claude may run it on that key, or Codex on the ChatGPT plan), never missing.
+      const unset = await setup(world({ rules: codexRule(['CODEX_API_KEY']), keys: [], native: new Error('DynamoDB'), codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
+      expect(get(unset, 'agent-keys')).toMatchObject({ state: 'unverified', summary: expect.stringContaining('CODEX_API_KEY is not set') });
+      expect(repo(unset).status).toBe('unknown');
+      // Claude's routing readable and not taking it: Codex's expired session is a sign-in again.
+      const readable = await setup(world({ rules: codexRule(['CODEX_API_KEY']), keys, native: { explicitTriggers: true }, codex: { readiness: async () => 'expired' } })).service.readiness(caller, 55);
+      expect(get(readable, 'codex-subscription')).toMatchObject({ state: 'failing', problem: 'missing_credentials', fix: { target: 'codex' } });
+    });
+
     it('names each provider whose routing is unread when no job image is published', async () => {
       const both = rule({ keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] });
       const unread = await setup(world({ rules: { loop: true, repositories: { 'acme/web': both } }, keys: [], imageVersion: null, native: new Error('x'), codex: new Error('y') })).service.readiness(caller, 55);
