@@ -31,7 +31,7 @@ reviews:
 | Assigned | the run, when its worker claims it | the table below |
 | PR opened | publication | `PR #N opened` with its link; the table gains the observed model |
 | Reviewing, Revising, Fixing checks, Addressing suggestions, Changes requested, Waiting for checks, Ready to merge, Checks passed | review, revision, CI-fix and suggestion jobs and the review's verdict | e.g. `Revising PR #12 for review round 2`, `Fixing failed checks on abc1234 of PR #12 (CI fix 1)`, `Applying the review's suggestions to abc1234 of PR #12, which the review found ready` |
-| Ready for a person to merge, Revision limit reached, Changes requested, Waiting for a person | the verdict, the CI step, auto-merge or a review-loop job that failed, when the loop rests until a person acts | what the person does next (the review or the please-act comment on the PR says how) |
+| Ready for a person to merge, Revision limit reached, Changes requested, Waiting for a person | the verdict, the CI step, auto-merge, a review-loop job that failed, or a revision that changed nothing for a change request, when the loop rests until a person acts | what the person does next (the review or the please-act comment on the PR says how) |
 | Merged, Closed | auto-merge, or the review loop seeing a merge or close by anyone | `PR #N was merged`, `... merged after CI fix N`, `PR #N was closed without being merged` |
 | Finished, Waiting | a run that succeeded without a pull request | no changes to publish, publishing off, an action that opens none, or a wait on another pull request |
 | Stopped | a run that failed for good or was canceled, or a pull request that could not be opened | what ended it; a retry's assignment replaces it |

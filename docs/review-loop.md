@@ -376,7 +376,7 @@ its final message with a report on each one, in a block tagged `updraft-resoluti
 read. A finding the agent doesn't report on is answered as having no report.
 
 - **After the push:** only once the push is confirmed does the worker reply in each finding's thread as the **Coding agent**. The reply names the commit and its link, the agent's note and its tests, and says that it is the coding agent's account, not a verification.
-- **No push:** a revision that pushed nothing (no commits, a branch that moved) says nothing in the threads.
+- **No push:** a revision that pushed nothing (no commits, a branch that moved) says nothing in the threads. One with no commits lists its open blockers, with the coding agent's report, in its reply ([Closing the loop](#closing-the-loop)).
 - **The reply comment:** the revision's PR comment lists every finding with its status. A finding whose thread couldn't be replied to, or that has no thread, gets its whole answer there.
 - **The record:** the report is recorded as the coding agent's claim.
 - **The next review:** the next reviewer is given every finding no reviewer has verified yet, with that claim marked as a claim. It checks each one on the new head, by key.
@@ -415,6 +415,19 @@ Through the same path as every live run: the agent's container if it has one, th
   once, from the worker's own record of the verdict. The revision prompt carries the
   reviewer's findings as fenced input, in place of a person's review.
 - A person's "Request changes" review keeps working as described in [Revisions](revisions.md).
+- **A revision that changes nothing** for a change request (the coding agent made no commits,
+  say because it deferred a blocker as out of scope, as on
+  [#207](https://github.com/allenheltondev/software-factory-cli/pull/207)) ends the loop at
+  "needs a human" for that head, and says so. Its reply on the pull request is the one please-act
+  comment: a person is needed, the blocking findings still open with the coding agent's brief
+  reason and a link to each thread (its full final message follows), and what the person can do:
+  push a fix, narrow the issue's scope or acceptance criteria and ask again with a review that
+  requests changes, or close the pull request. With quiet notifications the issue's status comment
+  moves to "Waiting for a person". Nothing is retried and nothing is merged: only a new commit or
+  a new change request moves the loop on. On Updraft Cloud the workflow is blocked as
+  `needs_human`. A CI fix that changes nothing says so in its own words
+  ([CI in the review loop](ci-fix.md)), and a [suggestion revision](#suggestions) that changes
+  nothing goes back to ready to merge, as before.
 - **`maxRevisions` bounds all of it.** Revisions asked for by the reviewer and by people count
   together. When the limit is reached, the PR gets the one existing comment about it and stays
   at "needs a human".

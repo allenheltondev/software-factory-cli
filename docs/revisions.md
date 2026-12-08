@@ -130,7 +130,10 @@ a second one:
 
 - after a push: the new commits, the diff stat, the verification results and the agent's
   final message, as sanitized Markdown so mentions and closing keywords in it stay inert;
-- when the agent made no commits: a comment saying so, with its final message (also sanitized Markdown);
+- when the agent made no commits: a comment saying so, with its final message (also sanitized Markdown).
+  For a change request it is also the please-act comment: the loop waits for a person, the comment
+  lists the blocking findings still open and says what the person can do, and Updraft does not try
+  again by itself ([review loop](review-loop.md#closing-the-loop));
 - when the push was refused: the reason, in the worker's own words (no agent output, no local
   paths).
 

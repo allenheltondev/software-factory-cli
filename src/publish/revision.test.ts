@@ -25,7 +25,8 @@ import { silentLogger } from '../util/log.js';
 import { summarizeRun } from '../worker/run-summary.js';
 import { failureCommentMarker, postFailureComment } from './failure-comment.js';
 import { publishRun, type PublishDeps, type Publisher, type RunGit } from './publish.js';
-import { createRevisionPublisher, findRevisionClaims, postLimitNotices, REVISION_LIMIT_MARKER, reviseRun, revisionClaimMarker, revisionMarker } from './revision.js';
+import { createRevisionPublisher, findRevisionClaims, noChangeNeedsPerson, postLimitNotices, renderNoChangeReply, REVISION_LIMIT_MARKER, reviseRun, revisionClaimMarker, revisionMarker } from './revision.js';
+import { parseStatusMarker, renderStatusComment, STATUS_STAGE } from './status-marker.js';
 
 const REPO_ID = 42;
 const FULL = 'octo/widgets';
@@ -595,6 +596,79 @@ describe('reviseRun', { timeout: 120_000 }, () => {
     expect(api.comments).toHaveLength(1);
     expect(api.comments[0]!.body).toContain('made no commits');
     expect(getRevision(s.db, s.runId)).toMatchObject({ state: 'skipped', headSha: null });
+  });
+
+  it('#207: a change request whose revision made no commits ends waiting for a person: one please-act reply, the status says so, nothing more', async () => {
+    const p = await published();
+    const head = remoteSha(p)!;
+    const threadUrl = `https://github.com/${FULL}/pull/${PR}#discussion_r1`;
+    const findings = [
+      { key: 'run_rev#F1', severity: 'blocker' as const, title: 'Hosted publication is not implemented', problem: 'p', suggestion: null, path: null, line: null, threadUrl },
+      { key: 'run_rev#F2', severity: 'suggestion' as const, title: 'Rename it', problem: 'p', suggestion: null, path: null, line: null, threadUrl: null },
+    ];
+    const s = await revised(p, {
+      commits: 0,
+      req: { ...request(p), trigger: 'updraft_review', reviewedSha: head, findings },
+      resolutions: [{ finding: 'run_rev#F1', status: 'deferred', note: 'It is a separate, security-critical feature; @octocat should split the issue.', tests: null }],
+    });
+    const api = new FakeCommentsApi();
+    // The issue's live status comment, as the revision's assignment left it.
+    await api.createIssueComment({ id: REPO_ID, fullName: FULL }, 7, renderStatusComment({ title: 'Revising', text: `Revising PR #${PR} for review round 2.`, mark: { key: 'job_1', stage: STATUS_STAGE.loop, pr: PR, sha: head, at: 1 } }));
+    const quiet = makeConfig(s.f, { notifications: 'quiet', review: true });
+
+    const r = await reviseRun(deps(s, api, { config: quiet }), s.runId);
+    expect(r).toMatchObject({ status: 'skipped', reason: expect.stringContaining('the agent made no commits') });
+    expect(remoteSha(p)).toBe(head);
+
+    // One comment on the pull request: the reply, which is the please-act message.
+    const onPr = api.comments.filter((c) => c.issue === PR);
+    expect(onPr).toHaveLength(1);
+    const reply = onPr[0]!.body;
+    expect(reply).toContain('**Updraft needs a person here.**');
+    expect(reply).toContain('made no commits, so nothing was pushed and the blocking finding is still open. Updraft will not try again by itself.');
+    expect(reply).toContain(`- Blocker · Hosted publication is not implemented: deferred: It is a separate, security-critical feature; @\u200boctocat should split the issue. ([in its thread](${threadUrl}))`);
+    expect(reply).not.toContain('Rename it');
+    expect(reply).toContain('Push a fix to this branch');
+    expect(reply).toContain("Narrow the issue's scope or acceptance criteria");
+    expect(reply).toContain('Close the pull request');
+    expect(reply).toContain("**The agent's final message**");
+
+    // The status comment rests on "Waiting for a person", about the same head.
+    const status = api.comments.filter((c) => c.issue === 7);
+    expect(status).toHaveLength(1);
+    expect(status[0]!.body).toContain('**Updraft · Waiting for a person**');
+    expect(status[0]!.body).toContain(`The coding agent did not change anything for the blocking finding on \`${head.slice(0, 7)}\` of PR #${PR}, so a person needs to act`);
+    expect(parseStatusMarker(status[0]!.body)).toMatchObject({ stage: STATUS_STAGE.person, pr: PR, sha: head });
+
+    // Looked at again (a retry, a restart): nothing new is said, and it stays skipped.
+    const writes = api.calls.filter((c) => c.startsWith('createComment') || c.startsWith('updateComment')).length;
+    expect(await reviseRun(deps(s, api, { config: quiet }), s.runId)).toMatchObject({ status: 'skipped' });
+    expect(api.calls.filter((c) => c.startsWith('createComment') || c.startsWith('updateComment'))).toHaveLength(writes);
+    expect(getRevision(s.db, s.runId)).toMatchObject({ state: 'skipped', retryable: false, nextAttemptAt: null });
+  });
+
+  it('#207: a person\'s change request that changed nothing gets the same please-act reply; verbose leaves the issue alone', async () => {
+    const s = await revised(await published(), { commits: 0 });
+    const api = new FakeCommentsApi();
+    expect((await reviseRun(deps(s, api), s.runId)).status).toBe('skipped');
+    expect(api.comments).toHaveLength(1);
+    expect(api.comments[0]!.issue).toBe(PR);
+    expect(api.comments[0]!.body).toContain('**Updraft needs a person here.**');
+    expect(api.comments[0]!.body).toContain('so nothing was pushed and the requested changes are still open');
+    expect(api.comments[0]!.body).not.toContain('**Still open**');
+  });
+
+  it('#207: a CI fix or a suggestion revision that changed nothing is not a please-act reply', () => {
+    const summary = { lastOutput: ['nothing to do'] } as unknown as RunSummary;
+    const review = { id: 'r', url: REVIEW_URL, author: 'updraft-bot', submittedAt: '', body: '', comments: [], omittedComments: 0, headSha: 'a'.repeat(40) };
+    for (const trigger of ['ci_failure', 'suggestions'] as const) {
+      expect(noChangeNeedsPerson(trigger)).toBe(false);
+      const body = renderNoChangeReply({ runId: 'run_1', agent: 'claude', review, summary, trigger });
+      expect(body).toContain('but the agent made no commits, so nothing was pushed.');
+      expect(body).not.toContain('needs a person here');
+    }
+    expect(noChangeNeedsPerson('updraft_review')).toBe(true);
+    expect(noChangeNeedsPerson('changes_requested')).toBe(true);
   });
 
   it('answers a CI fix as the Coding agent, naming the failed head and linking the commit it pushed, not as a change request', async () => {

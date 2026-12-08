@@ -17,7 +17,8 @@
 //   one comment on the PR says so.
 // Destination validation, the throwaway repository, hooks-off and the token handling are
 // publication's (openPushTarget), as are the lease and attempt fence around every write.
-import { quietFor } from './status-comment.js';
+import { isLatestHead, noteStatus, quietFor, shortSha } from './status-comment.js';
+import { STATUS_STAGE } from './status-marker.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -43,7 +44,7 @@ import { assertValidBranchName, GitError, redactRemoteUrl, remoteDefaultBranch, 
 import { isJobBranchName, jobBranchName, withCheckoutLock } from '../git/worktree.js';
 import { GitHubError, type GitHubApi, type GitHubIssueComment } from '../github/api.js';
 import { isWorkerLogin } from '../github/credentials.js';
-import { revisionOf, type Job, type RepoRef, type Revision, type RevisionRequest, type Run, type RunSummary } from '../types.js';
+import { revisionOf, type Job, type RepoRef, type Revision, type RevisionFinding, type RevisionRequest, type Run, type RunSummary } from '../types.js';
 import { findRepoConfig } from '../worker/executor.js';
 import { code } from './failure-comment.js';
 import { runDetails, selectionLine } from './run-details.js';
@@ -234,6 +235,20 @@ function askedFor(review: RevisionRequest['review'], trigger: RevisionRequest['t
   return `the changes requested by ${code(review.author)} in ${review.url}`;
 }
 
+/** The words a no-commit revision's `error` begins with (revisions table; `updraft status` shows it). */
+export const NO_COMMITS_PREFIX = 'the agent made no commits';
+
+/** The status comment's line for a change request whose revision changed nothing (#207): the loop rests until a person acts. */
+export function noChangeStatus(prNumber: number, sha: string, findings?: readonly RevisionFinding[]): { stage: number; title: string; text: string } {
+  const n = (findings ?? []).filter((f) => f.severity === 'blocker').length;
+  const what = n === 1 ? 'the blocking finding' : n > 1 ? `the ${n} blocking findings` : 'the requested changes';
+  return {
+    stage: STATUS_STAGE.person,
+    title: 'Waiting for a person',
+    text: `The coding agent did not change anything for ${what} on \`${shortSha(sha)}\` of PR #${prNumber}, so a person needs to act (the comment on the PR says how).`,
+  };
+}
+
 /** The reply after a push: the new commits, the verification result and the agent's final message, all inert. */
 export function renderRevisionReply(o: {
   runId: string;
@@ -314,11 +329,69 @@ export function renderSupersededNote(o: { runId: string; review: RevisionRequest
   );
 }
 
-/** The reply when the run succeeded without committing anything. */
-export function renderNoChangeReply(o: { runId: string; agent: string; review: RevisionRequest['review']; summary: RunSummary; selection?: string; trigger?: RevisionRequest['trigger'] }): string {
+/**
+ * Whether a revision that pushed nothing leaves the pull request waiting for a person (#207): one
+ * for a change request (a person's, or Updraft's reviewer's), whose blocking findings are still
+ * open. Not a CI fix (its reply says so on its own) and not suggestions (the reviewed head is
+ * ready as it is).
+ */
+export function noChangeNeedsPerson(trigger: RevisionRequest['trigger'] | undefined): boolean {
+  return trigger !== 'ci_failure' && trigger !== 'suggestions';
+}
+
+/** The words of the coding agent's report on a finding, as renderNoChangeReply lists it. */
+const REPORTED: Record<NonNullable<RunSummary['resolutions']>[number]['status'] | 'unreported', string> = {
+  fixed: 'reported fixed, but nothing was committed',
+  disagreed: 'not changed: the coding agent disagrees',
+  deferred: 'deferred',
+  unable: 'the coding agent could not fix it',
+  unreported: 'no report from the coding agent',
+};
+
+/** One line per blocking finding the revision left open: its title, the coding agent's report (briefly) and its thread. */
+function openBlockers(findings: readonly RevisionFinding[] | undefined, resolutions: RunSummary['resolutions']): string[] {
+  return (findings ?? [])
+    .filter((f) => f.severity === 'blocker')
+    .map((f) => {
+      const r = resolutions?.find((x) => x.finding === f.key);
+      const note = r?.note ? `: ${inline(cap(r.note, 300))}` : '';
+      const thread = checkLink(f.threadUrl) ? ` ([in its thread](${f.threadUrl}))` : '';
+      return `- Blocker · ${inline(f.title)}: ${REPORTED[r?.status ?? 'unreported']}${note}${thread}`;
+    });
+}
+
+/**
+ * The reply when the run succeeded without committing anything. For a change request it is also
+ * the one please-act comment (#207): the blocking findings are still open, Updraft will not try
+ * again by itself, and it says what a person can do.
+ */
+export function renderNoChangeReply(o: {
+  runId: string;
+  agent: string;
+  review: RevisionRequest['review'];
+  summary: RunSummary;
+  selection?: string;
+  trigger?: RevisionRequest['trigger'];
+  /** The findings the revision was asked to answer (updraft_review); their blockers are listed with the coding agent's report. */
+  findings?: readonly RevisionFinding[];
+}): string {
+  const blockers = noChangeNeedsPerson(o.trigger) ? openBlockers(o.findings, o.summary.resolutions) : [];
   return withMarker(
     [
-      `Updraft ran a revision for ${askedFor(o.review, o.trigger)}, but the agent made no commits, so nothing was pushed.`,
+      ...(noChangeNeedsPerson(o.trigger)
+        ? [
+            `**Updraft needs a person here.** The coding agent ran a revision for ${askedFor(o.review, o.trigger)}, but it made no commits, so nothing was pushed and ` +
+              `${blockers.length === 1 ? 'the blocking finding is' : blockers.length ? 'the blocking findings are' : 'the requested changes are'} still open. ` +
+              'Updraft will not try again by itself.',
+            ...(blockers.length ? ['', "**Still open** (the coding agent's account; its full reason is below)", '', ...blockers] : []),
+            '',
+            '**What you can do**',
+            '',
+            '- Push a fix to this branch: the review agent reviews the new commit.',
+            "- Narrow the issue's scope or acceptance criteria, then ask again: submit a review that requests changes, and Updraft runs a new revision.",
+            '- Close the pull request if this work should not go ahead.',
+          ]
+        : [`Updraft ran a revision for ${askedFor(o.review, o.trigger)}, but the agent made no commits, so nothing was pushed.`]),
       ...(o.trigger === 'ci_failure' ? ['', 'The failed checks stay failed on this commit, and Updraft will not try again for it: fixing them is up to a person.'] : []),
       ...(o.trigger === 'suggestions' ? ['', 'Each suggestion is answered in its thread: declined with the reason, or deferred to a follow-up issue.'] : []),
       '',
@@ -613,11 +686,33 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
       // 3a. Nothing to push; the reviewer is still owed an answer (one, from whichever run gets there first).
       const first = await answeredElsewhere(null);
       if (first) throw new Superseded(first);
-      if (!mute) await comment(() => renderNoChangeReply({ runId, agent: run.agent, review: request.review, summary: run.summary, selection: selectionOf(run), trigger: request.trigger }), { headSha: baseSha });
-      const reason = `the agent made no commits on top of ${short(baseSha)}; nothing was pushed`;
+      if (!mute) {
+        await comment(
+          () => renderNoChangeReply({ runId, agent: run.agent, review: request.review, summary: run.summary, selection: selectionOf(run), trigger: request.trigger, ...(request.findings ? { findings: request.findings } : {}) }),
+          { headSha: baseSha },
+        );
+      }
+      const reason = `${NO_COMMITS_PREFIX} on top of ${short(baseSha)}; nothing was pushed`;
       const done = finish({ state: 'skipped', error: reason });
       await runLog([`skipped: ${reason}`]);
       log.info('revision not pushed', { reason });
+      // A change request whose revision changed nothing: the loop rests here until a person acts
+      // (#207). The reply above is the one please-act comment; the status comment says so too.
+      // Nothing is queued again for this head: only a new commit or a new change request moves it on.
+      if (noChangeNeedsPerson(request.trigger) && quietFor(deps.config, job)) {
+        await noteStatus(
+          { api: deps.api, log },
+          {
+            repo: repoRef,
+            issue: job.issueNumber,
+            target: { pr: prNumber },
+            ...noChangeStatus(prNumber, baseSha, request.findings),
+            sha: baseSha,
+            latest: isLatestHead(deps.db, job.repoId, prNumber, baseSha),
+            at: now(),
+          },
+        );
+      }
       return { status: 'skipped', reason, revision: done };
     }
     if (!descends) {
