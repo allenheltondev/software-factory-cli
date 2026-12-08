@@ -1352,9 +1352,16 @@ describe('verified threads end resolved (#190)', () => {
     s.tick(60_000);
     expect(await resolveVerifiedThreadsAll(deps)).toEqual([]);
     expect(s.gh.calls).toEqual([]);
-    // The wait is in the database: a fresh run (no memory of the earlier polls) keeps to it.
+    // The wait is in the database: a fresh run on a new connection (as after a restart, with no
+    // memory of the earlier polls) keeps to it.
     expect(getFinding(s.db, REPO_ID, PR, f1.key)).toMatchObject({ resolveMisses: 1 });
-    expect(await resolveVerifiedThreadsAll({ ...deps })).toEqual([]);
+    const file = join(s.paths.dataDir, 'restart.db');
+    s.db.prepare('VACUUM INTO ?').run(file);
+    const reopened = openDatabase(file);
+    dbs.push(reopened);
+    expect(reopened).not.toBe(s.db);
+    expect(await resolveVerifiedThreadsAll({ ...deps, db: reopened })).toEqual([]);
+    expect(s.gh.calls).toEqual([]);
     expect(log.lines).toHaveLength(1);
     // After it, tried again, with a longer wait while still missing.
     s.tick(5 * 60_000);
