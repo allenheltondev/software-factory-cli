@@ -713,6 +713,18 @@ describe.runIf(onLinuxLikeHost)('runJob, version 2 (job broker)', () => {
     expect(calls.find(([name]) => name === 'finishJob')).toEqual(['finishJob', 'succeeded']);
   });
 
+  it('a key the broker leaves out (not set, so not granted) is never read and never in the job environment', async () => {
+    const harness = brokerDeps('success', { secrets: { 'updraft/tenants/55/agent-keys/OPENAI_API_KEY': 'sk-left-behind' } });
+    const req = brokerRequest();
+    req.payload.agentKeySecrets = { ...req.payload.agentKeySecrets };
+    delete req.payload.agentKeySecrets.OPENAI_API_KEY;
+    expect((await runJob(req, harness.deps)).outcome).toBe('succeeded');
+    const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+    expect(record.env.ANTHROPIC_API_KEY).toBe('sk-ant-tenant');
+    expect(record.env).not.toHaveProperty('OPENAI_API_KEY');
+    expect(harness.calls.filter(([name, id]) => name === 'getSecret' && id.includes('OPENAI_API_KEY'))).toEqual([]);
+  });
+
   it('gives run-event the Cloud job link context, and none of it without a trusted console origin', async () => {
     const linked = brokerDeps('success');
     const req = brokerRequest();

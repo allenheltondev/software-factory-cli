@@ -90,9 +90,10 @@ describe('a published version that needs a key no supported agent uses', () => {
     expect((await store.listRefusals(55, 5))[0]?.reason).toMatch(/needs GEMINI_API_KEY, which no agent Updraft Cloud runs uses: choose another agent/);
   });
 
-  it("hands a job the key of every supported agent", async () => {
+  it("hands a job the key of every supported agent that is set", async () => {
     const store = createMemoryStore();
     await store.putTenantWithMember(tenant, member);
+    for (const name of Object.values(SUPPORTED_AGENT_KEY_ENV)) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
     const token = randomBytes(32).toString('base64url');
     const now = Date.now();
     await store.putJob({ jobId: 'job_abc12345', tokenHash: hashToken(token), installationId: 55, repository: 'acme/web', repositoryId: 9, configVersion: 1, deliveryId: 'd-1', eventName: 'issues', status: 'launched', createdAt: new Date(now).toISOString(), expiresAt: now + 3_600_000 });

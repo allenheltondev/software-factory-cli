@@ -13,6 +13,7 @@ import { createMemoryWorkflowStore } from '../workflows/store.js';
 import { createBroker, hashToken, JOB_PERMISSIONS, jobAgentKeys, jobPaths, jobSessionPolicy, OPTIONAL_JOB_PERMISSIONS, SESSION_SECONDS } from './broker.js';
 import { GitHubError } from '../github/client.js';
 import { telemetryView } from '../tenants/telemetry-service.js';
+import { agentKeySecretName, removeAgentKey } from '../tenants/agent-keys.js';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const SETTINGS: AppSettings = {
@@ -68,6 +69,8 @@ describe('the job broker', () => {
       expiresAt: NOW + 3_600_000,
     };
     await store.putJob(job);
+    // Two keys set, as saved before values had secrets of their own (each at the key's own name).
+    for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: '2026-11-01T00:00:00.000Z', updatedBy: 'pat' });
     assumeRole.mockReset().mockResolvedValue({ accessKeyId: 'ASIA', secretAccessKey: 'secret', sessionToken: 'session', expiration: new Date(NOW + 3_600_000).toISOString() });
     github.createInstallationToken.mockReset().mockResolvedValue({ token: 'ghs_4242_scoped', expiresAt: NOW + 3_600_000, permissions: JOB_PERMISSIONS });
     github.getBotUser.mockReset().mockResolvedValue({ id: 777, login: 'updraft[bot]' });
@@ -99,7 +102,8 @@ describe('the job broker', () => {
     const resources = policy.Statement.flatMap((s) => (Array.isArray(s.Resource) ? s.Resource : [s.Resource]));
     // Everything in S3 is this tenant's, and the secrets are this tenant's keys.
     for (const r2 of resources.filter((x) => x.startsWith('arn:aws:s3:::tenant-bucket/'))) expect(r2.startsWith('arn:aws:s3:::tenant-bucket/tenants/55/')).toBe(true);
-    expect(resources).toContain('arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/tenants/55/agent-keys/*');
+    expect(resources).toContain('arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/tenants/55/agent-keys/ANTHROPIC_API_KEY-??????');
+    expect(resources).not.toContain('arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/tenants/55/agent-keys/*');
     expect(JSON.stringify(policy)).not.toMatch(/tenants\/66|tenants\/\*|config\/\*"|updraft\/app/);
     // The config version is pinned: another version of the same tenant is out of reach.
     expect(JSON.stringify(policy)).toContain('tenants/55/config/3/*');
@@ -134,12 +138,11 @@ describe('the job broker', () => {
       expect(r.descriptor.agentKeySecrets).toEqual({
         ANTHROPIC_API_KEY: 'updraft/tenants/55/agent-keys/ANTHROPIC_API_KEY/c-1',
         CODEX_API_KEY: 'updraft/tenants/55/agent-keys/CODEX_API_KEY',
-        // Not set: its own name, which the runner finds missing.
-        KIRO_API_KEY: 'updraft/tenants/55/agent-keys/KIRO_API_KEY',
+        // KIRO_API_KEY is not set: left out.
       });
       const policy = JSON.parse(assumeRole.mock.calls.at(-1)![0].policy) as { Statement: { Action: string | string[]; Resource: string | string[] }[] };
       const secrets = policy.Statement.filter((st) => st.Action === 'secretsmanager:GetSecretValue').flatMap((st) => (Array.isArray(st.Resource) ? st.Resource : [st.Resource]));
-      expect(secrets.sort()).toEqual([arn('ANTHROPIC_API_KEY/c-1-??????'), arn('CODEX_API_KEY-??????'), arn('KIRO_API_KEY-??????')]);
+      expect(secrets.sort()).toEqual([arn('ANTHROPIC_API_KEY/c-1-??????'), arn('CODEX_API_KEY-??????')]);
       // Saved again: the next answer hands the new value.
       await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: 't2', updatedBy: 'pat', credentialId: 'c-2' });
       const again = await handle({ action: 'credentials', jobId: keyed.jobId, token });
@@ -150,8 +153,25 @@ describe('the job broker', () => {
       expect(await startedWith([])).toEqual({ handed: [], secrets: [] });
     });
 
-    it('a job recorded before its keys were (none on its record): every supported key, and the whole key prefix', async () => {
-      expect(await startedWith(undefined)).toEqual({ handed: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'KIRO_API_KEY', 'MISTRAL_API_KEY'], secrets: [arn('*')] });
+    it('a job recorded before its keys were (none on its record): every supported key that is set, each one secret, never the whole prefix', async () => {
+      expect(await startedWith(undefined)).toEqual({ handed: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], secrets: [arn('ANTHROPIC_API_KEY-??????'), arn('CODEX_API_KEY-??????')] });
+    });
+
+    it('a key with no row is neither handed nor granted, even with a secret left at its own name', async () => {
+      // A key saved before values had their own secrets, removed: the row is deleted, then the
+      // secret's delete fails. The retry finds no row and succeeds, the secret still there.
+      const left = new Set([agentKeySecretName(55, 'ANTHROPIC_API_KEY')]);
+      const failing = { put: async () => {}, remove: async () => { throw new Error('secrets manager down'); } };
+      await expect(removeAgentKey({ installationId: 55, name: 'ANTHROPIC_API_KEY' }, { store, secrets: failing })).rejects.toThrow('secrets manager down');
+      expect(await removeAgentKey({ installationId: 55, name: 'ANTHROPIC_API_KEY' }, { store, secrets: { put: async () => {}, remove: async (n) => void left.delete(n) } })).toEqual({ ok: true });
+      expect(left.size).toBe(1);
+      // A job launched before the removal, and one that skips the launcher's missing-key check
+      // (a close), alike: not handed the leftover secret, and with no grant on it.
+      expect(await startedWith(['ANTHROPIC_API_KEY', 'CODEX_API_KEY'])).toEqual({ handed: ['CODEX_API_KEY'], secrets: [arn('CODEX_API_KEY-??????')] });
+      expect(await startedWith(undefined, { jobId: 'job_keys00003', deliveryId: 'd-keys-3' })).toEqual({ handed: ['CODEX_API_KEY'], secrets: [arn('CODEX_API_KEY-??????')] });
+      // No key set at all: no secret statement.
+      await store.deleteAgentKeyMeta(55, 'CODEX_API_KEY', (await store.getAgentKeyMeta(55, 'CODEX_API_KEY'))!);
+      expect(await startedWith(['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], { jobId: 'job_keys00004', deliveryId: 'd-keys-4' })).toEqual({ handed: [], secrets: [] });
     });
 
     it('the telemetry key too when the job sends telemetry, never as an agent key', async () => {
