@@ -33,6 +33,7 @@ function fakeTable() {
 
   function condition(expr: string | undefined, item: Item | undefined, values: Values = {}): boolean {
     if (!expr) return true;
+    if (expr === 'attribute_exists(pk) AND updatedAt = :at') return !!item && item.updatedAt === values[':at'];
     if (expr === 'attribute_not_exists(pk) OR jobId = :parent') return !item || item.jobId === values[':parent'];
     if (expr === '#v = :v AND attribute_not_exists(active) AND attribute_not_exists(settling) AND attribute_not_exists(fenced)') return !!item && item.version === values[':v'] && !item.active && !item.settling && item.fenced === undefined;
     if (expr.endsWith(' AND native.generation = :generation')) return condition(expr.slice(0, -' AND native.generation = :generation'.length), item, values) && (item?.native as Item | undefined)?.generation === values[':generation'];
@@ -579,6 +580,16 @@ describe('dynamo store: config versions and agent keys', () => {
       { name: 'ANTHROPIC_API_KEY', updatedAt: 't1', updatedBy: 'admin' },
       { name: 'CODEX_API_KEY', updatedAt: 't2', updatedBy: 'admin' },
     ]);
+  });
+
+  it('deletes a key row only while it is the value the caller saw', async () => {
+    const { store } = await seeded();
+    await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: 't2', updatedBy: 'admin' });
+    expect(await store.deleteAgentKeyMeta(55, 'ANTHROPIC_API_KEY', 't1')).toBe('rotated');
+    expect(await store.listAgentKeyMeta(55)).toHaveLength(1);
+    expect(await store.deleteAgentKeyMeta(55, 'ANTHROPIC_API_KEY', 't2')).toBe('deleted');
+    expect(await store.listAgentKeyMeta(55)).toEqual([]);
+    expect(await store.deleteAgentKeyMeta(55, 'ANTHROPIC_API_KEY', 't2')).toBe('absent');
   });
 });
 

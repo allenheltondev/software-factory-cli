@@ -629,6 +629,11 @@ export interface Store {
   putAgentKeyMeta(installationId: number, meta: AgentKeyMeta): Promise<'stored' | 'uninstalled'>;
   listAgentKeyMeta(installationId: number): Promise<AgentKeyMeta[]>;
   /**
+   * Deletes a key's metadata, only while it is still the value set at `updatedAt`: `rotated` when
+   * the key was replaced since (nothing is deleted), `absent` when there is no such key.
+   */
+  deleteAgentKeyMeta(installationId: number, name: string, updatedAt: string): Promise<'deleted' | 'rotated' | 'absent'>;
+  /**
    * Records the outcome of a job that used the key. Nothing when the key is not set, or was
    * rotated after `jobStartedAt` (ISO): the job ran with the value before.
    */
@@ -1462,6 +1467,13 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     },
     async listRefusals(id, limit) {
       return refusals.filter((x) => x.id === id).map((x) => ({ ...x.r })).sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
+    },
+    async deleteAgentKeyMeta(id, name, updatedAt) {
+      const k = keys.get(`${id}/${name}`);
+      if (!k) return 'absent';
+      if (k.updatedAt !== updatedAt) return 'rotated';
+      keys.delete(`${id}/${name}`);
+      return 'deleted';
     },
     async listAgentKeyMeta(id) {
       return [...keys.entries()].filter(([k]) => k.startsWith(`${id}/`)).map(([, v]) => ({ ...v })).sort((a, b) => a.name.localeCompare(b.name));

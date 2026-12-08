@@ -1,14 +1,14 @@
 import type { Caller } from '../caller.js';
 import { FlowError, type GitHubFlows } from '../flows/github.js';
 import type { DispatchRefusal, Store } from '../store/store.js';
-import { AGENT_KEY_NAMES, setAgentKey, type SecretsPort } from './agent-keys.js';
+import { AGENT_KEY_NAMES, removeAgentKey, setAgentKey, type SecretsPort } from './agent-keys.js';
 import type { KeyChecker } from './key-check.js';
 import { keysOfRules, type BundleKeys } from './key-needs.js';
 
 /**
  * A tenant's agent keys in the console (#70), for its members only. Values are write-only:
  * `PUT` takes one, nothing returns one. What a member sees per key is whether it is set, when it
- * was last rotated, and whether the last job that used it worked.
+ * was last rotated, and whether the last job that used it worked. `DELETE` removes a key.
  */
 
 export interface AgentKeyView {
@@ -86,6 +86,17 @@ export function createAgentKeyService({ store, github, secrets, check, bundleKey
       if (typeof value !== 'string' || value === '' || value.length > 512) throw new FlowError('invalid_key', 400, 'Send the key as a string in `value`');
       const out = await setAgentKey({ installationId, name, value, updatedBy: ctx.githubLogin }, { secrets, store, check, ...(now ? { now } : {}) });
       if (!out.ok) throw new FlowError('invalid_key', 400, out.message);
+      return view(installationId);
+    },
+    /**
+     * Deletes a key. `updatedAt` is the "last rotated" the caller saw: when given, a key rotated
+     * since is kept (409). Removing a key the published configuration needs is allowed: its jobs
+     * are then refused for want of the key, as before it was first saved.
+     */
+    async remove(caller: Caller, installationId: number, name: string, updatedAt?: string): Promise<AgentKeysView> {
+      await member(caller, installationId);
+      const out = await removeAgentKey({ installationId, name, ...(updatedAt !== undefined ? { updatedAt } : {}) }, { secrets, store });
+      if (!out.ok) throw new FlowError(out.status === 409 ? 'key_changed' : 'invalid_key', out.status, out.message);
       return view(installationId);
     },
   };

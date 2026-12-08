@@ -38,7 +38,9 @@ async function setup(verdict: KeyCheck = 'valid') {
   const app = createApp({ resolveCaller: () => caller, agentKeys: service, logError: () => {} });
   const put = (name: string, value: unknown, id = 55) =>
     app.request(`/api/v1/installations/${id}/agent-keys/${name}`, { method: 'PUT', body: JSON.stringify({ value }), headers: { 'content-type': 'application/json' } });
-  return { store, values, check, service, app, put };
+  const del = (name: string, opts: { id?: number; updatedAt?: string } = {}) =>
+    app.request(`/api/v1/installations/${opts.id ?? 55}/agent-keys/${name}${opts.updatedAt ? `?updatedAt=${encodeURIComponent(opts.updatedAt)}` : ''}`, { method: 'DELETE' });
+  return { store, values, check, service, app, put, del };
 }
 
 describe('agent keys in the console (#70)', () => {
@@ -144,6 +146,51 @@ describe('agent keys in the console (#70)', () => {
     expect((await put('ANTHROPIC_API_KEY', ANTHROPIC, 56)).status).toBe(403);
     expect((await put('NOT_A_KEY', ANTHROPIC)).status).toBe(400);
     expect((await put('ANTHROPIC_API_KEY', 42)).status).toBe(400);
+    expect(values.size).toBe(0);
+  });
+
+  it('removes a key: its row and its secret, so no job is handed it, and it can be saved again', async () => {
+    const { put, del, values, store } = await setup();
+    await put('ANTHROPIC_API_KEY', ANTHROPIC);
+    await put('CODEX_API_KEY', OPENAI);
+    const res = await del('ANTHROPIC_API_KEY', { updatedAt: '2026-11-21T00:00:00.000Z' });
+    expect(res.status).toBe(200);
+    const view = (await res.json()) as { keys: { name: string; configured: boolean }[] };
+    expect(view.keys.find((k) => k.name === 'ANTHROPIC_API_KEY')).toEqual({ name: 'ANTHROPIC_API_KEY', configured: false, required: false });
+    expect(values.has(agentKeySecretName(55, 'ANTHROPIC_API_KEY'))).toBe(false);
+    // The other key is untouched.
+    expect(values.get(agentKeySecretName(55, 'CODEX_API_KEY'))).toBe(OPENAI);
+    expect((await store.listAgentKeyMeta(55)).map((m) => m.name)).toEqual(['CODEX_API_KEY']);
+    // Removing again is not an error, and saving it again works.
+    expect((await del('ANTHROPIC_API_KEY')).status).toBe(200);
+    expect((await put('ANTHROPIC_API_KEY', ANTHROPIC)).status).toBe(200);
+  });
+
+  it('keeps a key rotated since the page loaded, and refuses a non-member and an unknown name', async () => {
+    const { put, del, values, store } = await setup();
+    await put('ANTHROPIC_API_KEY', ANTHROPIC);
+    const res = await del('ANTHROPIC_API_KEY', { updatedAt: '2026-11-20T00:00:00.000Z' });
+    expect(res.status).toBe(409);
+    expect(values.get(agentKeySecretName(55, 'ANTHROPIC_API_KEY'))).toBe(ANTHROPIC);
+    expect(await store.listAgentKeyMeta(55)).toHaveLength(1);
+    expect((await del('ANTHROPIC_API_KEY', { id: 56 })).status).toBe(403);
+    expect((await del('NOT_A_KEY')).status).toBe(400);
+    expect(values.size).toBe(1);
+  });
+
+  it('a removal stopped between the row and the secret leaves only an unreferenced secret, which the next removal deletes', async () => {
+    const { put, service, values, store } = await setup();
+    await put('ANTHROPIC_API_KEY', ANTHROPIC);
+    const failing = createAgentKeyService({
+      store,
+      github: { configContext: async () => ({ githubLogin: 'pat' }) as never, member: async () => ({}) as never },
+      secrets: { put: async () => {}, remove: async () => { throw new Error('secrets manager down'); } },
+      check: async () => 'valid',
+    });
+    await expect(failing.remove(caller, 55, 'ANTHROPIC_API_KEY')).rejects.toThrow('secrets manager down');
+    expect(await store.listAgentKeyMeta(55)).toEqual([]);
+    expect(values.size).toBe(1);
+    await service.remove(caller, 55, 'ANTHROPIC_API_KEY');
     expect(values.size).toBe(0);
   });
 });

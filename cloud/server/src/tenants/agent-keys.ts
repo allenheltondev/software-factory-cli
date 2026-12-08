@@ -81,3 +81,34 @@ export async function setAgentKey(
   }
   return { ok: true, meta };
 }
+
+export type RemoveKeyResult = { ok: true } | { ok: false; status: 400 | 409; message: string };
+
+/**
+ * Removes a key: its row first, then its secret. From the row's delete on, no job is launched with
+ * the key (the launcher reads the rows). Stopped between the two, the secret is left unreferenced
+ * (the next save replaces it, the uninstall cleanup deletes it), never referenced and gone.
+ *
+ * The row is deleted only while it is still the value the caller saw (`updatedAt`): a key rotated
+ * since is a newer value the caller has not seen, and is kept. A save racing the removal can still
+ * end with the row written after the secret was deleted; its next job then fails on the key, and
+ * the card says so ("last job failed"), so saving it again fixes it.
+ */
+export async function removeAgentKey(
+  input: { installationId: number; name: string; updatedAt?: string },
+  deps: { secrets: SecretsPort; store: Store },
+): Promise<RemoveKeyResult> {
+  const { installationId, name } = input;
+  if (!ALL_AGENT_KEY_NAMES.includes(name)) return { ok: false, status: 400, message: `${name} is not an agent key Updraft Cloud uses (${AGENT_KEY_NAMES.join(', ')})` };
+  const current = (await deps.store.listAgentKeyMeta(installationId)).find((m) => m.name === name);
+  if (current) {
+    if (input.updatedAt !== undefined && input.updatedAt !== current.updatedAt) {
+      return { ok: false, status: 409, message: `the ${name} was replaced since this page loaded; nothing was removed. Reload and try again` };
+    }
+    const out = await deps.store.deleteAgentKeyMeta(installationId, name, current.updatedAt);
+    if (out === 'rotated') return { ok: false, status: 409, message: `the ${name} was replaced just now; nothing was removed. Reload and try again` };
+  }
+  // Also when no row was found: a secret left by an earlier removal that stopped halfway goes too.
+  await deps.secrets.remove(agentKeySecretName(installationId, name));
+  return { ok: true };
+}

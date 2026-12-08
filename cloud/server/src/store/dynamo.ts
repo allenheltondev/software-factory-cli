@@ -2179,6 +2179,24 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         .sort((a, b) => a.name.localeCompare(b.name));
     },
 
+    async deleteAgentKeyMeta(id, name, updatedAt) {
+      try {
+        await client.send(
+          new DeleteCommand({
+            TableName: T,
+            Key: { pk: `TENANT#${id}`, sk: `KEY#${name}` },
+            ConditionExpression: 'attribute_exists(pk) AND updatedAt = :at',
+            ExpressionAttributeValues: { ':at': updatedAt },
+          }),
+        );
+        return 'deleted';
+      } catch (err) {
+        if (!(err instanceof ConditionalCheckFailedException)) throw err;
+        const now = await client.send(new GetCommand({ TableName: T, Key: { pk: `TENANT#${id}`, sk: `KEY#${name}` }, ConsistentRead: true }));
+        return now.Item ? 'rotated' : 'absent';
+      }
+    },
+
     async recordAgentKeyUse(id, name, use) {
       // Only a key that is set, and only the value the job could have read: a key rotated after
       // the job started is a newer value, whose status this job says nothing about.
