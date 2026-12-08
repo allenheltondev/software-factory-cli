@@ -33,6 +33,8 @@ function fakeTable() {
 
   function condition(expr: string | undefined, item: Item | undefined, values: Values = {}): boolean {
     if (!expr) return true;
+    if (expr === 'credentialId = :credential') return !!item && item.credentialId === values[':credential'];
+    if (expr === 'attribute_exists(pk) AND attribute_not_exists(credentialId) AND updatedAt = :at') return !!item && item.credentialId === undefined && item.updatedAt === values[':at'];
     if (expr === 'attribute_not_exists(pk) OR jobId = :parent') return !item || item.jobId === values[':parent'];
     if (expr === '#v = :v AND attribute_not_exists(active) AND attribute_not_exists(settling) AND attribute_not_exists(fenced)') return !!item && item.version === values[':v'] && !item.active && !item.settling && item.fenced === undefined;
     if (expr.endsWith(' AND native.generation = :generation')) return condition(expr.slice(0, -' AND native.generation = :generation'.length), item, values) && (item?.native as Item | undefined)?.generation === values[':generation'];
@@ -579,6 +581,30 @@ describe('dynamo store: config versions and agent keys', () => {
       { name: 'ANTHROPIC_API_KEY', updatedAt: 't1', updatedBy: 'admin' },
       { name: 'CODEX_API_KEY', updatedAt: 't2', updatedBy: 'admin' },
     ]);
+  });
+
+  it('writes and deletes a key row only while it is the value the caller read', async () => {
+    const { store } = await seeded();
+    const legacy = { name: 'ANTHROPIC_API_KEY', updatedAt: 't1', updatedBy: 'admin' };
+    const v1 = { name: 'ANTHROPIC_API_KEY', updatedAt: 't2', updatedBy: 'admin', credentialId: 'c1' };
+    const v2 = { ...v1, updatedAt: 't3', credentialId: 'c2' };
+    // A first save expects no row; a second one with the same expectation is refused.
+    expect(await store.putAgentKeyMeta(55, legacy, null)).toBe('stored');
+    expect(await store.putAgentKeyMeta(55, v1, null)).toBe('conflict');
+    expect(await store.getAgentKeyMeta(55, 'ANTHROPIC_API_KEY')).toEqual(legacy);
+    // A row from before secrets per value is matched by when it was saved.
+    expect(await store.putAgentKeyMeta(55, v1, { ...legacy, updatedAt: 't0' })).toBe('conflict');
+    expect(await store.putAgentKeyMeta(55, v1, legacy)).toBe('stored');
+    // Then by its secret.
+    expect(await store.putAgentKeyMeta(55, v2, legacy)).toBe('conflict');
+    expect(await store.deleteAgentKeyMeta(55, 'ANTHROPIC_API_KEY', legacy)).toBe('rotated');
+    expect(await store.putAgentKeyMeta(55, v2, v1)).toBe('stored');
+    expect(await store.deleteAgentKeyMeta(55, 'ANTHROPIC_API_KEY', v1)).toBe('rotated');
+    expect(await store.getAgentKeyMeta(55, 'ANTHROPIC_API_KEY')).toEqual(v2);
+    expect(await store.deleteAgentKeyMeta(55, 'ANTHROPIC_API_KEY', v2)).toBe('deleted');
+    expect(await store.listAgentKeyMeta(55)).toEqual([]);
+    expect(await store.getAgentKeyMeta(55, 'ANTHROPIC_API_KEY')).toBeNull();
+    expect(await store.deleteAgentKeyMeta(55, 'ANTHROPIC_API_KEY', v2)).toBe('absent');
   });
 });
 

@@ -41,7 +41,8 @@ import type { RegistryPolicyService } from './native/registries.js';
  *
  * A tenant's agent keys (tenants/agent-key-service.ts), members only. Values are write-only: no route returns one.
  *   GET    /api/v1/installations/:id/agent-keys          per key: configured, last rotated, last used OK/failed; recent refusals
- *   PUT    /api/v1/installations/:id/agent-keys/:name    { value }: checked with the provider, then saved (rotation replaces it)
+ *   PUT    /api/v1/installations/:id/agent-keys/:name    { value }: checked with the provider, then saved as a new value that replaces the old (409 when the key changed meanwhile)
+ *   DELETE /api/v1/installations/:id/agent-keys/:name    removes it (?updatedAt=<last rotated seen>: kept, 409, if rotated since)
  *
  * A tenant's status and diagnostics (tenants/status-service.ts), members only:
  *   GET    /api/v1/installations/:id/overview                   installation status, repositories, config, keys, activity
@@ -335,6 +336,12 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
         return c.json({ error: 'bad_request' }, 400);
       }
       return c.json(await agentKeys.set(c.get('caller'), id, c.req.param('name'), value));
+    });
+    app.delete('/v1/installations/:id/agent-keys/:name', async (c) => {
+      const id = positive(c.req.param('id'));
+      if (!id) return c.json({ error: 'not_found' }, 404);
+      const updatedAt = c.req.query('updatedAt');
+      return c.json(await agentKeys.remove(c.get('caller'), id, c.req.param('name'), updatedAt || undefined));
     });
   }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryStore, type Tenant } from '../store/store.js';
-import { agentKeySecretName, setAgentKey, type SecretsPort } from './agent-keys.js';
+import { agentKeyMetaSecretName, setAgentKey, type SecretsPort } from './agent-keys.js';
 import type { TenantSubmission } from './config.js';
 import { configPrefix, publishTenantConfig } from './publish.js';
 
@@ -142,10 +142,12 @@ describe('setAgentKey', () => {
     const set = (name: string, value: string) => setAgentKey({ installationId: 55, name, value, updatedBy: 'admin' }, { check: async () => 'valid' as const, secrets: s.port, store, now: () => NOW });
     const results = await Promise.all([set('ANTHROPIC_API_KEY', ANTHROPIC), set('CODEX_API_KEY', OPENAI)]);
     expect(results.every((r) => r.ok)).toBe(true);
-    expect(s.values.get(agentKeySecretName(55, 'ANTHROPIC_API_KEY'))).toBe(ANTHROPIC);
-    expect(s.values.get(agentKeySecretName(55, 'CODEX_API_KEY'))).toBe(OPENAI);
-    expect(s.tags.get(agentKeySecretName(55, 'CODEX_API_KEY'))).toEqual({ installationId: '55', app: 'updraft-cloud' });
     const meta = await store.listAgentKeyMeta(55);
+    const secretOf = (name: string) => agentKeyMetaSecretName(55, meta.find((m) => m.name === name)!);
+    expect(s.values.get(secretOf('ANTHROPIC_API_KEY'))).toBe(ANTHROPIC);
+    expect(s.values.get(secretOf('CODEX_API_KEY'))).toBe(OPENAI);
+    expect(secretOf('CODEX_API_KEY')).toMatch(/^updraft\/tenants\/55\/agent-keys\/CODEX_API_KEY\/[0-9a-f-]{36}$/);
+    expect(s.tags.get(secretOf('CODEX_API_KEY'))).toEqual({ installationId: '55', app: 'updraft-cloud' });
     expect(meta.map((m) => m.name)).toEqual(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
     expect(JSON.stringify(meta)).not.toContain('sk-');
   });

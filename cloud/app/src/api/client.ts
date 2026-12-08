@@ -1028,6 +1028,12 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
     /** The key is sent once and never comes back. */
     setAgentKey: (installationId: number, name: string, value: string) =>
       request<AgentKeysView>(`/installations/${installationId}/agent-keys/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ value }) }),
+    /** `lastRotatedAt`: the key as the page shows it; one rotated since is kept (409). */
+    removeAgentKey: (installationId: number, name: string, lastRotatedAt?: string) =>
+      request<AgentKeysView>(
+        `/installations/${installationId}/agent-keys/${encodeURIComponent(name)}${lastRotatedAt ? `?updatedAt=${encodeURIComponent(lastRotatedAt)}` : ''}`,
+        { method: 'DELETE' },
+      ),
     adminTenants: () => request<AdminOverview>('/admin/tenants'),
     adminTenant: (installationId: number) => request<AdminTenantDetail>(`/admin/tenants/${installationId}`),
     adminDisable: (installationId: number, reason?: string) =>

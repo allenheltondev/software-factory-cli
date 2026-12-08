@@ -9,7 +9,7 @@ import { workflowIsPaused } from '../jobs/stop.js';
 import { dayOf, isTerminated, unusedTime, type ThrottleNotice } from '../jobs/quotas.js';
 import { loopOf, routingOf, stepsOf, telemetryOf, type JobTelemetryDescriptor, type JobTelemetrySnapshot } from '../jobs/lifecycle.js';
 import { isFailure, type Job, type JobFinishDetail, type Store, type TelemetrySettings } from '../store/store.js';
-import { AGENT_KEY_NAMES, UNCHECKED_AGENT_KEYS, agentKeySecretName, agentKeySecretPrefix } from '../tenants/agent-keys.js';
+import { AGENT_KEY_NAMES, UNCHECKED_AGENT_KEYS, agentKeyMetaSecretName, agentKeySecretName, agentKeySecretPrefix } from '../tenants/agent-keys.js';
 import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 // Not from publish.ts, which pulls in the CLI's validator.
 import { configPrefix } from '../tenants/paths.js';
@@ -123,15 +123,20 @@ export function jobAgentKeys(job: Pick<Job, 'native' | 'agentKeys' | 'benchmark'
 /**
  * The session policy for one job. AWS intersects it with the data role's own policy, so the
  * credentials can never reach more than this, whatever the role allows. The secrets are exactly
- * the job's agent keys (jobAgentKeys) and, when it sends telemetry, the telemetry key; a job with
- * no recorded keys (null) keeps the grant on the tenant's whole key prefix.
+ * those the job is handed (`agentKeySecrets`: its keys that are set, each the value its row names)
+ * and, when it sends telemetry, the telemetry key.
  */
-export function jobSessionPolicy(job: Pick<Job, 'installationId' | 'configVersion' | 'deliveryId' | 'native' | 'agentKeys' | 'benchmark'>, ctx: PolicyContext, opts: { telemetry?: boolean } = {}) {
+export function jobSessionPolicy(
+  job: Pick<Job, 'installationId' | 'configVersion' | 'deliveryId' | 'native' | 'agentKeys' | 'benchmark'>,
+  ctx: PolicyContext,
+  opts: { telemetry?: boolean; agentKeySecrets?: Record<string, string> } = {},
+) {
   const p = jobPaths(job);
   const bucketArn = `arn:${ctx.partition}:s3:::${ctx.bucket}`;
   const statePrefix = p.stateKey.slice(0, p.stateKey.lastIndexOf('/') + 1);
   const keys = jobAgentKeys(job);
   const secretArn = (name: string) => `arn:${ctx.partition}:secretsmanager:${ctx.region}:${ctx.accountId}:secret:${name}`;
+  const telemetrySecret = opts.telemetry ? [agentKeySecretName(job.installationId, TELEMETRY_KEY_NAME)] : [];
   return {
     Version: '2012-10-17',
     Statement: [
@@ -145,12 +150,28 @@ export function jobSessionPolicy(job: Pick<Job, 'installationId' | 'configVersio
         Action: 'secretsmanager:GetSecretValue',
         // Secrets Manager appends a hyphen and six random characters to a secret's name in its ARN:
         // `-??????` is that one secret, never another whose name starts with this one's.
-        Resource: keys === null
-          ? secretArn(`${agentKeySecretPrefix(job.installationId)}*`)
-          : [...keys, ...(opts.telemetry ? [TELEMETRY_KEY_NAME] : [])].map((k) => secretArn(`${agentKeySecretName(job.installationId, k)}-??????`)),
+        // Given the secrets the job is handed (jobAgentKeySecrets, as the broker always does): exactly
+        // those, whatever the job recorded, so a key with no row has no grant. Without them, each
+        // recorded key's own name, or the whole key prefix for a job that recorded none.
+        Resource: opts.agentKeySecrets
+          ? [...Object.values(opts.agentKeySecrets), ...telemetrySecret].map((name) => secretArn(`${name}-??????`))
+          : keys === null
+            ? secretArn(`${agentKeySecretPrefix(job.installationId)}*`)
+            : [...keys.map((k) => agentKeySecretName(job.installationId, k)), ...telemetrySecret].map((name) => secretArn(`${name}-??????`)),
       },
     ].filter((statement) => !Array.isArray(statement.Resource) || statement.Resource.length > 0),
   };
+}
+
+/**
+ * The secret of each key that is set, by variable name: the value its row names. A key with no row
+ * is left out, with no grant either: a secret no row names is never handed to a job, even one at
+ * the key's own name (a key saved before values had secrets of their own whose removal deleted the
+ * row but not yet the secret). The runner treats a key left out as one the tenant has not set.
+ */
+export async function jobAgentKeySecrets(store: Pick<Store, 'getAgentKeyMeta'>, installationId: number, names: readonly string[]): Promise<Record<string, string>> {
+  const rows = await Promise.all(names.map((name) => store.getAgentKeyMeta(installationId, name)));
+  return Object.fromEntries(rows.flatMap((row, i) => (row ? [[names[i]!, agentKeyMetaSecretName(installationId, row)]] : [])));
 }
 
 /** Where a job sends its agent telemetry (the runner's telemetry.mjs), when the tenant turned it on. */
@@ -403,7 +424,9 @@ export function createBroker(deps: BrokerDeps) {
       // missing one is a key the tenant has not set).
       // Only the keys the job's workflow can need (jobAgentKeys); a job recorded without them,
       // every supported agent's key (AGENT_KEY_NAMES).
-      const agentKeySecrets = Object.fromEntries((jobAgentKeys(job) ?? AGENT_KEY_NAMES).map((name) => [name, agentKeySecretName(job.installationId, name)]));
+      // Each key's secret is the value its row names now (a key saved again since the job started
+      // is the new value); a key with no row is left out, and not granted.
+      const agentKeySecrets = await jobAgentKeySecrets(deps.store, job.installationId, jobAgentKeys(job) ?? AGENT_KEY_NAMES);
       // Telemetry is never in agentKeySecrets: those become the agent's environment, and the
       // telemetry key is the runner's alone. The first `start` decides it, from the settings then,
       // and keeps it with the job with that destination's link settings: every later `start` (a
@@ -433,7 +456,7 @@ export function createBroker(deps: BrokerDeps) {
       const telemetry = snapshot.descriptor;
       const credentials = await deps.assumeRole({
         sessionName: `job-${job.jobId}`.slice(0, 64),
-        policy: JSON.stringify(jobSessionPolicy(job, deps.policy, { telemetry: Boolean(telemetry) })),
+        policy: JSON.stringify(jobSessionPolicy(job, deps.policy, { telemetry: Boolean(telemetry), agentKeySecrets })),
         durationSeconds: SESSION_SECONDS,
       });
             return { ok: true, descriptor: { ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets, ...(job.benchmark ? { benchmark: job.benchmark } : {}), ...(telemetry ? { telemetry } : {}) }, credentials };

@@ -7,7 +7,7 @@ import { useCodexAccount } from '../lib/codexAccount';
 import { AGENT_GUIDES, type AgentGuide } from '../lib/agentGuides';
 
 type Load = { state: 'loading' } | { state: 'ok'; view: AgentKeysView } | { state: 'error'; message: string };
-type Api = Pick<ApiClient, 'agentKeys' | 'setAgentKey'> & Partial<Pick<ApiClient, 'nativeClaude' | 'nativeCodex'>>;
+type Api = Pick<ApiClient, 'agentKeys' | 'setAgentKey' | 'removeAgentKey'> & Partial<Pick<ApiClient, 'nativeClaude' | 'nativeCodex'>>;
 
 export interface Provider {
   agent: string;
@@ -234,6 +234,8 @@ function KeyCard({ keyView: k, installationId, api, onSaved }: { keyView: AgentK
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [removed, setRemoved] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
   const typed = value.trim();
@@ -260,6 +262,23 @@ function KeyCard({ keyView: k, installationId, api, onSaved }: { keyView: AgentK
       // The typed value stays, so a typo or a transient failure is fixed in place, not retyped.
       setError(err instanceof Error ? err.message : 'Could not save the key. Try again.');
       input.current?.focus();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const view = await api.removeAgentKey(installationId, k.name, k.lastRotatedAt);
+      setConfirming(false);
+      setSaved(false);
+      setRemoved(true);
+      onSaved(view);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove the key. Try again.');
     } finally {
       setBusy(false);
     }
@@ -322,6 +341,18 @@ function KeyCard({ keyView: k, installationId, api, onSaved }: { keyView: AgentK
             </p>
           )}
 
+          {removed && !k.configured && (
+            <p role="status" className="text-sm font-medium" data-testid={`key-removed-${k.name}`}>
+              ✓ Removed from Updraft. To stop the key working anywhere, also delete it with {provider.company}
+              {provider.getKeyUrl ? (
+                <>
+                  {' '}({external(provider.getKeyUrl, 'API keys')})
+                </>
+              ) : null}
+              .
+            </p>
+          )}
+
           {showForm ? (
             <form className="flex flex-col gap-3" onSubmit={(e) => void save(e)} noValidate>
               {!k.configured && provider.steps.length > 0 && (
@@ -345,6 +376,7 @@ function KeyCard({ keyView: k, installationId, api, onSaved }: { keyView: AgentK
                 onChange={(e) => {
                   setValue(e.target.value);
                   setError(null);
+                  setRemoved(false);
                 }}
               />
               {error && (
@@ -380,8 +412,38 @@ function KeyCard({ keyView: k, installationId, api, onSaved }: { keyView: AgentK
                 )}
               </div>
             </form>
+          ) : confirming ? (
+            <div className="flex flex-col gap-3 rounded-lg border border-border p-4" role="group" aria-label={`Remove the ${provider.company} key`} data-testid={`key-confirm-remove-${k.name}`}>
+              <p className="text-sm font-medium">Remove the {provider.company} key from Updraft?</p>
+              <p className="text-sm">
+                {k.required
+                  ? `Your configuration runs ${provider.agent}: its jobs that use an API key will not start until you save a key again. Jobs routed to a subscription are not affected.`
+                  : `No job will be able to use it. You can save a key again at any time.`}{' '}
+                This does not revoke the key with {provider.company}.
+              </p>
+              {error && (
+                <Alert variant="error" data-testid="keys-remove-error">
+                  {error}
+                </Alert>
+              )}
+              <div className="flex flex-wrap items-center gap-3">
+                <Button variant="error" loading={busy} onClick={() => void remove()}>
+                  Remove key
+                </Button>
+                <Button
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirming(false);
+                    setError(null);
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
           ) : (
-            <div>
+            <div className="flex flex-wrap items-center gap-3">
               {/* A key whose last job failed: rotating it is the card's one urgent action. */}
               <Button
                 variant={k.lastUsed && !k.lastUsed.ok ? 'primary' : 'secondary'}
@@ -391,6 +453,16 @@ function KeyCard({ keyView: k, installationId, api, onSaved }: { keyView: AgentK
                 }}
               >
                 Rotate key
+              </Button>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setSaved(false);
+                  setError(null);
+                  setConfirming(true);
+                }}
+              >
+                Remove key
               </Button>
             </div>
           )}

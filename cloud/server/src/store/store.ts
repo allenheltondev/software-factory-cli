@@ -255,9 +255,24 @@ export interface AgentKeyMeta {
   /** When the value was last set: "last rotated". */
   updatedAt: string;
   updatedBy: string;
+  /**
+   * Which secret holds this value (agentKeySecretName): a new one for every save, so a removal or
+   * a save racing another can only ever delete a value no row names. Absent on a key saved before
+   * these existed, whose secret is the key's own name.
+   */
+  credentialId?: string;
   /** The last job that ran with this key, and whether it worked. Cleared when the key is rotated. */
   lastUsedAt?: string;
   lastUsedOk?: boolean;
+}
+
+/**
+ * Whether a key's row is still the value `expected` (`null`: no row). Its secret identifies a value;
+ * a row from before secrets per value has none, and is identified by when it was saved.
+ */
+export function sameKeyValue(row: AgentKeyMeta | undefined | null, expected: AgentKeyMeta | null): boolean {
+  if (!row || !expected) return !row && !expected;
+  return expected.credentialId !== undefined ? row.credentialId === expected.credentialId : row.credentialId === undefined && row.updatedAt === expected.updatedAt;
 }
 
 /**
@@ -625,9 +640,20 @@ export interface Store {
   listConfigVersions(installationId: number): Promise<ConfigVersion[]>;
   getConfigVersion(installationId: number, version: number, options?: { consistent?: boolean }): Promise<ConfigVersion | null>;
 
-  /** Refused (`uninstalled`) once the tenant is uninstalled or gone, so no row escapes the sweep. */
-  putAgentKeyMeta(installationId: number, meta: AgentKeyMeta): Promise<'stored' | 'uninstalled'>;
+  /**
+   * Refused (`uninstalled`) once the tenant is uninstalled or gone, so no row escapes the sweep.
+   * With `expected`, written only while the key's row is still that one (`null`: none), else
+   * `conflict` and nothing is written.
+   */
+  putAgentKeyMeta(installationId: number, meta: AgentKeyMeta, expected?: AgentKeyMeta | null): Promise<'stored' | 'uninstalled' | 'conflict'>;
   listAgentKeyMeta(installationId: number): Promise<AgentKeyMeta[]>;
+  /** One key's row (a single-item read: the broker may read items, not query them). */
+  getAgentKeyMeta(installationId: number, name: string): Promise<AgentKeyMeta | null>;
+  /**
+   * Deletes a key's row, only while it is still `expected`: `rotated` when another value was
+   * saved since (nothing is deleted), `absent` when there is no such key.
+   */
+  deleteAgentKeyMeta(installationId: number, name: string, expected: AgentKeyMeta): Promise<'deleted' | 'rotated' | 'absent'>;
   /**
    * Records the outcome of a job that used the key. Nothing when the key is not set, or was
    * rotated after `jobStartedAt` (ISO): the job ran with the value before.
@@ -1310,11 +1336,16 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const c = deliveries.get(`${id}/${deliveryId}`);
       return c && c.expiresAt > Date.now() ? { jobId: c.jobId, expiresAt: c.expiresAt } : null;
     },
-    async putAgentKeyMeta(id, meta) {
+    async putAgentKeyMeta(id, meta, expected) {
       const t = tenants.get(id);
       if (!t || t.disabledReason === 'uninstalled') return 'uninstalled';
+      if (expected !== undefined && !sameKeyValue(keys.get(`${id}/${meta.name}`), expected)) return 'conflict';
       keys.set(`${id}/${meta.name}`, { ...meta });
       return 'stored';
+    },
+    async getAgentKeyMeta(id, name) {
+      const k = keys.get(`${id}/${name}`);
+      return k ? { ...k } : null;
     },
     async listDueCleanups(now) {
       return [...cleanups.values()].filter((c) => c.deleteAfter <= now).map((c) => ({ ...c }));
@@ -1462,6 +1493,13 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     },
     async listRefusals(id, limit) {
       return refusals.filter((x) => x.id === id).map((x) => ({ ...x.r })).sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
+    },
+    async deleteAgentKeyMeta(id, name, expected) {
+      const k = keys.get(`${id}/${name}`);
+      if (!k) return 'absent';
+      if (!sameKeyValue(k, expected)) return 'rotated';
+      keys.delete(`${id}/${name}`);
+      return 'deleted';
     },
     async listAgentKeyMeta(id) {
       return [...keys.entries()].filter(([k]) => k.startsWith(`${id}/`)).map(([, v]) => ({ ...v })).sort((a, b) => a.name.localeCompare(b.name));

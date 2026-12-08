@@ -142,6 +142,46 @@ describe('AgentKeysPage', () => {
     expect(document.body.textContent).not.toContain(KEY);
   });
 
+  it('removes a key after a confirmation that says what stops working, and points to revoking it with the provider', async () => {
+    const calls: unknown[][] = [];
+    const user = userEvent.setup();
+    show(
+      fakeApi({
+        agentKeys: async () => view(),
+        removeAgentKey: async (...args) => {
+          calls.push(args);
+          return view({ keys: [{ name: 'ANTHROPIC_API_KEY', configured: false, required: true }, { name: 'CODEX_API_KEY', configured: false, required: false }] });
+        },
+      }),
+    );
+    const row = await screen.findByTestId('key-ANTHROPIC_API_KEY');
+    await user.click(within(row).getByRole('button', { name: 'Remove key' }));
+    const confirm = within(row).getByTestId('key-confirm-remove-ANTHROPIC_API_KEY');
+    expect(confirm).toHaveTextContent('will not start until you save a key again');
+    expect(confirm).toHaveTextContent('does not revoke the key with Anthropic');
+    // Cancel changes nothing.
+    await user.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+    expect(calls).toEqual([]);
+    await user.click(within(row).getByRole('button', { name: 'Remove key' }));
+    await user.click(within(within(row).getByTestId('key-confirm-remove-ANTHROPIC_API_KEY')).getByRole('button', { name: 'Remove key' }));
+    // Sent with the "last rotated" the page showed, so a key rotated meanwhile is kept.
+    await waitFor(() => expect(calls).toEqual([[55, 'ANTHROPIC_API_KEY', '2026-11-20T10:00:00.000Z']]));
+    const removed = await screen.findByTestId('key-removed-ANTHROPIC_API_KEY');
+    expect(within(removed).getByRole('link', { name: /API keys/ })).toHaveAttribute('href', 'https://platform.claude.com/settings/keys');
+    expect(within(screen.getByTestId('key-ANTHROPIC_API_KEY')).getByText('Not set')).toBeInTheDocument();
+    expect(screen.getByTestId('keys-needed')).toHaveTextContent('Add your Anthropic key');
+  });
+
+  it('says why when a removal is refused, and keeps the key', async () => {
+    const user = userEvent.setup();
+    show(fakeApi({ agentKeys: async () => view(), removeAgentKey: async () => { throw new ApiError(409, 'key_changed', 'the ANTHROPIC_API_KEY was replaced since this page loaded; nothing was removed. Reload and try again'); } }));
+    const row = await screen.findByTestId('key-ANTHROPIC_API_KEY');
+    await user.click(within(row).getByRole('button', { name: 'Remove key' }));
+    await user.click(within(within(row).getByTestId('key-confirm-remove-ANTHROPIC_API_KEY')).getByRole('button', { name: 'Remove key' }));
+    expect(await screen.findByTestId('keys-remove-error')).toHaveTextContent('replaced since this page loaded');
+    expect(within(row).getByText('Last job failed')).toBeInTheDocument();
+  });
+
   it('keeps what was typed when the provider refuses it, and says why next to the field', async () => {
     const user = userEvent.setup();
     show(fakeApi({ agentKeys: async () => view(), setAgentKey: async () => { throw new ApiError(400, 'invalid_key', 'Anthropic rejected that key; nothing was changed'); } }));

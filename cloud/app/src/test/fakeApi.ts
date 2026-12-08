@@ -59,6 +59,7 @@ export function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     setTelemetryKey: vi.fn(),
     removeTelemetryKey: vi.fn(),
     setAgentKey: vi.fn(),
+    removeAgentKey: vi.fn(),
     adminTenants: vi.fn(),
     adminTenant: vi.fn(),
     adminDisable: vi.fn(),

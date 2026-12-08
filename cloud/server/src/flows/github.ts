@@ -79,6 +79,7 @@ export type FlowErrorCode =
   | 'log_unavailable'
   // Agent keys (tenants/agent-key-service.ts).
   | 'invalid_key'
+  | 'key_changed'
   | 'invalid_routine';
 
 export class FlowError extends Error {

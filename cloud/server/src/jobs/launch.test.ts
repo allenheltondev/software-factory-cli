@@ -616,13 +616,15 @@ describe('the launcher', () => {
         expect(await started(revision.jobId!)).toEqual({ handed: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], secrets: [arn('ANTHROPIC_API_KEY'), arn('CODEX_API_KEY')] });
       });
 
-      it('a pull request job whose workflow is not known here: every key, as before keys were recorded', async () => {
+      it('a pull request job whose workflow is not known here: every key that is set, as before keys were recorded, never the whole prefix', async () => {
         await fromCompiled({ agents: ALL, pools: POOLS, repositories: { 'acme/web': { id: 9, review: true, revise: true, workflows: [{ trigger: { label: 'updraft' }, pool: 'c' }] } } });
+        await setKey('ANTHROPIC_API_KEY');
+        await setKey('KIRO_API_KEY');
         const payload = { action: 'submitted', review: { state: 'changes_requested' }, pull_request: { number: 41, head: { ref: 'updraft/issue-13-job_abc' } }, sender: { login: 'pat' }, repository: { id: 9, full_name: 'acme/web' } };
         const unknown = await createLauncher(deps)({ installationId: 55, deliveryId: 'review-2', eventName: 'pull_request_review', body: JSON.stringify(payload), payload } as LaunchRequest);
         expect(unknown.disposition).toBe('launched');
         expect((await store.getJob(unknown.jobId!))?.agentKeys).toBeUndefined();
-        expect(await started(unknown.jobId!)).toEqual({ handed: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'KIRO_API_KEY', 'MISTRAL_API_KEY'], secrets: ['arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/tenants/55/agent-keys/*'] });
+        expect(await started(unknown.jobId!)).toEqual({ handed: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'], secrets: [arn('ANTHROPIC_API_KEY'), arn('KIRO_API_KEY')] });
       });
     });
 
