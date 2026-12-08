@@ -831,6 +831,20 @@ describe('one re-run for a failure that cannot be the change\'s (docs/ci-fix.md,
     expect(s.gh.reruns).toEqual([RUN_ID]);
   });
 
+  it('does not wait for a stale failure when another failure is already fresh', async () => {
+    const s = setup({ autoMerge: 'squash' });
+    s.gh.files = OUTSIDE;
+    const failedAt = new Date(s.now() - 60_000).toISOString();
+    s.gh.checks = checksOf([leg('ubuntu-latest / node 22', 'success', 1), { ...leg('windows-latest / node 22', 'failure', 2), completedAt: failedAt }, leg('windows-latest / node 24', 'success', 3)]);
+    s.gh.diagnostics[2] = FLAKY;
+    await s.review('ready-to-merge');
+    await s.ci();
+    s.tick(5_000);
+    const fresh = new Date(s.now() - 1_000).toISOString();
+    s.gh.checks = checksOf([leg('ubuntu-latest / node 22', 'success', 1), { ...leg('windows-latest / node 22', 'failure', 2), completedAt: failedAt }, { ...leg('windows-latest / node 24', 'failure', 3), completedAt: fresh }]);
+    expect(await s.ci(true)).toMatchObject([{ status: 'fixing' }]);
+  });
+
   it('stops waiting for a re-run that never shows up, and handles the failure as usual', async () => {
     const s = setup({ autoMerge: 'squash' });
     s.gh.files = OUTSIDE;

@@ -528,7 +528,8 @@ export async function evaluateCi(deps: CiDeps, repo: RepoRef, cfg: RepositoryCon
     if (pr.ciRerunSha === sha && pr.ciRerunAt) {
       const rerunAt = Date.parse(pr.ciRerunAt);
       const stale = verdict.failures.filter((d) => d.completedAt !== undefined && Date.parse(d.completedAt) < rerunAt);
-      if (stale.length && now() - rerunAt < CI_REGISTER_GRACE_MS) {
+      // A fresh failure (the accepted re-run failed again) needs no wait, even if refused runs still list old ones.
+      if (stale.length && stale.length === verdict.failures.length && now() - rerunAt < CI_REGISTER_GRACE_MS) {
         return wait(`waiting for the re-run of ${names(stale.map((d) => d.name))} on ${short(sha)} to start: GitHub still lists the attempt that failed before it`);
       }
     }
