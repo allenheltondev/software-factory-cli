@@ -2135,6 +2135,29 @@ describe('reviews of a pull request a person published (publishAs user)', () => 
     expect(s.gh.reviews[0]!.state).toBe('APPROVED');
   });
 
+  it('reads the live head after listing the approvals: a push and its approval landing during the list are never dismissed', async () => {
+    const s = asPerson();
+    await s.round('ready-to-merge');
+    expect(s.gh.writes[0]).toBe(`review #${PR} APPROVE at ${H1}`);
+    const run = nextRound(s, 'changes-requested', 'Blockers: one');
+    // While this review of H2 lists the approvals to clean up, H3 is pushed and approved by a newer review.
+    const list = s.api.listPullRequestReviews.bind(s.api);
+    let raced = false;
+    s.api.listPullRequestReviews = async (...args: Parameters<typeof list>) => {
+      if (!raced && s.gh.reviews.some((r) => r.commitId === H2)) {
+        raced = true;
+        s.push(H3);
+        s.gh.humanReview('updraft-bot', 'APPROVED', '**Updraft review: ready to merge** <!-- updraft-review: run_newer -->');
+      }
+      return list(...args);
+    };
+    await postReview(s.deps, run);
+    expect(raced).toBe(true);
+    // The list held the approval of H3 (newer than the head this review saw); the head read after it is H3, so nothing is dismissed.
+    expect(s.gh.writes.filter((w) => w.startsWith('dismiss'))).toEqual([]);
+    expect(s.gh.reviews.filter((r) => r.state === 'APPROVED').map((r) => r.commitId)).toEqual([H1, H3]);
+  });
+
   it('goes by the branch ref when the pull request\'s head lags a push: a review of the replaced commit is not an approval', async () => {
     const s = asPerson();
     const [job] = s.schedule();

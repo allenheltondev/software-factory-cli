@@ -337,23 +337,28 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
     /**
      * After a review of the current head that is not an approval: the worker's own approvals of
      * earlier commits are dismissed, so an approval never outlives the commit it was for. Only
-     * while this review's commit is still the live head (a review that finished late, after a
-     * newer head was reviewed, dismisses nothing), and never an approval of the live head. Only
      * reviews by the worker that carry its marker; a person's review is never touched. Best effort.
+     *
+     * The candidates are listed first and the live head is read after that list: only when this
+     * review's commit is still the live head then is anything dismissed, and never an approval of
+     * it. An approval in the list was on GitHub before the head was read, so with the head still at
+     * this review's commit it cannot be for a newer one; a review that finished late, or a push
+     * while the list was read (with its approval possibly already in the list), dismisses nothing.
      */
     const dismissOutdatedApprovals = async (posted: PullRequestReviewSummary) => {
       if (posted.state === 'APPROVED' || !deps.api.dismissPullRequestReview) return;
       try {
+        hold();
+        const candidates = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter(
+          (r) => r.id !== posted.id && r.state === 'APPROVED' && r.commitId !== headSha && sameLogin(r.user, login) && r.body.includes('<!-- updraft-review: '),
+        );
+        if (!candidates.length) return;
         const live = await liveHead();
         if (live !== headSha) {
           await runLog([`kept earlier approvals: the pull request is at ${live ? short(live) : 'no open head'} now, not the reviewed ${short(headSha)}`]);
           return;
         }
-        hold();
-        const stale = (await deps.api.listPullRequestReviews(repoRef, prNumber)).filter(
-          (r) =>
-            r.id !== posted.id && r.state === 'APPROVED' && r.commitId !== headSha && r.commitId !== live && sameLogin(r.user, login) && r.body.includes('<!-- updraft-review: '),
-        );
+        const stale = candidates.filter((r) => r.commitId !== live);
         for (const r of stale) {
           hold();
           await deps.api.dismissPullRequestReview(repoRef, prNumber, r.id, `Updraft reviewed a newer commit (${short(headSha)}); this approval was for ${r.commitId ? short(r.commitId) : 'an earlier commit'}.`);
