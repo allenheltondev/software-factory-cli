@@ -19,9 +19,10 @@ export interface LifecycleAttempt {
   waitSeconds?: number;
   waitFor?: string;
 }
+/** A step's or job's outcome as a stage status. `microvm_gone` is a lost worker: the reconciler's recovered finish carries no steps. */
 const result = (outcome?: string): LifecycleStatus => outcome === 'succeeded' || outcome === 'published' ? 'Completed'
   : outcome === 'canceled' ? 'Canceled' : outcome === 'skipped' || outcome === 'superseded' ? 'Skipped'
-    : ['failed', 'verify_failure', 'timeout', 'error', 'publish-failed'].includes(outcome ?? '') ? 'Failed' : 'Unknown';
+    : ['failed', 'verify_failure', 'timeout', 'error', 'publish-failed', 'microvm_gone'].includes(outcome ?? '') ? 'Failed' : 'Unknown';
 export const lifecycleStage = (stage?: string): number | undefined => {
   if (stage === 'implementing') return 1;
   if (['awaiting-review', 'reviewing', 'reviewing-loop', 'changes-requested'].includes(stage ?? '')) return 3;
@@ -200,7 +201,8 @@ export function workflowLifecycle(workflow: WorkflowView, input: readonly Workfl
   const reviews = Math.max(stages[3]!.attempts.filter((a) => a.label === 'review').length, ...events.map((e) => e.loop?.reviews ?? 0));
   const revisions = Math.max(stages[REVISION]!.attempts.filter((a) => a.label.startsWith('revision')).length, ...events.map((e) => e.loop?.rounds ?? 0));
   const lastLoop = events.findLast((e) => e.loop !== undefined)?.loop;
-  if (revisions === 0 && lastLoop?.rounds === 0 && stages[DELIVERY]!.attempts.length > 0) stages[REVISION]!.status = 'Skipped';
+  // Revision was passed over on the way to delivery, unless a revision (a CI repair after delivery) was seen running or failing.
+  if (revisions === 0 && lastLoop?.rounds === 0 && stages[DELIVERY]!.attempts.length > 0 && stages[REVISION]!.status === 'Not observed') stages[REVISION]!.status = 'Skipped';
   const times = events.map((e) => Date.parse(e.occurredAt ?? e.at)).filter(Number.isFinite);
   const elapsedSeconds = times.length ? Math.round(Math.max(0, ((current && workflow.status !== 'finished' ? now : Math.max(...times)) - Math.min(...times)) / 1000)) : undefined;
   // A past run ends where its last recorded state left it: a merge or close the reconciler saw counts.

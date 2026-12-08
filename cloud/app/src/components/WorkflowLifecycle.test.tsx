@@ -93,6 +93,19 @@ const pending: WorkflowView = { ...workflow, status: 'waiting', stage: 'ready-to
 const nextRun: WorkflowEvent = { id: 'job_new:started', jobId: 'job_new', kind: 'job_started', generation: 2, seq: 9, at: '2026-11-29T09:00:00Z', eventName: 'issues', stage: 'implementing' };
 const commandPause: WorkflowEvent = { id: 'control:paused:control-555:1', kind: 'control', generation: 1, seq: 10, at: '2026-11-27T12:17:00Z', jobId: 'control-555', control: { action: 'paused', by: 'pat' } };
 
+describe('workflow lifecycle lost worker', () => {
+  it('shows a recovered finish of a lost worker (microvm_gone, no steps) as a failed stage', () => {
+    const lost: WorkflowEvent = { id: 'job_issue:recovered', jobId: 'job_issue', kind: 'finish_recovered', generation: 1, seq: 2, at: '2026-11-27T12:10:00Z', eventName: 'issues', outcome: 'microvm_gone', stage: 'failed',
+      message: 'The job had finished without its result reaching this workflow; recorded from the job\'s own record.' };
+    // The current run, blocked on the lost job, and the same run viewed as a past one.
+    for (const view of [{ ...workflow, status: 'blocked', stage: 'failed', reason: 'job_lost' } as WorkflowView, { ...workflow, generation: 2, status: 'active', stage: 'implementing' } as WorkflowView]) {
+      const model = workflowLifecycle(view, [separate[0]!, lost], 1);
+      expect(model.stages[1]!.status).toBe('Failed');
+      expect(model.stages[1]!.attempts.map((a) => [a.label, a.status])).toEqual([['Job: microvm_gone', 'Failed']]);
+    }
+  });
+});
+
 describe('workflow lifecycle delivery (manual merge or close)', () => {
   it('completes delivery from the reconciler\'s finish, with or without the stage on the event', () => {
     for (const finished of [merged, legacyMerged]) {
@@ -175,6 +188,20 @@ describe('workflow lifecycle forward path', () => {
     // Only the job's own verification summary: placed after the change it verified, not after the review.
     const summary: WorkflowEvent = { ...direct, steps: [{ kind: 'implement', outcome: 'succeeded' }, { kind: 'review', outcome: 'succeeded' }] };
     expect(workflowLifecycle(workflow, [separate[0]!, summary], 1).edges).toEqual([{ from: 0, to: 1, count: 1 }, { from: 1, to: 2, count: 1 }, { from: 2, to: 3, count: 1 }, { from: 3, to: 5, count: 1 }]);
+  });
+  it('shows a CI repair started after a direct delivery as running or failed, not skipped', () => {
+    const direct: WorkflowEvent = { ...separate[1]!, steps: [{ kind: 'implement', outcome: 'succeeded', verificationPassed: true, publication: 'published' }, { kind: 'review', outcome: 'succeeded' }], loop: { rounds: 0, reviews: 1, verdict: 'ready-to-merge' }, stage: 'ready-to-merge' };
+    const repair: WorkflowEvent = { id: 'job_ci:started', jobId: 'job_ci', kind: 'job_started', generation: 1, seq: 7, at: '2026-11-27T13:00:00Z', eventName: 'check_suite', prNumber: 12, stage: 'fixing-ci' };
+    const running = workflowLifecycle({ ...workflow, status: 'active', stage: 'fixing-ci' }, [separate[0]!, direct, repair], 1);
+    expect(running.revisions).toBe(0);
+    expect(running.stages[4]!.status).toBe('Running');
+    expect(running.stages[5]!.status).toBe('Not observed');
+    for (const outcome of ['failed', 'microvm_gone']) {
+      const ended: WorkflowEvent = { id: 'job_ci:finished', jobId: 'job_ci', kind: 'job_finished', generation: 1, seq: 8, at: '2026-11-27T13:10:00Z', eventName: 'check_suite', prNumber: 12, outcome, stage: 'failed' };
+      const failed = workflowLifecycle({ ...workflow, status: 'blocked', stage: 'failed', reason: 'job_failed' }, [separate[0]!, direct, repair, ended], 1);
+      expect(failed.stages[4]!.status).toBe('Failed');
+      expect(failed.stages[4]!.attempts.map((a) => [a.label, a.status])).toEqual([[`Job: ${outcome}`, 'Failed']]);
+    }
   });
   it('never links jobs without a recorded pull request, a job that started before the other finished, or another run\'s', () => {
     const { prNumber: _a, ...noPrStart } = separate[2]!;
