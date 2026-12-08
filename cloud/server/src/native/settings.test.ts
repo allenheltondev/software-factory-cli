@@ -3,7 +3,7 @@ import type { Caller } from '../caller.js';
 import type { GitHubFlows } from '../flows/github.js';
 import { createNativeSettingsService } from './settings.js';
 import { nativeRoute, type NativeRoute } from './route.js';
-import { codexHolds, type NativeModeStore, type NativeStore, type Worker } from './store.js';
+import { subscriptionHold, type NativeModeStore, type NativeStore, type Worker } from './store.js';
 
 const route: NativeRoute = {
   installationId: 55,
@@ -154,12 +154,44 @@ describe('Claude subscription mode in the installation app', () => {
     configContext.mockResolvedValue({});
   });
 
-  it("holds Codex's saved triggers against Claude's page only while Codex routing is on", () => {
+  it('keeps a subscription’s saved picks as its hold while its routing is off', () => {
     const saved = [{ repository: 'acme/both', repositoryId: 10, label: 'updraft' }];
-    expect(codexHolds({ enabled: true, revision: 1, triggers: saved })).toEqual(saved);
-    // Off: Claude takes these, so its page offers them and the owner can keep them on the API key.
-    expect(codexHolds({ enabled: false, revision: 1, triggers: saved })).toEqual([]);
-    expect(codexHolds({ enabled: true, revision: 1 })).toEqual([]);
+    expect(subscriptionHold({ enabled: true, revision: 1, triggers: saved })).toEqual({ triggers: saved, enabled: true });
+    // Off: still held, so the other's picks never take them and turning it on never finds them taken.
+    expect(subscriptionHold({ enabled: false, revision: 1, triggers: saved })).toEqual({ triggers: saved, enabled: false });
+    // Every Claude workflow yields to Codex's picks: it holds none.
+    expect(subscriptionHold({ enabled: true, revision: 1, all: true, excluded: [] })).toEqual({ triggers: [], enabled: true });
+  });
+
+  it('never lets Claude’s picks take a label saved on the ChatGPT page while Codex is off, and refuses turning on a pick the other page chose', async () => {
+    const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
+    member.mockResolvedValue({ tenant, summary: { role: 'owner' } });
+    configContext.mockResolvedValue({ tenant, repositories: [{ id: 10 }] });
+    const getConfigVersion = vi.fn().mockResolvedValue({ dispatch: { repositories: {
+      'acme/both': { id: 10, keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], triggers: [{ label: 'updraft' }] },
+    } } });
+    const shared = { repository: 'acme/both', repositoryId: 10, label: 'updraft' };
+    // Codex chose the label, then its routing was turned off; its list is kept.
+    const claude = createNativeSettingsService({ github, route, mode, workers, store: { getConfigVersion }, now: () => now,
+      otherTriggers: async () => ({ triggers: [shared], enabled: false }) });
+    expect(await claude.view(caller, 55)).toMatchObject({ codexHeld: [], codexSaved: [shared], availableTriggers: [shared] });
+    await expect(claude.update(caller, 55, true, [shared])).rejects.toThrow('reachable repositories');
+    // A conflict saved before this check (or by an earlier deployment): turning Codex on says how to settle it.
+    const codexRoute: NativeRoute = { installationId: 55, workerId: 'managed-codex-55', microvmId: 'mvm-codex', imageVersion: '4', generation: 'g',
+      controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root' };
+    let codexEnabled = false;
+    const codexMode: NativeModeStore = { ...mode, snapshot: async () => ({ enabled: codexEnabled, revision: 1, triggers: [shared] }),
+      setEnabled: async (_, __, next) => { codexEnabled = next; return true; } };
+    const codex = (claudePicks: typeof shared[]) => createNativeSettingsService({ github, mode: codexMode, workers, store: { getConfigVersion }, now: () => now, provider: 'codex',
+      otherTriggers: async () => ({ triggers: claudePicks, enabled: true }),
+      managed: { route: async () => codexRoute, start: async () => {}, sessions: { get: async () => undefined }, grant: () => undefined } });
+    await expect(codex([shared]).update(caller, 55, true)).rejects.toThrow('acme/both · updraft is also chosen on the Claude page');
+    expect(codexEnabled).toBe(false);
+    // Cleared on Claude's page: it turns on with its saved picks.
+    await codex([]).update(caller, 55, true);
+    expect(codexEnabled).toBe(true);
+    member.mockResolvedValue(undefined);
+    configContext.mockResolvedValue({});
   });
 
   it('lets Claude’s page keep any Claude trigger on the API key, marking those whose Codex workflows the ChatGPT plan takes', async () => {
@@ -181,7 +213,7 @@ describe('Claude subscription mode in the installation app', () => {
     const modeStore: NativeModeStore = { ...mode, snapshot: async () => ({ enabled: true, revision: 1, all: true, excluded: [] }),
       setEnabled: async (_, __, ___, expected) => { saved.push(expected); return true; } };
     const service = createNativeSettingsService({ github, route, mode: modeStore, workers, store: { getConfigVersion }, now: () => now,
-      otherTriggers: async () => [stale, held] });
+      otherTriggers: async () => ({ triggers: [stale, held], enabled: true }) });
     expect(await service.view(caller, 55)).toMatchObject({ availableTriggers: [stale, held], codexHeld: [held] });
     // sam's Claude-only workflow on the held label runs on Claude: the owner can keep it on the API key.
     await service.update(caller, 55, true, undefined, { excluded: [stale, held] });
@@ -207,7 +239,7 @@ describe('Claude subscription mode in the installation app', () => {
     const claudeHolds = [{ repository: 'acme/both', repositoryId: 10, label: 'updraft' }];
     const grant = vi.fn(() => async () => ({ url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8081 }));
     const service = createNativeSettingsService({ github, mode, workers, store: { getConfigVersion }, now: () => now, provider: 'codex',
-      otherTriggers: async () => claudeHolds,
+      otherTriggers: async () => ({ triggers: claudeHolds, enabled: true }),
       managed: { route: async () => codexRoute, start: async () => {}, sessions: { get: async () => undefined }, grant } });
     const view = await service.view(caller, 55);
     expect(view).toMatchObject({ provider: 'codex', managed: true, availableTriggers: [{ repository: 'acme/both', repositoryId: 10, label: 'review' }],

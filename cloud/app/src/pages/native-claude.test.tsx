@@ -130,6 +130,14 @@ describe('guided Claude connection', () => {
     await user.click(screen.getByRole('radio', { name: /Only the ones I pick/ }));
     expect(screen.getByRole('checkbox', { name: /on the ChatGPT plan/ })).toBeDisabled();
   });
+  it('keeps a label chosen on the ChatGPT page out of a list of picks while Codex is off', async () => {
+    const user = userEvent.setup();
+    show(fakeApi({ nativeClaude: async () => ({ ...ready, triggers: [], all: true, excluded: [], codexHeld: [], codexSaved: [trigger] }) }));
+    // Every Claude workflow: it runs on Claude while Codex is off, so it is not marked and can be cleared.
+    expect(await screen.findByRole('checkbox', { name: 'acme/test-repo · updraft-native-test' })).toBeEnabled();
+    await user.click(screen.getByRole('radio', { name: /Only the ones I pick/ }));
+    expect(screen.getByRole('checkbox', { name: /chosen on the ChatGPT page, which is off/ })).toBeDisabled();
+  });
   it('requires confirmation before enabling billing', async () => {
     const user = userEvent.setup();
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);

@@ -31,7 +31,7 @@ import { browserLoginGrant } from './native/browser-login.js';
 import { legacyNativeTriggers, nativeRoute } from './native/route.js';
 import { createKillSwitch, KILL_SWITCH_PARAMETER } from './jobs/kill-switch.js';
 import { createReadinessService, nativeBindingOf } from './tenants/readiness-service.js';
-import { codexHolds, createNativeModeStore, createNativeStore } from './native/store.js';
+import { createNativeModeStore, createNativeStore, subscriptionHold, type NativeHold } from './native/store.js';
 import { createNativeSettingsService } from './native/settings.js';
 import { createRegistryPolicyService } from './native/registries.js';
 import { createAgentKeyService } from './tenants/agent-key-service.js';
@@ -60,21 +60,15 @@ const verifier = userPoolId && clientId ? CognitoJwtVerifier.create({ userPoolId
 const tableName = process.env.TABLE_NAME ?? '';
 const managedWorker = managedClaude();
 const managedCodexWorker = managedClaude(process.env, { provider: 'codex' });
-/**
- * The triggers each subscription holds, so the other's page never offers them (settings.ts). Codex's
- * hold only while its routing is on: Claude takes a saved Codex trigger while it is off (route.ts).
- */
-const codexTriggers = async (id: number) => {
-  if (!managedCodexWorker) return [];
-  return codexHolds(await createNativeModeStore(tableName).snapshot(id, managedWorkerId(id, 'codex')));
-};
-const claudeTriggers = async (id: number) => {
+/** What each subscription holds, so the other's page never offers it to a list of picks (settings.ts). */
+const codexTriggers = async (id: number): Promise<NativeHold> => managedCodexWorker
+  ? subscriptionHold(await createNativeModeStore(tableName).snapshot(id, managedWorkerId(id, 'codex'))) : { triggers: [], enabled: false };
+const claudeTriggers = async (id: number): Promise<NativeHold> => {
   const pinned = nativeRoute(process.env.NATIVE_WORKER_ROUTE);
   const workerId = pinned?.installationId === id ? pinned.workerId : managedWorkerId(id);
   const mode = await createNativeModeStore(tableName).snapshot(id, workerId);
-  // Every Claude workflow (`all`) yields to the ChatGPT plan's triggers, so it holds none of them.
-  if (mode.all) return [];
-  return mode.triggers ?? (pinned?.installationId === id ? legacyNativeTriggers(pinned) : []);
+  // A legacy pinned route's labels are its picks until an owner chooses some.
+  return mode.triggers === undefined && !mode.all && pinned?.installationId === id ? { triggers: legacyNativeTriggers(pinned), enabled: mode.enabled } : subscriptionHold(mode);
 };
 const store = tableName ? createDynamoStore(tableName) : undefined;
 /** Records stops and resumes on their workflows (#139): one recorder for the stopper and the status service. */

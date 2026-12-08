@@ -437,6 +437,7 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
   const routingToSave = (): NativeRouting => (routing.all ? { all: true, excluded: routing.list } : routing.list);
   const available = new Map((view?.availableTriggers ?? []).map((t) => [triggerKey(t), t]));
   const codexHeld = new Set((view?.codexHeld ?? []).map(triggerKey));
+  const codexSaved = new Set((view?.codexSaved ?? view?.codexHeld ?? []).map(triggerKey));
   // Saved entries no longer published stay listed, so they can be cleared.
   const options = new Map([...((routing.all ? view?.excluded : view?.triggers) ?? []).map((t) => [triggerKey(t), t] as const), ...available]);
   return (
@@ -745,8 +746,8 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                               busy ||
                               Boolean(view.worker?.busy) ||
                               (!available.has(key) && !listed) ||
-                              // A list of picks takes a trigger Codex holds only away from Codex: not offered.
-                              (!routing.all && codexHeld.has(key) && !listed)
+                              // A list of picks never takes a trigger chosen on the ChatGPT page, even while it is off.
+                              (!routing.all && codexSaved.has(key) && !listed)
                             }
                             onChange={(event) => {
                               const add = routing.all ? !event.target.checked : event.target.checked;
@@ -760,10 +761,11 @@ function SubscriptionConnectionPage({ api, source, provider: t }: { api: Subscri
                             {trigger.repository} · {trigger.label}
                             {!available.has(key) && ' (no longer published)'}
                             {available.has(key) &&
-                              codexHeld.has(key) &&
                               (routing.all
-                                ? ' · its Codex workflows use the ChatGPT plan'
-                                : ' (on the ChatGPT plan)')}
+                                ? codexHeld.has(key) && ' · its Codex workflows use the ChatGPT plan'
+                                : codexHeld.has(key)
+                                  ? ' (on the ChatGPT plan)'
+                                  : codexSaved.has(key) && ' (chosen on the ChatGPT page, which is off)')}
                           </span>
                         </label>
                       );

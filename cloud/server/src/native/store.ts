@@ -118,10 +118,13 @@ export interface NativeMode {
 }
 
 /**
- * The triggers Codex's subscription holds against Claude's page (settings.ts, otherTriggers): its
- * chosen triggers while its routing is on, and none while it is off, as Claude then takes them.
+ * What one subscription holds against the other's page (settings.ts, otherTriggers): its saved
+ * list of picks, kept even while its routing is off (so the other's list never takes them, and
+ * turning it back on never finds them taken), and whether that routing is on now (whether those
+ * picks route anywhere today). Every Claude workflow (`all`) yields to Codex's picks, so it holds none.
  */
-export const codexHolds = (mode: NativeMode): NativeTrigger[] => (mode.enabled ? mode.triggers ?? [] : []);
+export interface NativeHold { triggers: NativeTrigger[]; enabled: boolean }
+export const subscriptionHold = (mode: NativeMode): NativeHold => ({ triggers: mode.all ? [] : mode.triggers ?? [], enabled: mode.enabled });
 
 /** Per-installation API key/subscription choice, not part of the worker's heartbeat row. */
 export interface NativeModeStore {
