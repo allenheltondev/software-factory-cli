@@ -98,6 +98,19 @@ describe('Claude subscription for every Claude workflow', () => {
     expect((await store.getJob(result.jobId!))!.native?.workerId).toBe('managed-codex-55');
   });
 
+  it('keeps a Claude-only workflow whose label a stale Codex selection still names', async () => {
+    // Codex chose this label while its workflow needed both keys; it was republished as Claude-only.
+    // Codex cannot take it now, so it is no claim: neither subscription taking it would mean API billing.
+    await publish(['ANTHROPIC_API_KEY']);
+    const codex = binding('codex');
+    deps.resolveNative = async () => binding('claude', { all: true });
+    deps.resolveCodex = async () => codex;
+    const result = await createLauncher(deps)(request());
+    expect((await store.getJob(result.jobId!))!.native?.workerId).toBe('managed-55');
+    expect(codex.readiness).not.toHaveBeenCalled();
+    expect(runs).toEqual([]);
+  });
+
   it('keeps the trigger when Codex routing is off', async () => {
     await publish(['ANTHROPIC_API_KEY', 'CODEX_API_KEY']);
     await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' }); // the Codex reviewer's

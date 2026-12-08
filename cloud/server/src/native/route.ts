@@ -63,7 +63,8 @@ export function sameNativeTrigger(a: NativeTrigger, b: { repositoryId: number; r
  * Which of a workflow's triggers Claude's subscription takes. `all` (the default an owner gets by
  * choosing the subscription): every trigger whose workflow needs the Anthropic key, except those
  * the owner keeps on the API key (`excluded`) and those the owner put on the ChatGPT plan
- * (`codexHeld`, only while Codex's routing is on). Otherwise the chosen list, as before: with
+ * (`codexHeld`, only while Codex's routing is on, and only for a workflow that needs CODEX_API_KEY,
+ * as Codex's route requires). Otherwise the chosen list, as before: with
  * owner-chosen triggers only a workflow that needs the Anthropic key, and a legacy pinned route's
  * labels whatever its keys.
  */
@@ -82,7 +83,11 @@ export function claudeTakes(
 ): boolean {
   const anthropic = !!keys?.includes('ANTHROPIC_API_KEY');
   if (selection?.all) {
-    return anthropic && !(selection.excluded ?? []).some((t) => sameNativeTrigger(t, at)) && !codexHeld.some((t) => sameNativeTrigger(t, at));
+    // Yield only to a Codex trigger this workflow can actually take: one that needs CODEX_API_KEY.
+    // A saved Codex selection whose label now names a Claude-only workflow (republished, or another
+    // actor's workflow on the same label) is no claim, or neither subscription would take it.
+    const toCodex = !!keys?.includes('CODEX_API_KEY') && codexHeld.some((t) => sameNativeTrigger(t, at));
+    return anthropic && !(selection.excluded ?? []).some((t) => sameNativeTrigger(t, at)) && !toCodex;
   }
   return (selection?.triggers === undefined || anthropic) && (selection?.triggers ?? legacy).some((t) => sameNativeTrigger(t, at));
 }

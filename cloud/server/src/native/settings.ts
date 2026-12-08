@@ -47,22 +47,33 @@ export function createNativeSettingsService(d: {
   const now = d.now ?? Date.now;
   const provider = d.provider ?? 'claude';
   const keys = providerKeys(provider);
+  const otherKey = providerKeys(provider === 'claude' ? 'codex' : 'claude').apiKey;
   const name = keys.name;
   const replacementState = (vm: string | null | undefined) =>
     vm === null || vm === 'TERMINATED' ? 'stopped' as const : vm === 'TERMINATING' ? 'stopping' as const : 'required' as const;
   const route = (id: number) => d.route?.installationId === id ? Promise.resolve(d.route) : d.managed?.route(id);
-  async function availableTriggers(tenant?: Tenant): Promise<NativeTrigger[]> {
+  /** Published triggers whose workflows need this provider's key; `shared`: some also need the other's. */
+  async function availableTriggers(tenant?: Tenant): Promise<(NativeTrigger & { shared: boolean })[]> {
     if (!d.store || tenant?.activeConfigVersion === undefined) return [];
     const config = await d.store.getConfigVersion(tenant.installationId, tenant.activeConfigVersion, { consistent: true });
-    return Object.entries(config?.dispatch?.repositories ?? {}).flatMap(([repository, rule]) =>
-      rule.paused ? [] : [...new Set(rule.triggers.filter((t) => (t.keys ?? rule.keys)?.includes(keys.apiKey)).map((t) => t.label))].map((label) => ({ repository, repositoryId: rule.id, label })));
+    return Object.entries(config?.dispatch?.repositories ?? {}).flatMap(([repository, rule]) => {
+      if (rule.paused) return [];
+      const mine = rule.triggers.filter((t) => (t.keys ?? rule.keys)?.includes(keys.apiKey));
+      return [...new Set(mine.map((t) => t.label))].map((label) => ({ repository, repositoryId: rule.id, label,
+        shared: mine.some((t) => t.label === label && !!(t.keys ?? rule.keys)?.includes(otherKey)) }));
+    });
   }
-  /** Published triggers this provider may take: its workflows', less those the other provider's subscription holds. */
+  /**
+   * Published triggers this provider may take: its workflows', less those the other provider's
+   * subscription holds. A hold counts only where the other provider could take the trigger (its
+   * workflow needs that provider's key too); the holds are read only while that routing is on.
+   */
   async function offeredTriggers(tenant?: Tenant): Promise<NativeTrigger[]> {
     const all = await availableTriggers(tenant);
-    if (!d.otherTriggers || !tenant) return all;
+    const offer = (list: typeof all) => list.map(({ shared: _shared, ...t }) => t);
+    if (!d.otherTriggers || !tenant) return offer(all);
     const taken = await d.otherTriggers(tenant.installationId).catch(() => [] as NativeTrigger[]);
-    return all.filter((t) => !taken.some((other) => sameNativeTrigger(other, t)));
+    return offer(all.filter((t) => !(t.shared && taken.some((other) => sameNativeTrigger(other, t)))));
   }
 
   /**

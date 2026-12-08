@@ -31,7 +31,7 @@ import { browserLoginGrant } from './native/browser-login.js';
 import { legacyNativeTriggers, nativeRoute } from './native/route.js';
 import { createKillSwitch, KILL_SWITCH_PARAMETER } from './jobs/kill-switch.js';
 import { createReadinessService, nativeBindingOf } from './tenants/readiness-service.js';
-import { createNativeModeStore, createNativeStore } from './native/store.js';
+import { codexHolds, createNativeModeStore, createNativeStore } from './native/store.js';
 import { createNativeSettingsService } from './native/settings.js';
 import { createRegistryPolicyService } from './native/registries.js';
 import { createAgentKeyService } from './tenants/agent-key-service.js';
@@ -60,9 +60,14 @@ const verifier = userPoolId && clientId ? CognitoJwtVerifier.create({ userPoolId
 const tableName = process.env.TABLE_NAME ?? '';
 const managedWorker = managedClaude();
 const managedCodexWorker = managedClaude(process.env, { provider: 'codex' });
-/** The triggers each subscription holds, so the other's page never offers them (settings.ts). */
-const codexTriggers = async (id: number) => managedCodexWorker
-  ? (await createNativeModeStore(tableName).snapshot(id, managedWorkerId(id, 'codex'))).triggers ?? [] : [];
+/**
+ * The triggers each subscription holds, so the other's page never offers them (settings.ts). Codex's
+ * hold only while its routing is on: Claude takes a saved Codex trigger while it is off (route.ts).
+ */
+const codexTriggers = async (id: number) => {
+  if (!managedCodexWorker) return [];
+  return codexHolds(await createNativeModeStore(tableName).snapshot(id, managedWorkerId(id, 'codex')));
+};
 const claudeTriggers = async (id: number) => {
   const pinned = nativeRoute(process.env.NATIVE_WORKER_ROUTE);
   const workerId = pinned?.installationId === id ? pinned.workerId : managedWorkerId(id);

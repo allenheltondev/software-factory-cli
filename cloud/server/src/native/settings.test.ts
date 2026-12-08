@@ -3,7 +3,7 @@ import type { Caller } from '../caller.js';
 import type { GitHubFlows } from '../flows/github.js';
 import { createNativeSettingsService } from './settings.js';
 import { nativeRoute, type NativeRoute } from './route.js';
-import type { NativeModeStore, NativeStore, Worker } from './store.js';
+import { codexHolds, type NativeModeStore, type NativeStore, type Worker } from './store.js';
 
 const route: NativeRoute = {
   installationId: 55,
@@ -150,6 +150,39 @@ describe('Claude subscription mode in the installation app', () => {
     expect(stored).not.toHaveProperty('excluded');
     const codex = createNativeSettingsService({ github, route: binding, mode: modeStore, workers, now: () => now, provider: 'codex' });
     await expect(codex.update(caller, 55, true, undefined, { excluded: [] })).rejects.toThrow('triggers you choose');
+    member.mockResolvedValue(undefined);
+    configContext.mockResolvedValue({});
+  });
+
+  it("holds Codex's saved triggers against Claude's page only while Codex routing is on", () => {
+    const saved = [{ repository: 'acme/both', repositoryId: 10, label: 'updraft' }];
+    expect(codexHolds({ enabled: true, revision: 1, triggers: saved })).toEqual(saved);
+    // Off: Claude takes these, so its page offers them and the owner can keep them on the API key.
+    expect(codexHolds({ enabled: false, revision: 1, triggers: saved })).toEqual([]);
+    expect(codexHolds({ enabled: true, revision: 1 })).toEqual([]);
+  });
+
+  it('lists for Claude a trigger a Codex selection names that Codex could not take, and lets the owner keep it on the API key', async () => {
+    const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
+    member.mockResolvedValue({ tenant });
+    configContext.mockResolvedValue({ tenant, repositories: [{ id: 9 }, { id: 10 }] });
+    const getConfigVersion = vi.fn().mockResolvedValue({ dispatch: { repositories: {
+      // Republished as Claude-only since Codex chose it: Codex cannot take it.
+      'acme/claude': { id: 9, keys: ['ANTHROPIC_API_KEY'], triggers: [{ label: 'updraft' }] },
+      // Needs both keys: Codex takes it while its routing is on, so Claude's page does not offer it.
+      'acme/both': { id: 10, keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], triggers: [{ label: 'updraft' }] },
+    } } });
+    const stale = { repository: 'acme/claude', repositoryId: 9, label: 'updraft' };
+    const held = { repository: 'acme/both', repositoryId: 10, label: 'updraft' };
+    const saved: unknown[] = [];
+    const modeStore: NativeModeStore = { ...mode, snapshot: async () => ({ enabled: true, revision: 1, all: true, excluded: [] }),
+      setEnabled: async (_, __, ___, expected) => { saved.push(expected); return true; } };
+    const service = createNativeSettingsService({ github, route, mode: modeStore, workers, store: { getConfigVersion }, now: () => now,
+      otherTriggers: async () => [stale, held] });
+    expect(await service.view(caller, 55)).toMatchObject({ availableTriggers: [stale] });
+    await service.update(caller, 55, true, undefined, { excluded: [stale] });
+    expect(saved.at(-1)).toMatchObject({ all: true, excluded: [stale] });
+    await expect(service.update(caller, 55, true, undefined, { excluded: [held] })).rejects.toThrow('reachable repositories');
     member.mockResolvedValue(undefined);
     configContext.mockResolvedValue({});
   });

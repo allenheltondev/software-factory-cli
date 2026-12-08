@@ -117,6 +117,12 @@ export interface NativeMode {
   excluded?: NativeTrigger[];
 }
 
+/**
+ * The triggers Codex's subscription holds against Claude's page (settings.ts, otherTriggers): its
+ * chosen triggers while its routing is on, and none while it is off, as Claude then takes them.
+ */
+export const codexHolds = (mode: NativeMode): NativeTrigger[] => (mode.enabled ? mode.triggers ?? [] : []);
+
 /** Per-installation API key/subscription choice, not part of the worker's heartbeat row. */
 export interface NativeModeStore {
   enabled(installationId: number, workerId: string): Promise<boolean>;

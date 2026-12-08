@@ -446,9 +446,14 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
   // Agent keys, or the subscription, per trigger: what dispatch checks for the label it sees.
   const bindings: SubscriptionBindings = { claude: f.native?.ok ? f.native.value : undefined, codex: f.codex?.ok ? f.codex.value : undefined };
   const route = new Map(rule.triggers.map((t) => [t, routedToSubscription(bindings, name, rule, t)]));
-  const routed = rule.triggers.filter((t) => route.get(t) === 'claude');
   const claudeUnread = !!f.native && !f.native.ok;
   const codexUnread = !!f.codex && !f.codex.ok;
+  // Every Claude workflow (`all`) yields to a ChatGPT-plan trigger. With Codex's routing unread, a
+  // workflow that needs both keys may be either one's: dispatch fails it, retryably (jobs/launch.ts),
+  // so neither route, nor either provider's key, is certain here.
+  const either = new Set(codexUnread && bindings.claude?.all ? rule.triggers.filter((t) => route.get(t) === 'claude'
+    && !!keysOf(rule, t)?.includes('ANTHROPIC_API_KEY') && !!keysOf(rule, t)?.includes('CODEX_API_KEY')) : []);
+  const routed = rule.triggers.filter((t) => route.get(t) === 'claude' && !either.has(t));
   // With Claude's routing unread, any Codex route may be Claude's instead (Claude is decided first,
   // and dispatch retries the Claude lookup): owner-chosen Claude triggers take a workflow that needs
   // the Anthropic key, and a legacy pinned route's labels take a matching workflow whatever its keys.
@@ -456,7 +461,7 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
   const codexRouted = claudeUnread ? [] : rule.triggers.filter((t) => route.get(t) === 'codex');
   // With Codex's routing unread, a trigger Claude does not take whose workflow needs CODEX_API_KEY
   // may be Codex's: dispatch fails it, retryably, rather than run it on the key (jobs/launch.ts).
-  const codexMaybe = codexUnread ? rule.triggers.filter((t) => route.get(t) !== 'claude' && !!keysOf(rule, t)?.includes('CODEX_API_KEY')) : [];
+  const codexMaybe = codexUnread ? rule.triggers.filter((t) => (route.get(t) !== 'claude' || either.has(t)) && !!keysOf(rule, t)?.includes('CODEX_API_KEY')) : [];
   const claudeOrCodex = claudeUnread ? rule.triggers.filter((t) => route.get(t) === 'codex') : [];
   const unknownKeys = rule.triggers.some((t) => keysOf(rule, t) === undefined);
   // `needed`: every key a trigger here may need. `uncertain`: ones that may not be, because the
@@ -468,6 +473,12 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
     const keys = keysOf(rule, t) ?? [];
     for (const k of keys) {
       // A subscription job never needs its own provider's key; another agent's (a reviewer's) it does.
+      // Claude's or Codex's, unknown (`either`): it needs one of the two keys, and which is not known.
+      if (either.has(t)) {
+        needed.add(k);
+        if (k !== 'ANTHROPIC_API_KEY' && k !== 'CODEX_API_KEY') certain.add(k);
+        continue;
+      }
       if (r === 'claude' && k === 'ANTHROPIC_API_KEY') continue;
       // (Unless Claude's routing is unread: Claude may take it, and then it does need CODEX_API_KEY.)
       if (r === 'codex' && k === 'CODEX_API_KEY' && !claudeUnread) continue;
