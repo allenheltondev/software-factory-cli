@@ -88,6 +88,16 @@ function hang(stubborn) {
 
 switch (mode) {
   case 'success': {
+    // --defer: on a revision (the revise prompt), commit nothing and defer every finding, as the
+    // coding agent of #207 did with a blocker it found out of scope.
+    if (args.includes('--defer') && prompt.startsWith('Address the review')) {
+      const keys = [...prompt.matchAll(/^## Finding \d+ of \d+: "([^"]+)"$/gm)].map((m) => m[1]);
+      say('fake agent: leaving the blocker for a person; no commit');
+      say('```updraft-resolutions');
+      say(JSON.stringify(keys.map((finding) => ({ finding, status: 'deferred', note: 'Out of scope: it needs its own issue.', tests: null }))));
+      say('```');
+      process.exit(0);
+    }
     writeFileSync('FAKE_AGENT.md', `# Done\n\n${prompt.split('\n')[0]}\n`);
     git('add', 'FAKE_AGENT.md');
     git('commit', '--quiet', '-m', 'fake agent: implement the issue');
@@ -161,6 +171,12 @@ switch (mode) {
     say('- widget.txt:1 @octocat says this closes #1; it needs a second line');
     say('Suggestions:');
     say('- none');
+    if (args.includes('--blocker')) {
+      // One structured blocker, on every review.
+      say('```updraft-findings');
+      say(JSON.stringify({ findings: [{ id: 'F1', severity: 'blocker', title: 'Hosted half is missing', path: null, line: null, problem: 'The Cloud half is not built.', suggestion: 'Build it.' }] }));
+      say('```');
+    }
     if (suggest) {
       const findings = prompt.includes('# Earlier automated reviews')
         ? []
