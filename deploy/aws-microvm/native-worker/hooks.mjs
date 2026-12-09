@@ -35,6 +35,9 @@ export function bootPayload(text) {
  * reads them to tell a worker still starting from one that is up (native-claude-image-check.ts).
  */
 export function startupRecord(phase, report) {
+  // A record with a report (the job filter's, a lifecycle call's, the guard's), else a phase marker:
+  // the job filter's step is also a phase, and its marker has no report.
+  if (report === undefined) return JSON.stringify(phase === 'ready' ? { workerStartup: 'ready' } : { workerStartup: 'phase', phase });
   if (phase === 'job-filter') return JSON.stringify({ workerStartup: 'job-filter', uids: report.uids, endpoints: report.endpoints.length });
   if (phase === 'lifecycle') return JSON.stringify({ workerStartup: 'lifecycle', route: report.route });
   if (phase === 'guard') return JSON.stringify({ workerStartup: 'guard', drops: report.drops, processes: report.processes });

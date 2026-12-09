@@ -617,6 +617,8 @@ describe('startup records (the release smoke reads them)', () => {
   it('names the phase the boot entered, and ready, and nothing else', () => {
     expect(JSON.parse(startupRecord('sign-in-port-check'))).toEqual({ workerStartup: 'phase', phase: 'sign-in-port-check' });
     expect(JSON.parse(startupRecord('ready'))).toEqual({ workerStartup: 'ready' });
+    // The job filter's step is also a phase: its marker has no report, and must not throw.
+    expect(JSON.parse(startupRecord('job-filter'))).toEqual({ workerStartup: 'phase', phase: 'job-filter' });
     expect(JSON.parse(startupRecord('job-filter', { uids: [1000, 1001], endpoints: ['169.254.170.2'] }))).toEqual({ workerStartup: 'job-filter', uids: [1000, 1001], endpoints: 1 });
     expect(JSON.parse(startupRecord('lifecycle', { route: '/aws/lambda-microvms/runtime/v1/terminate' }))).toEqual({ workerStartup: 'lifecycle', route: '/aws/lambda-microvms/runtime/v1/terminate' });
   });
