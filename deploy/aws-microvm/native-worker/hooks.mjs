@@ -74,6 +74,19 @@ export async function installJobFilterForSmoke(cloudSettings, { load = () => imp
 /** Seconds after the boot at which the sign-in guard's drops are logged (the smoke's window). */
 export const GUARD_REPORT_SECONDS = [15, 40, 70, 100, 140];
 
+/**
+ * Stops what a failed boot started. Never throws: a cleanup failure must not replace the boot's
+ * own error, which names the failed step in the startup record.
+ */
+export async function cleanUp(logins, probe, service) {
+  for (const login of logins) {
+    try { login.kill(); } catch { /* already gone */ }
+  }
+  for (const stop of [() => probe?.close(), () => service?.close()]) {
+    try { await stop(); } catch (error) { console.error(`Cleanup after a failed boot also failed: ${error instanceof Error ? error.name : 'unknown error'}`); }
+  }
+}
+
 function progress(phase) {
   process.stdout.write(`${startupRecord(phase)}\n`);
 }
@@ -153,11 +166,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
               phase = 'sign-in-port-check'; progress(phase);
               await assertLoginPortsGuarded(signIn.map((provider) => LOGIN_PORTS[provider]), workerIdentities(config));
             }
-          } catch (error) { for (const login of logins) login.kill(); await probe?.close(); await service.close(); throw error; }
+          } catch (error) { await cleanUp(logins, probe, service); throw error; }
           if (cloudSettings) {
             phase = 'cloud-registration'; progress(phase);
             try { cloud = await startCloudWorker(cloudSettings, lifecycle.microvmId, service); }
-            catch (error) { for (const login of logins) login.kill(); await probe.close(); await service.close(); throw error; }
+            catch (error) { await cleanUp(logins, probe, service); throw error; }
           }
           for (const login of logins) login.once('exit', () => {
             if (!terminating) { void cloud?.close(); void service.close(); }

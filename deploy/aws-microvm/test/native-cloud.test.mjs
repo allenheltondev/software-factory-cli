@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { assignmentLogins, cloudConfig, cloudLogins, runnerEnvironment, startCloudWorker, TRANSIENT_BUDGET_MS } from '../native-worker/cloud.mjs';
 import { brokerResponse, transientInvokeError } from '../image/runner/worker-control.mjs';
-import { bootPayload, installJobFilterForSmoke, startupRecord } from '../native-worker/hooks.mjs';
+import { bootPayload, cleanUp, installJobFilterForSmoke, startupRecord } from '../native-worker/hooks.mjs';
 import { loginRouteFor } from '../native-worker/browser-login.mjs';
 import { nativeConfig, NATIVE_LOGIN_PORTS, NATIVE_RUNTIME, parseNativeProviders } from '../image/runner/native-config.mjs';
 import { LOGIN_PORTS } from '../native-worker/browser-login.mjs';
@@ -252,6 +252,19 @@ describe('root subscription worker Cloud loop', () => {
     await worker.done;
     expect(heartbeats).toBeGreaterThan(1);
     expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+  });
+});
+
+describe('a failed boot cleans up without hiding its own error', () => {
+  it('stops every part, and a cleanup failure never throws', async () => {
+    const login = { kill: vi.fn(() => { throw new Error('gone'); }) };
+    const probe = { close: vi.fn(async () => { throw new TypeError('not started'); }) };
+    const service = { close: vi.fn(async () => {}) };
+    await expect(cleanUp([login, login], probe, service)).resolves.toBeUndefined();
+    expect(login.kill).toHaveBeenCalledTimes(2);
+    expect(probe.close).toHaveBeenCalledOnce();
+    expect(service.close).toHaveBeenCalledOnce();
+    await expect(cleanUp([], undefined, undefined)).resolves.toBeUndefined();
   });
 });
 
