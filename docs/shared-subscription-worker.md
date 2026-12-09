@@ -107,7 +107,11 @@ one cannot see the other's files through it.
   any assignment), the boot proves it: root reaches each listener, and the job's, Claude's and
   Codex's UIDs are each refused on every listening port, on loopback and the VM's own addresses.
   Any failure fails the boot, so the worker never registers. The runner's per-job filter
-  (`isolation.mjs`) keeps the same rules, in its own table.
+  (`isolation.mjs`) keeps the same rules, in its own table: on a native worker it drops the same
+  three UIDs on 9000, 8081 and 8082, which the root dispatcher passes it
+  (`UPDRAFT_NATIVE_GUARD_UIDS`; a job without them is not started), and every UID but root on the
+  credential endpoints. That table outlives the job, so with "every UID but root" on these ports
+  the first job would end sign-in and the lifecycle calls for the rest of the VM's life.
 
 ### Threat model
 

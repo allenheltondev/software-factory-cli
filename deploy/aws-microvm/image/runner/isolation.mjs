@@ -705,7 +705,7 @@ export async function beginIsolation(payload, deps) {
   if (!checked.ok) throw new IsolationError('packet filter', checked.problems);
   report.checks.packetFilter = iso.filter.describe?.() ?? 'installed';
   const ipv6 = report.checks.packetFilter?.ipv6;
-  deps.log(`isolation: packet filter installed (${iso.endpoints.length} credential endpoint(s)${iso.hookPort === undefined ? '' : `, hook port ${iso.hookPort}`}: dropped for every user but root${ipv6 && ipv6 !== 'filtered' ? `; IPv6 ${ipv6}` : ''})`);
+  deps.log(`isolation: packet filter installed (${iso.endpoints.length} credential endpoint(s)${iso.hookPort === undefined ? '' : `, hook port ${iso.hookPort}`}: dropped for every user but root${report.checks.packetFilter?.uids ? `; hook and sign-in ports for uid ${report.checks.packetFilter.uids.join(', ')}` : ''}${ipv6 && ipv6 !== 'filtered' ? `; IPv6 ${ipv6}` : ''})`);
   return report;
 }
 

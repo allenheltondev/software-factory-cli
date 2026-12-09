@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { createNftFilter } from '../image/runner/isolation.mjs';
+import { createNftFilter, filterRuleset } from '../image/runner/isolation.mjs';
+import { NATIVE_LOGIN_PORTS, nativeGuardUids } from '../image/runner/native-config.mjs';
+import { runnerEnvironment } from '../native-worker/cloud.mjs';
 import { LOGIN_PORT_TABLE, nftPath, assertLoginPortsGuarded, connects, connectsAs, guardUids, installLoginPortGuard, localAddresses, workerIdentities } from '../native-worker/login-ports.mjs';
 
 const config = { workerUid: 990, workerGid: 990, claudeUid: 991, claudeGid: 991, codexUid: 992, codexGid: 992 };
@@ -152,5 +154,71 @@ describe('boot order', () => {
     const proof = at('await assertLoginPortsGuarded(');
     expect(proof).toBeGreaterThan(at('await startBrowserLogin('));
     expect(proof).toBeLessThan(at('cloud = await startCloudWorker('));
+  });
+});
+
+/**
+ * The output-hook rules of every table, as nftables applies them to one new connection: a drop in
+ * any table drops it. Only the rule shapes these tables use (meta skuid, oifname, daddr, dport).
+ */
+function dropped(scripts, { uid, oif = 'lo', daddr = '127.0.0.1', dport }) {
+  const rules = scripts.flatMap((script) => script.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('meta skuid')));
+  return rules.some((rule) => {
+    const owner = /^meta skuid (!= 0|\{ ([\d, ]+) \}|(\d+)) /.exec(rule);
+    const owners = owner[1] === '!= 0' ? (u) => u !== 0 : (u) => (owner[2] ?? owner[3]).split(', ').map(Number).includes(u);
+    if (!owners(uid)) return false;
+    if (rule.includes('oifname "lo"') && oif !== 'lo') return false;
+    const addr = / ip6? daddr (\S+)/.exec(rule);
+    if (addr && addr[1] !== daddr) return false;
+    const port = / tcp dport (\d+)/.exec(rule);
+    if (port && Number(port[1]) !== dport) return false;
+    return true;
+  });
+}
+
+describe('the boot guard and a native job\'s filter, together', () => {
+  const worker = [1000, 1001, 1002];
+  const forwarder = 997; // the MicroVM gateway's: non-root, none of the worker's processes
+  const endpoints = [{ address: '169.254.170.2', family: 4, port: 80 }, { address: '169.254.169.254', family: 4 }];
+  const boot = filterRuleset({ table: 'updraft_login_ports', endpoints: [], hookPort: 9000, localPorts: NATIVE_LOGIN_PORTS, uids: worker });
+  // What run-job.mjs installs on a native worker for every isolated job, and leaves in place.
+  const job = (uids) => filterRuleset({ table: 'updraft_isolation', endpoints, hookPort: 9000, localPorts: NATIVE_LOGIN_PORTS, uids });
+
+  it('lets the gateway reach sign-in and the lifecycle hook after a job, and still refuses the three worker identities', () => {
+    const tables = [boot, job(worker)];
+    for (const dport of [8081, 8082, 9000]) {
+      expect(dropped(tables, { uid: forwarder, dport }), `gateway to ${dport}`).toBe(false);
+      expect(dropped(tables, { uid: 0, dport }), `root to ${dport}`).toBe(false);
+      for (const uid of worker) expect(dropped(tables, { uid, dport }), `uid ${uid} to ${dport}`).toBe(true);
+    }
+  });
+
+  it('keeps every uid but root away from the credential endpoints, the gateway\'s included', () => {
+    for (const uid of [forwarder, ...worker]) {
+      expect(dropped([boot, job(worker)], { uid, oif: 'eth0', daddr: '169.254.170.2', dport: 80 })).toBe(true);
+      expect(dropped([boot, job(worker)], { uid, oif: 'eth0', daddr: '169.254.169.254', dport: 443 })).toBe(true);
+    }
+    expect(dropped([boot, job(worker)], { uid: 0, oif: 'eth0', daddr: '169.254.170.2', dport: 80 })).toBe(false);
+  });
+
+  it('is what refused sign-in once a job ran, before: the job filter for every uid but root', () => {
+    expect(dropped([boot], { uid: forwarder, dport: 8081 })).toBe(false);
+    expect(dropped([boot, job(undefined)], { uid: forwarder, dport: 8081 })).toBe(true);
+    expect(dropped([boot, job(undefined)], { uid: forwarder, dport: 9000 })).toBe(true);
+  });
+});
+
+describe("a native job's identities, from its root dispatcher", () => {
+  it('are passed in the runner environment, and read back only when well formed and including the job user', () => {
+    const env = runnerEnvironment({ region: 'us-east-1' }, { payload: {} }, {}, undefined, [1000, 1001, 1002]);
+    expect(env.UPDRAFT_NATIVE_GUARD_UIDS).toBe('1000,1001,1002');
+    expect(nativeGuardUids(env.UPDRAFT_NATIVE_GUARD_UIDS, Number(env.UPDRAFT_JOB_UID))).toEqual([1000, 1001, 1002]);
+    expect(runnerEnvironment({ region: 'us-east-1' }, { payload: {} }, { UPDRAFT_NATIVE_GUARD_UIDS: '1' })).not.toHaveProperty('UPDRAFT_NATIVE_GUARD_UIDS');
+  });
+  it('refuse to start the job without them: never a filter that drops nobody, or that spares the job', () => {
+    for (const text of [undefined, '', '1000', '1000,0', '1000,999', '1000,1000', '1000, 1001', 'a,b']) {
+      expect(() => nativeGuardUids(text, 1000), String(text)).toThrow('did not name its own identities');
+    }
+    expect(() => nativeGuardUids('1001,1002', 1000)).toThrow('leave out the job user (uid 1000)');
   });
 });
