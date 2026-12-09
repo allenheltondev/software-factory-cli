@@ -1894,8 +1894,28 @@ describe('acceptance criteria', () => {
     expect(body).toContain('No blockers in the code; I left 1 suggestion. Some acceptance criteria need a person to verify them before this is ready.');
     expect(body).not.toContain("I'm requesting a revision");
     expect(body).toContain(`but 1 mandatory acceptance criterion is unverified (${live.id}), so a person verifies those before this is ready to merge.`);
-    expect(body).toContain('Updraft queues one revision for the suggestions');
+    expect(body).toContain('Updraft queues one revision for the suggestions (revision 1 of at most 3');
     expect(s.stage()).toMatchObject({ stage: 'revising' });
+    await s.mergeStep();
+    expect(s.gh.merges).toEqual([]);
+  });
+
+  it('on a held head with no revision left, promises no suggestions revision: the suggestions go to the follow-up issue', async () => {
+    const s = setup({ repo: { maxRevisions: 1 } });
+    s.gh.pull!.draft = false;
+    s.gh.files = [{ path: 'src/a.ts', status: 'modified', patch: PATCH }];
+    // Round 1 asks for changes: the one revision this pull request gets. Its push is H2.
+    expect((await s.round('changes-requested')).result).toMatchObject({ review: { outcome: 'revision-queued' } });
+    nextHead(s, H2);
+    const snap = snapshotOf(LIVE_BODY);
+    const all = snap.criteria.map((x) => verified(x.id, 'test: npm test (all green)'));
+    const suggestion = { id: 'S1', severity: 'suggestion', title: 'Count failed gifts', path: 'src/a.ts', line: 3, problem: 'gifts.failed is always zero.' };
+    const { runId, result } = await assess(s, 'ready-to-merge', block({ findings: [suggestion], criteria: all }), snap);
+    expect(result).toMatchObject({ review: { outcome: 'needs-verification' } });
+    expect(getPrReview(s.db, runId)!.revisionJobId).toBeNull();
+    const body = s.gh.reviews[1]!.body;
+    expect(body).toContain('Updraft queues no revision: the suggestions go to a follow-up issue (this pull request has used its 1 automatic revision(s))');
+    expect(body).not.toContain('queues one revision for the suggestions');
     await s.mergeStep();
     expect(s.gh.merges).toEqual([]);
   });

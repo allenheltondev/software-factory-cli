@@ -147,12 +147,18 @@ function nextStep(config: UpdraftConfig, repo: RepositoryConfig, verdict: Review
   if (held && !held.unmet.length && held.pending.length) {
     const person =
       'A person checks the unverified criteria (or clarifies the issue, which a new review then reads) and merges, or pushes a change for a new review.';
-    if (suggestions && suggestionMode(config, repo) === 'address' && reviseActive(config, repo)) {
+    const mode = suggestions ? suggestionMode(config, repo) : null;
+    const max = repo.maxRevisions ?? DEFAULT_MAX_REVISIONS;
+    if (mode === 'address' && reviseActive(config, repo) && used < max) {
       return (
-        'If this is still the head commit, Updraft queues one revision for the suggestions (unless this pull request already had one); ' +
+        `If this is still the head commit, Updraft queues one revision for the suggestions (revision ${used + 1} of at most ${max}, unless this pull request already had one); ` +
         'it cannot provide what the criteria are missing, which is evidence or clarification an agent cannot give. ' +
         `Its push is reviewed again. ${person}`
       );
+    }
+    if (mode === 'address' || mode === 'follow-up') {
+      const why = mode === 'follow-up' ? '' : !reviseActive(config, repo) ? ' (revisions are off for this repository)' : ` (this pull request has used its ${max} automatic revision(s))`;
+      return `If this is still the head commit, Updraft queues no revision: the suggestions go to a follow-up issue${why}, and what the criteria are missing is evidence or clarification an agent cannot provide. ${person}`;
     }
     return `If this is still the head commit, Updraft queues no revision: what is missing is evidence or clarification an agent cannot provide. ${person}`;
   }
