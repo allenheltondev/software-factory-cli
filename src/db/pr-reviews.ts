@@ -1229,12 +1229,31 @@ const SUGGESTIONS_SETTLED = `AND NOT coalesce(suggest_sha = head_sha AND suggest
  * Open PRs whose newest verdict is ready-to-merge for their current head and whose suggestion
  * step has not settled that head: not looked at, or its suggestion revision is on its way.
  */
+/**
+ * A verdict held back for a person (outcome `needs-verification`, docs/acceptance.md): the reviewer
+ * found the head ready but a mandatory criterion only a person can settle is unverified. Recorded
+ * as changes requested, yet no revision answers it, so its suggestions are the suggestion step's,
+ * as a ready head's are. SQL over revision_prs; heldForPerson is the same test on a LoopPr.
+ */
+const HELD_FOR_PERSON = `(verdict = 'changes-requested' AND EXISTS (
+  SELECT 1 FROM pr_reviews held WHERE held.run_id = revision_prs.verdict_run_id AND held.outcome = 'needs-verification'))`;
+
+/** Whether the PR's newest verdict is held back for a person (HELD_FOR_PERSON). */
+export function heldForPerson(db: Db, pr: Pick<LoopPr, 'verdict' | 'verdictRunId'>): boolean {
+  if (pr.verdict !== 'changes-requested' || !pr.verdictRunId) return false;
+  return getPrReview(db, pr.verdictRunId)?.outcome === 'needs-verification';
+}
+
+/**
+ * Open PRs whose current head has a verdict the suggestion step answers: ready to merge, or held
+ * back for a person (whose suggestions no revision would otherwise reach).
+ */
 export function listSuggestionCandidates(db: Db, repoId: number): LoopPr[] {
   return (
     db
       .prepare(
         `SELECT * FROM revision_prs
-         WHERE repo_id = ? AND state = 'open' AND verdict = 'ready-to-merge' AND head_sha IS NOT NULL AND verdict_sha = head_sha
+         WHERE repo_id = ? AND state = 'open' AND (verdict = 'ready-to-merge' OR ${HELD_FOR_PERSON}) AND head_sha IS NOT NULL AND verdict_sha = head_sha
            AND (suggest_sha IS NULL OR suggest_sha != head_sha OR suggest_state IS NULL OR suggest_state = 'fixing')
          ORDER BY pr_number`,
       )
@@ -1366,7 +1385,10 @@ export function prStage(db: Db, pr: LoopPr, maxRevisions: number, opts: { ci?: b
   const queuedRevision = revisionJobs.find((j) => j.status === 'queued');
   if (queuedRevision) {
     if (queuedRevision.id === pr.ciFixJobId) return { stage: 'fixing-ci', detail: `checks failed on ${short(pr.ciSha)}; ${round}; revision job ${queuedRevision.id} is queued` };
-    if (queuedRevision.id === pr.suggestJobId) return { stage: 'revising', detail: `${short(pr.suggestSha)} was found ready with suggestions; ${round}; revision job ${queuedRevision.id} is queued for them` };
+    if (queuedRevision.id === pr.suggestJobId) {
+      const found = heldForPerson(db, pr) ? 'has no blockers but is held back by its acceptance criteria' : 'was found ready';
+      return { stage: 'revising', detail: `${short(pr.suggestSha)} ${found}, with suggestions; ${round}; revision job ${queuedRevision.id} is queued for them` };
+    }
     return { stage: 'changes-requested', detail: `${round}; revision job ${queuedRevision.id} is queued` };
   }
   const queuedReview = reviewJobs.find((j) => j.status === 'queued');
@@ -1421,7 +1443,12 @@ export function prStage(db: Db, pr: LoopPr, maxRevisions: number, opts: { ci?: b
       return { stage: 'needs-human', detail: `changes were requested for ${head}, but the pull request used its ${maxRevisions} revision(s) (maxRevisions)` };
     }
     if (verdictRow?.outcome === 'needs-verification') {
-      return { stage: 'needs-human', detail: `${head} is held back by its acceptance criteria: ${verdictRow.outcomeDetail ?? 'some are unverified'}` };
+      const held = `${head} is held back by its acceptance criteria: ${verdictRow.outcomeDetail ?? 'some are unverified'}`;
+      // Its suggestions are answered first (the suggestion step), then a person checks the criteria.
+      if (opts.suggestions && pr.suggestSha === pr.headSha && pr.suggestState === 'fixing') {
+        return { stage: 'revising', detail: `${held}; meanwhile a revision for its suggestions (job ${pr.suggestJobId ?? '?'}) is on its way` };
+      }
+      return { stage: 'needs-human', detail: held };
     }
     if (verdictRow?.outcome === 'no-revise') return { stage: 'needs-human', detail: `changes were requested for ${head}, and revise is off, so nothing acts on them` };
     const job = verdictRow?.revisionJobId ? revisionJobs.find((j) => j.id === verdictRow.revisionJobId) : undefined;

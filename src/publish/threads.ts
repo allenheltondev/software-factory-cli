@@ -139,12 +139,18 @@ export function renderFindingComment(o: { runId: string; round: number; headSha:
   return `${cap(body, MAX_COMMENT - marker.length - 2)}\n\n${marker}`;
 }
 
-function headline(verdict: ReviewVerdict, findings: readonly StructuredFinding[]): string {
+function headline(verdict: ReviewVerdict, findings: readonly StructuredFinding[], held = false): string {
   const blockers = findings.filter((f) => f.severity === 'blocker').length;
   const suggestions = findings.length - blockers;
   const counted = [blockers ? `${blockers} blocker${blockers === 1 ? '' : 's'}` : '', suggestions ? `${suggestions} suggestion${suggestions === 1 ? '' : 's'}` : ''].filter(Boolean).join(' and ');
+  if (held) return `${counted ? `No blockers in the code; I left ${counted}.` : 'No blockers in the code.'} Some acceptance criteria need a person to verify them before this is ready.`;
   if (verdict === 'changes-requested') return `${counted ? `I found ${counted}.` : 'I have changes to ask for.'} I'm requesting a revision before this is ready.`;
   return `${counted ? `No blockers; I left ${counted}.` : 'No findings.'} This head is ready to merge as far as review goes.`;
+}
+
+/** How the override sentence ends: a held head waits for a person, not for a revision. */
+export function overrideEnd(held = false): string {
+  return held ? 'so a person verifies those before this is ready to merge.' : 'so this counts as changes requested.';
 }
 
 const CHECK_WORDS: Record<FindingCheck['status'], string> = { verified: 'verified on this head', unresolved: 'still open on this head' };
@@ -167,6 +173,8 @@ export function renderStructuredReview(o: {
   threads: (key: string) => ReviewFinding | null;
   /** Why the reviewer's ready-to-merge was taken as changes requested (verdictContradiction), if it was. */
   override?: string | null;
+  /** The head is held back for a person (only unverified acceptance criteria stand in the way). */
+  held?: boolean;
   next: string;
   marker: string;
   maxBody: number;
@@ -178,10 +186,10 @@ export function renderStructuredReview(o: {
   const lines: string[] = [
     `**${ROLE.review} · Round ${o.round} · reviewed ${code(short(o.headSha))}**`,
     '',
-    headline(o.verdict, o.structured.findings),
+    headline(o.verdict, o.structured.findings, o.held),
     '',
     ...(o.selection ? [`<sub>${o.selection}</sub>`, ''] : []),
-    ...(o.override ? [`${ROLE.updraft}: the reviewer wrote ready to merge, but ${inline(o.override)}, so this counts as changes requested.`, ''] : []),
+    ...(o.override ? [`${ROLE.updraft}: the reviewer wrote ready to merge, but ${inline(o.override)}, ${overrideEnd(o.held)}`, ''] : []),
   ];
   if (o.prose.trim()) lines.push(safeMarkdown(o.prose.trim(), 20_000), '');
   const inlineIds = new Set(o.plan.inline.map((i) => i.finding.id));

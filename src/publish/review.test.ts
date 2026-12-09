@@ -16,6 +16,7 @@ import { getLoopPr, getPrReview, observeHead, prStage, reviewEventId, scheduleAl
 import { pruneJob } from '../db/prune.js';
 import { claimNextJob, finishRun, getJob, getStatusSnapshot, retryJob } from '../db/queue.js';
 import { getReviewRequest } from '../db/revisions.js';
+import { suggestionsReviewId } from '../poller/review-trigger.js';
 import { GitHubError } from '../github/api.js';
 import { resolvePaths, type UpdraftPaths } from '../paths.js';
 import { checkJobDispatchable, pollOnce } from '../poller/poller.js';
@@ -1872,6 +1873,31 @@ describe('acceptance criteria', () => {
     await s.mergeStep();
     expect(s.gh.merges).toEqual([]);
     expect(renderReviewLine(getPrReview(s.db, runId)!)).toContain(`held back: 1 mandatory acceptance criterion is unverified (${live.id})`);
+  });
+
+  it('still queues the one suggestions revision on a head held for a person, and keeps it held (allenheltondev/olivias-garden-foundation#464)', async () => {
+    const s = setup();
+    s.gh.pull!.draft = false;
+    s.gh.files = [{ path: 'src/a.ts', status: 'modified', patch: PATCH }];
+    const snap = snapshotOf(LIVE_BODY);
+    const all = snap.criteria.map((x) => verified(x.id, 'test: npm test (all green)'));
+    const live = snap.criteria.find((x) => x.gate === 'live')!;
+    const suggestion = { id: 'S1', severity: 'suggestion', title: 'Count failed gifts', path: 'src/a.ts', line: 3, problem: 'gifts.failed is always zero.', suggestion: 'Count the failures.' };
+    const { runId, result } = await assess(s, 'ready-to-merge', block({ findings: [suggestion], criteria: all }), snap);
+    expect(result).toMatchObject({ review: { verdict: 'changes-requested', outcome: 'needs-verification' } });
+    const jobId = getPrReview(s.db, runId)!.revisionJobId;
+    expect(jobId).not.toBeNull();
+    const revision = revisionOf(getJob(s.db, jobId!)!)!;
+    expect(revision).toMatchObject({ trigger: 'suggestions', reviewedSha: H1, review: { id: suggestionsReviewId(PR) } });
+    expect(revision.review.body).toContain('Some acceptance criteria still need a person to verify them');
+    const body = s.gh.reviews[0]!.body;
+    expect(body).toContain('No blockers in the code; I left 1 suggestion. Some acceptance criteria need a person to verify them before this is ready.');
+    expect(body).not.toContain("I'm requesting a revision");
+    expect(body).toContain(`but 1 mandatory acceptance criterion is unverified (${live.id}), so a person verifies those before this is ready to merge.`);
+    expect(body).toContain('Updraft queues one revision for the suggestions');
+    expect(s.stage()).toMatchObject({ stage: 'revising' });
+    await s.mergeStep();
+    expect(s.gh.merges).toEqual([]);
   });
 
   it('records a review without assessments as unverified, never as passing', async () => {

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { FakeLoopGitHub } from '../../test/fake-loop-github.js';
 import { insertQueuedJob } from '../../test/queue-fixtures.js';
 import { putHold, releaseHolds } from '../db/holds.js';
+import { extractCriteria } from '../agents/acceptance.js';
 import { configSchema, suggestionMode, type UpdraftConfig, type UpdraftConfigInput } from '../config/schema.js';
 import { validateConfig } from '../config/validate.js';
 import { openDatabase, type Db } from '../db/database.js';
@@ -24,7 +25,7 @@ import { LAG_STUCK, lagStuckMarker, queuedReviewProblem } from '../poller/review
 import { queuedRevisionProblem } from '../poller/reviews.js';
 import { suggestionsReviewId } from '../poller/review-trigger.js';
 import { loopWaits } from '../poller/webhook.js';
-import { revisionOf, reviewOf, type Job, type ReviewVerdict, type RunSummary } from '../types.js';
+import { revisionOf, reviewOf, type AcceptanceSnapshot, type Job, type ReviewVerdict, type RunSummary } from '../types.js';
 import { silentLogger } from '../util/log.js';
 import { pendingWork } from '../worker/scope.js';
 import { evaluateAutoMerges } from './merge.js';
@@ -135,7 +136,7 @@ function setup(o: { repo?: Record<string, unknown> } = {}) {
   };
   let runs = 0;
   /** A reviewer run of the current head's job that ended with `verdict`, posted as the worker posts it. */
-  const review = async (verdict: ReviewVerdict, findings: string) => {
+  const review = async (verdict: ReviewVerdict, findings: string, extra: { acceptance?: AcceptanceSnapshot } = {}) => {
     const [job] = schedule();
     expect(job, 'a reviewer job for the current head').toBeDefined();
     tick();
@@ -143,7 +144,7 @@ function setup(o: { repo?: Record<string, unknown> } = {}) {
     db.prepare(
       `INSERT INTO runs (id, job_id, attempt, pool, agent, worker_id, lease_expires_at, started_at, ended_at, outcome, summary)
        VALUES (?, ?, 1, ?, 'codex', 'wrk_0', ?, ?, ?, 'succeeded', ?)`,
-    ).run(runId, job!.id, job!.pool, iso(), iso(), iso(), JSON.stringify(summary({ review: { headSha: reviewOf(job!)!.headSha, baseSha: null, verdict, findings } })));
+    ).run(runId, job!.id, job!.pool, iso(), iso(), iso(), JSON.stringify(summary({ review: { headSha: reviewOf(job!)!.headSha, baseSha: null, verdict, findings, ...extra } })));
     db.prepare("UPDATE jobs SET status = 'succeeded', attempts = 1, updated_at = ? WHERE id = ?").run(iso(), job!.id);
     const result = await postReview(deps, runId);
     return { runId, result };
@@ -294,6 +295,46 @@ describe('the suggestion step', () => {
       expect(s.gh.comments.filter((c) => c.issue === PR)).toEqual([]);
     },
   );
+
+  it('a head held for a person (an unverified live criterion) gets its one suggestion revision, and the new head stays held: never merged (allenheltondev/olivias-garden-foundation#464)', async () => {
+    const s = setup({ repo: { notifications: 'quiet' } });
+    s.gh.pull!.draft = false;
+    const snap = extractCriteria({ title: 'Budget', body: '## Acceptance criteria\n- [ ] Totals are reported\n- [ ] Real staging PR shows the evidence at the exact head' }, 'enforce');
+    const live = snap.criteria.find((c) => c.gate === 'live')!;
+    const criteria = snap.criteria.map((c) => ({ criterion: c.id, status: 'verified', evidence: ['test: npm test (green)'], note: 'Ran it.' }));
+    const held = await s.review('ready-to-merge', structured({ ...TWO, criteria }), { acceptance: snap });
+    expect(held.result).toMatchObject({ status: 'published', review: { verdict: 'changes-requested', outcome: 'needs-verification' } });
+    const [jobId] = s.suggestionJobs();
+    expect(s.suggestionJobs()).toHaveLength(1);
+    expect(revisionOf(getJob(s.db, jobId!)!)!).toMatchObject({ trigger: 'suggestions', reviewedSha: H1, review: { id: suggestionsReviewId(PR) } });
+    expect(s.pr()).toMatchObject({ suggestState: 'fixing', suggestSha: H1, suggestJobId: jobId });
+    expect(prStage(s.db, s.pr(), 3, { suggestions: true })).toMatchObject({ stage: 'revising', detail: expect.stringMatching(/held back by its acceptance criteria, with suggestions; .* is queued for them/) });
+    expect(s.status()).toContain('**Updraft · Addressing suggestions**');
+    expect(s.status()).toContain('then a person checks the criteria and merges');
+    await s.mergeStep();
+    expect(s.gh.merges).toEqual([]);
+
+    // The revision applies S1, declines S2, and pushes H2; H2 is reviewed: still held by the live criterion.
+    await s.revise(jobId!, {
+      pushed: H2,
+      resolutions: [
+        { finding: `${held.runId}#S1`, status: 'fixed', note: 'Built from OUTCOMES.', tests: 'npm test: ok' },
+        { finding: `${held.runId}#S2`, status: 'disagreed', note: 'Kept on purpose.', tests: null },
+      ],
+    });
+    const second = await s.review('ready-to-merge', structured({ findings: [], checks: [{ finding: `${held.runId}#S1`, status: 'verified', note: 'Done.' }], criteria }), { acceptance: snap });
+    expect(second.result).toMatchObject({ status: 'published', review: { outcome: 'needs-verification', headSha: H2, revisionJobId: null } });
+    expect(s.suggestionJobs()).toEqual([jobId]);
+    expect(await s.step()).toEqual([{ status: 'settled', reason: expect.stringMatching(/^0 fixed, 1 declined, 0 deferred/) }]);
+    expect(s.thread(`${held.runId}#S2`).root).toMatchObject({ settledAs: 'declined' });
+    // Back to waiting for a person, on H2; never merged, never a second suggestion revision.
+    expect(prStage(s.db, s.pr(), 3, { suggestions: true })).toEqual({ stage: 'needs-human', detail: `${H2.slice(0, 12)} is held back by its acceptance criteria: 1 mandatory acceptance criterion is unverified (${live.id})` });
+    expect(s.status()).not.toContain('Ready to merge');
+    await s.mergeStep();
+    expect(s.gh.merges).toEqual([]);
+    expect(await s.step()).toEqual([]);
+    expect(s.suggestionJobs()).toEqual([jobId]);
+  });
 
   it('budget spent: merges the ready head and files one follow-up issue that lists every suggestion with its file, line and thread, linked from each thread', async () => {
     const s = setup({ repo: { maxRevisions: 1, autoMerge: undefined } });

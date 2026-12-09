@@ -73,7 +73,7 @@ replaces a person's or a code owner's approval.
 | awaiting review | The current head has no verdict yet; its reviewer job is queued or about to be | reviewing |
 | reviewing | A reviewer run is in progress, or its review is being posted | changes requested, ready to merge, or needs a human if the run fails |
 | changes requested (round n of max) | A reviewer or an allowed person asked for changes; the revision job is queued | revising |
-| revising | The coding agent is running on the PR branch, or its commits are being pushed; also the one [suggestion revision](#suggestions) of a ready head, queued or running | awaiting review (new head), or needs a human; a suggestion revision that changes nothing goes back to ready to merge |
+| revising | The coding agent is running on the PR branch, or its commits are being pushed; also the one [suggestion revision](#suggestions) of a ready or held head, queued or running | awaiting review (new head), or needs a human; a suggestion revision that changes nothing goes back to ready to merge |
 | waiting for CI | `ciFix`: the reviewer found the current head ready; its checks are pending or not looked at yet ([CI in the review loop](ci-fix.md)) | ready to merge, fixing failed checks, or needs a human |
 | fixing failed checks | `ciFix`: checks failed on the current head; a revision with their diagnostics is queued or running | awaiting review (new head), or needs a human |
 | ready to merge | The reviewer found the current head ready (and, with `ciFix`, its checks passed); a draft was marked ready for review. The end state unless `autoMerge` is on. If Updraft tried to merge and could not, the reason is shown here. While its [suggestions](#suggestions) are being answered, the line says so | merged by a person, or merging |
@@ -475,6 +475,12 @@ repositories:
 - **`follow-up`**: no revision. Every open suggestion goes into the follow-up issue, and the ready
   head goes on to its checks and its merge.
 - **`ignore`**: the behaviour before this setting: suggestion threads are left open.
+
+A head [held for a person](acceptance.md#what-follows) is treated the same way. That's a head
+with no blockers whose only open items are acceptance criteria a person has to verify, recorded as
+`needs-verification`. Its suggestions get their one revision (or the follow-up issue), and the new
+head is reviewed again. A head that is still held stays at **needs a human**: it never goes to its
+checks or a merge until a person settles the criteria.
 
 Without `revise`, `address` works as `follow-up` (a validation warning says so).
 
