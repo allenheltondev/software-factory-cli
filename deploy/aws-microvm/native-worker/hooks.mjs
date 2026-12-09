@@ -55,7 +55,7 @@ export async function installJobFilterForSmoke(cloudSettings, { load = () => imp
   } catch (error) {
     // Named, so the boot's failure record carries it (a smoke-only step; no credential in it).
     const said = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    throw new Error(`the sign-in port guard's job filter could not be built: ${said.split('\n')[0].slice(0, 300)}`);
+    throw new Error(`the sign-in port guard's job filter could not be built: ${said.split('\n')[0].slice(0, 300)}`, { cause: error });
   }
   const { endpoints, filter } = built;
   const installed = filter.install();
