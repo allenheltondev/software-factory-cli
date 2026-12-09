@@ -545,3 +545,25 @@ describe('startup records (the release smoke reads them)', () => {
     expect(JSON.parse(startupRecord('ready'))).toEqual({ workerStartup: 'ready' });
   });
 });
+
+describe('the sign-in guard report', () => {
+  it('counts drops per guarded port, across both tables, and names processes without their arguments', async () => {
+    const { guardDrops, guardReport, processIdentities } = await import('../native-worker/login-ports.mjs');
+    const rule = (port, n) => `meta skuid != 0 oifname "lo" tcp dport ${port} counter packets ${n} bytes ${n * 60} drop`;
+    expect(guardDrops([rule(8081, 4), rule(9000, 0)].join('\n'))).toEqual({ 8081: 4, 9000: 0 });
+    const spawnSync = (_nft, args) => ({ status: 0, stdout: args[2] === 'ip' ? rule(8081, 4) : rule(8081, 1) });
+    expect(guardReport({ nft: 'nft', spawnSync, processes: () => [] })).toEqual({ drops: { 8081: 5 }, processes: [] });
+    const files = {
+      '/p/1/status': 'Name:\tsystemd\nPPid:\t0\nUid:\t0\t0\t0\t0\n',
+      '/p/2/status': 'Name:\tkthreadd\nPPid:\t0\nUid:\t0\t0\t0\t0\n',
+      '/p/9/status': 'Name:\tkworker/0\nPPid:\t2\nUid:\t0\t0\t0\t0\n',
+      '/p/40/status': 'Name:\tnode\nPPid:\t1\nUid:\t1001\t1001\t1001\t1001\n',
+      '/p/41/status': 'Name:\tnode\nPPid:\t1\nUid:\t1001\t1001\t1001\t1001\n',
+    };
+    const read = (f) => { if (!(f in files)) throw new Error('gone'); return files[f]; };
+    expect(processIdentities({ procRoot: '/p', readdir: () => ['1', '2', '9', '40', '41', '42', 'self'], read })).toEqual([
+      { name: 'systemd', uid: 0, count: 1 },
+      { name: 'node', uid: 1001, count: 2 },
+    ]);
+  });
+});

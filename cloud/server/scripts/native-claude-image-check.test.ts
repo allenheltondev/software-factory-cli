@@ -185,6 +185,18 @@ describe("the smoke test names the worker's startup failure", () => {
     await expect(failing(Array(6).fill([...starting, '{"workerStartup":"ready"}'])).run()).rejects.toThrow(/; the worker had finished starting \(no startup failure\)$/);
   });
 
+  it("adds the guard's drops and who runs on the worker, from its latest report", async () => {
+    const guard = (n: number) => JSON.stringify({ workerStartup: 'guard', drops: { 8081: n, 9000: 0 }, processes: [{ name: 'node', uid: 0, count: 3 }, { name: 'gateway-agent', uid: 990, count: 1 }, { name: 'node', uid: 1001, count: 1 }] });
+    const lines = ['{"workerStartup":"ready"}', guard(2), guard(9)];
+    await expect(failing(Array(6).fill(lines)).run()).rejects.toThrow(
+      /; the worker had finished starting \(no startup failure\); sign-in guard drops: 8081=9, 9000=0; processes: gateway-agent\(990\), node\(1001\), node\(0\)x3$/);
+  });
+
+  it('drops anything but numbers and plain names from a guard record', () => {
+    expect(startupRecord(JSON.stringify({ workerStartup: 'guard', drops: { 8081: 1, '<x>': 2, 8082: 'a' }, processes: [{ name: 'ok', uid: 1, count: 1 }, { name: 'a b', uid: 2, count: 1 }, { name: 'n', uid: 'x', count: 1 }] })))
+      .toEqual({ state: 'guard', drops: { 8081: 1 }, processes: [{ name: 'ok', uid: 1, count: 1 }] });
+  });
+
   it('says so when the stream has no startup failure', async () => {
     const { run } = failing([['booting'], [], [], [], [], []]);
     await expect(run()).rejects.toThrow(/; the worker logged no startup failure$/);

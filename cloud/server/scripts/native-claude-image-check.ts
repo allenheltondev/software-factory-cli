@@ -137,6 +137,7 @@ export async function checkNativeClaudeImage(
 export async function startupFailure(logs: CloudWatchLogsClient, logGroupName: string, logStreamName: string, wait: (ms: number) => Promise<unknown>, attempts = 6): Promise<string> {
   let last: string | undefined;
   let ready = false;
+  let guard: GuardRecord | undefined;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt) await wait(5000);
     let nextToken: string | undefined;
@@ -147,6 +148,7 @@ export async function startupFailure(logs: CloudWatchLogsClient, logGroupName: s
           const found = startupRecord(event.message ?? '');
           if (found?.state === 'failed') return `; the worker's startup failed in phase ${found.phase}${found.reason ? `: ${found.reason}` : ' (no reason given)'}`;
           if (found?.state === 'ready') ready = true;
+          else if (found?.state === 'guard') guard = found;
           else if (found) last = found.phase;
         }
         if (!page.nextForwardToken || page.nextForwardToken === nextToken || !page.events?.length) break;
@@ -156,21 +158,33 @@ export async function startupFailure(logs: CloudWatchLogsClient, logGroupName: s
       if (!(error instanceof LogsResourceNotFound)) return `; its log stream could not be read (${error instanceof Error ? error.name : 'unknown error'})`;
     }
   }
-  if (ready) return '; the worker had finished starting (no startup failure)';
+  const seen = guard ? `; ${describeGuard(guard)}` : '';
+  if (ready) return `; the worker had finished starting (no startup failure)${seen}`;
   if (last) return `; the worker logged no startup failure and was still starting, in phase ${last}`;
   return '; the worker logged no startup failure';
+}
+
+interface GuardRecord { state: 'guard'; drops: Record<string, number>; processes: { name: string; uid: number; count: number }[] }
+
+/** The guard's drops per port, then every process as name(uid), root's last. */
+export function describeGuard(g: GuardRecord): string {
+  const drops = Object.entries(g.drops).map(([port, n]) => `${port}=${n}`).join(', ') || 'none counted';
+  const procs = [...g.processes].sort((a, b) => Number(a.uid === 0) - Number(b.uid === 0) || a.uid - b.uid)
+    .map((p) => `${p.name}(${p.uid})${p.count > 1 ? `x${p.count}` : ''}`).join(', ');
+  return `sign-in guard drops: ${drops}; processes: ${procs || 'none listed'}`;
 }
 
 /**
  * One startup record (hooks.mjs): `failed` with its phase and a plain-words reason, a `phase` the
  * boot entered, or `ready`. Phase names are plain words only.
  */
-export function startupRecord(line: string): { state: 'failed' | 'phase'; phase: string; reason?: string } | { state: 'ready' } | undefined {
+export function startupRecord(line: string): { state: 'failed' | 'phase'; phase: string; reason?: string } | { state: 'ready' } | GuardRecord | undefined {
   const at = line.indexOf('{"workerStartup":');
   if (at < 0) return undefined;
   try {
     const record = JSON.parse(line.slice(at).trim()) as { workerStartup?: unknown; phase?: unknown; reason?: unknown };
     if (record.workerStartup === 'ready') return { state: 'ready' };
+    if (record.workerStartup === 'guard') return guardRecord(record as { drops?: unknown; processes?: unknown });
     if (record.workerStartup !== 'failed' && record.workerStartup !== 'phase') return undefined;
     if (typeof record.phase !== 'string' || !/^[a-z-]{1,40}$/.test(record.phase)) return undefined;
     if (record.workerStartup === 'phase') return { state: 'phase', phase: record.phase };
@@ -232,4 +246,17 @@ async function verifyLoginPrompt(endpoint: URL, token: string) {
   } finally {
     ws.close();
   }
+}
+
+/** A guard record (hooks.mjs guardReport), keeping only port numbers, counts, plain names and UIDs. */
+function guardRecord(record: { drops?: unknown; processes?: unknown }): GuardRecord | undefined {
+  if (!record.drops || typeof record.drops !== 'object' || !Array.isArray(record.processes)) return undefined;
+  const drops: Record<string, number> = {};
+  for (const [port, n] of Object.entries(record.drops as Record<string, unknown>)) {
+    if (/^\d{1,5}$/.test(port) && Number.isInteger(n)) drops[port] = n as number;
+  }
+  const processes = (record.processes as { name?: unknown; uid?: unknown; count?: unknown }[]).slice(0, 80).flatMap((p) =>
+    typeof p?.name === 'string' && /^[\w.:@+/-]{1,32}$/.test(p.name) && Number.isInteger(p.uid) && Number.isInteger(p.count)
+      ? [{ name: p.name, uid: p.uid as number, count: p.count as number }] : []);
+  return { state: 'guard', drops, processes };
 }

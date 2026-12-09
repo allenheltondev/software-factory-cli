@@ -6,7 +6,7 @@ import path from 'node:path';
 import { loadConfig } from './policy.mjs';
 import { assertEphemeralHome, startService } from './service.mjs';
 import { LOGIN_PORTS, startBrowserLogin } from './browser-login.mjs';
-import { assertLoginPortsGuarded, installLoginPortGuard, workerIdentities } from './login-ports.mjs';
+import { assertLoginPortsGuarded, guardReport, installLoginPortGuard, workerIdentities } from './login-ports.mjs';
 import { startProbe } from './probe.mjs';
 import { cloudConfig, cloudLogins, startCloudWorker } from './cloud.mjs';
 
@@ -30,9 +30,13 @@ export function bootPayload(text) {
  * or `ready` once it answered the run hook. Phase names only, never a value; the release smoke
  * reads them to tell a worker still starting from one that is up (native-claude-image-check.ts).
  */
-export function startupRecord(phase) {
+export function startupRecord(phase, report) {
+  if (phase === 'guard') return JSON.stringify({ workerStartup: 'guard', drops: report.drops, processes: report.processes });
   return JSON.stringify(phase === 'ready' ? { workerStartup: 'ready' } : { workerStartup: 'phase', phase });
 }
+
+/** Seconds after the boot at which the sign-in guard's drops are logged (the smoke's window). */
+export const GUARD_REPORT_SECONDS = [15, 40, 70, 100, 140];
 
 function progress(phase) {
   process.stdout.write(`${startupRecord(phase)}\n`);
@@ -119,6 +123,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
           });
           started = true;
           progress('ready');
+          if (signIn.length) {
+            for (const seconds of GUARD_REPORT_SECONDS) {
+              setTimeout(() => {
+                try { process.stdout.write(`${startupRecord('guard', guardReport())}\n`); } catch { /* diagnostics only */ }
+              }, seconds * 1000).unref();
+            }
+          }
           response.writeHead(200).end();
         } finally { pending = false; }
         return;

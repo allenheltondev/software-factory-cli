@@ -10,10 +10,10 @@
 // registers: every non-root identity is refused on every listening port, both directions, while
 // root still reaches each (so the refusal is the filter's, not a listener that is not up). If
 // any of that fails, the boot fails: the worker never registers and gets no work.
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync as nodeSpawnSync } from 'node:child_process';
 import { identityCommand } from './service.mjs';
 import { LOGIN_PORTS } from './browser-login.mjs';
 
@@ -107,4 +107,53 @@ export function workerIdentities(config) {
     { name: 'Claude', uid: config.claudeUid, gid: config.claudeGid },
     ...(config.codexUid === undefined ? [] : [{ name: 'Codex', uid: config.codexUid, gid: config.codexGid }]),
   ];
+}
+
+/**
+ * The guard's drop counters from an `nft list table` listing: packets dropped per guarded port
+ * (each rule is `... tcp dport <port> counter packets <n> bytes <m> drop`). Numbers only.
+ */
+export function guardDrops(listing) {
+  const drops = {};
+  for (const [, port, packets] of `${listing}`.matchAll(/dport (\d+) counter packets (\d+) /g)) {
+    drops[port] = (drops[port] ?? 0) + Number(packets);
+  }
+  return drops;
+}
+
+/**
+ * Every process on the VM as its name (the kernel's 15-character comm, never its arguments,
+ * which can hold a value) and real UID, from /proc/<pid>/status. Counted per name and UID.
+ */
+export function processIdentities({ procRoot = '/proc', readdir = readdirSync, read = readFileSync } = {}) {
+  const seen = new Map();
+  for (const pid of readdir(procRoot).filter((d) => /^\d+$/.test(d))) {
+    let status;
+    try { status = read(`${procRoot}/${pid}/status`, 'utf8'); } catch { continue; }
+    // Kernel threads (kthreadd, pid 2, and its children) are not who connects.
+    if (pid === '2' || /^PPid:\s*2$/m.test(status) || /^Kthread:\s*1$/m.test(status)) continue;
+    const name = /^Name:\s*(.*)$/m.exec(status)?.[1]?.trim();
+    const uid = Number(/^Uid:\s*(\d+)/m.exec(status)?.[1]);
+    if (!name || !Number.isInteger(uid)) continue;
+    const key = `${name}\u0000${uid}`;
+    seen.set(key, { name, uid, count: (seen.get(key)?.count ?? 0) + 1 });
+  }
+  return [...seen.values()].sort((a, b) => a.uid - b.uid || a.name.localeCompare(b.name)).slice(0, 80);
+}
+
+/**
+ * What the guard has dropped, and who runs on the VM: logged a few times after the boot so a
+ * failed release smoke can tell a guard that drops the gateway's connections from a listener the
+ * gateway never tries (native-claude-image-check.ts). Counters and process names only.
+ */
+export function guardReport({ nft = nftPath(), spawnSync = nodeSpawnSync, processes = processIdentities } = {}) {
+  const drops = {};
+  for (const family of ['ip', 'ip6']) {
+    const listed = spawnSync(nft, ['list', 'table', family, LOGIN_PORT_TABLE], { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (listed.status !== 0) continue;
+    for (const [port, packets] of Object.entries(guardDrops(listed.stdout))) drops[port] = (drops[port] ?? 0) + packets;
+  }
+  let running = [];
+  try { running = processes(); } catch { /* the drops still say what they say */ }
+  return { drops, processes: running };
 }
