@@ -48,8 +48,16 @@ export function startupRecord(phase, report) {
  * not in place. The boot's proof then runs with it installed.
  */
 export async function installJobFilterForSmoke(cloudSettings, { load = () => import('/opt/updraft/runner/native-config.mjs'), uids = guardUids(), nft = nftPath(), env = process.env } = {}) {
-  const { nativeJobFilter } = await load();
-  const { endpoints, filter } = nativeJobFilter({ env: runnerEnvironment(cloudSettings, { payload: {} }, env, undefined, uids), hookPort: HOOK_PORT, uids, nft });
+  let built;
+  try {
+    const { nativeJobFilter } = await load();
+    built = nativeJobFilter({ env: runnerEnvironment(cloudSettings, { payload: {} }, env, undefined, uids), hookPort: HOOK_PORT, uids, nft });
+  } catch (error) {
+    // Named, so the boot's failure record carries it (a smoke-only step; no credential in it).
+    const said = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    throw new Error(`the sign-in port guard's job filter could not be built: ${said.split('\n')[0].slice(0, 300)}`);
+  }
+  const { endpoints, filter } = built;
   const installed = filter.install();
   if (!installed.ok) throw new Error(`the sign-in port guard's job filter could not be installed: ${installed.problem}`);
   const checked = filter.check();
