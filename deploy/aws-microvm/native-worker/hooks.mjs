@@ -47,22 +47,28 @@ export function startupRecord(phase, report) {
  * environment its dispatcher gives a job), and lists it back. Throws, failing the boot, if it is
  * not in place. The boot's proof then runs with it installed.
  */
-export async function installJobFilterForSmoke(cloudSettings, { load = () => import('/opt/updraft/runner/native-config.mjs'), uids = guardUids(), nft = nftPath(), env = process.env } = {}) {
-  let built;
+export async function installJobFilterForSmoke(cloudSettings, { load = () => import('/opt/updraft/runner/native-config.mjs'), uids, nft, env = process.env } = {}) {
+  let step = 'read the worker identities';
   try {
+    uids ??= guardUids();
+    nft ??= nftPath();
+    step = 'load the runner';
     const { nativeJobFilter } = await load();
-    built = nativeJobFilter({ env: runnerEnvironment(cloudSettings, { payload: {} }, env, undefined, uids), hookPort: HOOK_PORT, uids, nft });
+    step = 'build';
+    const { endpoints, filter } = nativeJobFilter({ env: runnerEnvironment(cloudSettings, { payload: {} }, env, undefined, uids), hookPort: HOOK_PORT, uids, nft });
+    step = 'install';
+    const installed = filter.install();
+    if (!installed.ok) throw new Error(`the sign-in port guard's job filter could not be installed: ${installed.problem}`);
+    step = 'check';
+    const checked = filter.check();
+    if (!checked.ok) throw new Error(`the sign-in port guard's job filter is not in place: ${checked.problems.join('; ')}`);
+    return { uids, endpoints };
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith("the sign-in port guard's job filter")) throw error;
     // Named, so the boot's failure record carries it (a smoke-only step; no credential in it).
     const said = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    throw new Error(`the sign-in port guard's job filter could not be built: ${said.split('\n')[0].slice(0, 300)}`, { cause: error });
+    throw new Error(`the sign-in port guard's job filter failed (${step}): ${said.split('\n')[0].slice(0, 300)}`, { cause: error });
   }
-  const { endpoints, filter } = built;
-  const installed = filter.install();
-  if (!installed.ok) throw new Error(`the sign-in port guard's job filter could not be installed: ${installed.problem}`);
-  const checked = filter.check();
-  if (!checked.ok) throw new Error(`the sign-in port guard's job filter is not in place: ${checked.problems.join('; ')}`);
-  return { uids, endpoints };
 }
 
 /** Seconds after the boot at which the sign-in guard's drops are logged (the smoke's window). */

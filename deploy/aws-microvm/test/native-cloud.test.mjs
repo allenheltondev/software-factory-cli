@@ -284,7 +284,9 @@ describe("the release smoke's job filter on a signed-out worker", () => {
     await expect(installJobFilterForSmoke(config, { ...options, load: loadWith({ install: () => ({ ok: true }), check: () => ({ ok: false, problems: ['no rule drops uid 1000 traffic to 8081'] }) }) }))
       .rejects.toThrow("the sign-in port guard's job filter is not in place: no rule drops uid 1000 traffic to 8081");
     await expect(installJobFilterForSmoke(config, { ...options, load: async () => { throw new Error("Cannot find package 'yaml'\nat x"); } }))
-      .rejects.toThrow("the sign-in port guard's job filter could not be built: Error: Cannot find package 'yaml'");
+      .rejects.toThrow("the sign-in port guard's job filter failed (load the runner): Error: Cannot find package 'yaml'");
+    await expect(installJobFilterForSmoke(config, { ...options, load: loadWith({ install: () => ({ ok: true }), check: () => { throw new TypeError('x is not iterable'); } }) }))
+      .rejects.toThrow("the sign-in port guard's job filter failed (check): TypeError: x is not iterable");
   });
 });
 
