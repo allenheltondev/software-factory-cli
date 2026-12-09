@@ -95,9 +95,13 @@ one cannot see the other's files through it.
   `/codex-login` to per-UID listeners on private Unix sockets.
 - **Local reach to the privileged ports.** Both CLIs have outbound network (they must reach their
   providers). The boot-time packet filter (`login-ports.mjs`, its own nftables table
-  `updraft_login_ports`) drops connections from any non-root UID over loopback to 9000, 8081 and
-  8082, so a compromised CLI cannot drive the other provider's sign-in listener or the lifecycle
-  hook. `hooks.mjs` installs and lists it back before mounting storage or starting the service,
+  `updraft_login_ports`) drops connections from the job's, Claude's and Codex's UIDs (1000, 1001
+  and 1002) over loopback to 9000, 8081 and 8082, so a compromised CLI cannot drive the other
+  provider's sign-in listener or the lifecycle hook. It names those UIDs rather than dropping every
+  UID but root: the MicroVM gateway's forwarder delivers the browser's connection, and Lambda's
+  lifecycle calls, over loopback as a non-root user that is not one of the worker's processes
+  (seen on a real VM: with "every UID but root", the guard dropped every sign-in connection and
+  lifecycle call). Every non-root process the worker starts runs as one of the three UIDs. `hooks.mjs` installs and lists it back before mounting storage or starting the service,
   either listener or any CLI process, whether or not jobs run with agent isolation; it is never
   removed while the VM lives. Once the listeners are up, and before the worker registers (so before
   any assignment), the boot proves it: root reaches each listener, and the job's, Claude's and
@@ -116,7 +120,7 @@ broker token and GitHub token, and the API keys of agents not on a subscription.
 | A CLI that escapes its restrictions (a built-in tool a new release turns on, an RCE in the CLI or its MCP client) | its credential UID, outside the sandbox, with network | reaches **both** logins | reaches only its own login |
 | That CLI trying the other CLI's process | 1001 vs 1002 | same UID: `/proc/<pid>/environ`, `fd`, `root`, `ptrace` all allowed | different UID, `no_new_privs`, cleared groups: denied by the kernel |
 | That CLI trying the other's tool socket | | same owner | 0600 socket of the other UID, in a root 0711 directory: `connect` refused |
-| That CLI trying the other's sign-in listener | | one listener | loopback drop for non-root UIDs on 8081/8082 |
+| That CLI trying the other's sign-in listener | | one listener | loopback drop for UIDs 1000, 1001 and 1002 on 8081/8082 |
 | Root, the kernel, the image, the official CLIs as shipped | | trusted | trusted |
 
 **What sharing a VM gives up, and is accepted.** Separate VMs put a hypervisor between the two logins.
@@ -152,7 +156,7 @@ CLIs. It gains a third identity and two homes, each with its own synthetic login
    `workRoot`; a Codex parent not private to `codexUid`.
 7. A leftover `<credential home>/codex` stops Codex with its fixed reason and leaves the directory
    untouched; Claude still runs.
-8. Loopback connections from 1001 and 1002 to 8081, 8082 and 9000 are dropped from boot, before
+8. Loopback connections from 1000, 1001 and 1002 to 8081, 8082 and 9000 are dropped from boot, before
    any CLI starts (`login-ports.mjs`): every boot installs the table, lists it back and proves the
    refusal with real connections as each UID, or fails. The image build's smoke check boots a real
    VM, so a version whose guard does not hold is never recorded. Its rules, order and failure paths

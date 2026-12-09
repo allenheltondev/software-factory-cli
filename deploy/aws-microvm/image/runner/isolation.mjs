@@ -121,14 +121,30 @@ const TABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,60}$/;
 const FAMILIES = { 4: 'ip', 6: 'ip6' };
 
 /**
+ * Who a loopback rule drops: every uid but 0, or, with `uids`, exactly those (as nft lists them).
+ * A native worker's boot guard names its own identities (the job's and each CLI's): the MicroVM
+ * gateway's forwarder reaches the sign-in listeners and the hook port over loopback as a non-root
+ * user outside the worker's processes, so "every uid but 0" refuses the browser too.
+ */
+function droppedOwners(uids) {
+  if (uids === undefined) return { match: 'skuid != 0', text: 'meta skuid != 0', who: 'non-root' };
+  const sorted = [...new Set(uids)].sort((a, b) => a - b);
+  if (!sorted.length || sorted.some((uid) => !Number.isInteger(uid) || uid < 1 || uid > 0xfffffffe)) throw new Error('the dropped uids are not unprivileged uids');
+  const set = sorted.length === 1 ? `${sorted[0]}` : `{ ${sorted.join(', ')} }`;
+  return { match: `skuid ${set} `, text: `meta skuid ${set}`, who: `uid ${sorted.join(', ')}` };
+}
+
+/**
  * One nftables rule per endpoint of the family, and one for the hook port and each of
- * `localPorts` on loopback: drop for every uid but 0. `family` is 4 (the `ip` table) or 6 (`ip6`).
+ * `localPorts` on loopback: drop for every uid but 0 (or, with `uids`, for those). `family` is 4
+ * (the `ip` table) or 6 (`ip6`). Endpoints always drop every uid but 0.
  * `localPorts` are a native worker's sign-in listeners (8081 Claude's, 8082 Codex's): one CLI's
  * identity must not drive the other's sign-in (docs/shared-subscription-worker.md).
  */
-export function filterRules({ endpoints, hookPort, localPorts = [], family = 4 }) {
+export function filterRules({ endpoints, hookPort, localPorts = [], family = 4, uids }) {
   const keyword = FAMILIES[family];
   if (!keyword) throw new Error('the address family is not 4 or 6');
+  const owners = droppedOwners(uids);
   const rules = endpoints
     .filter((e) => e.family === family)
     .map((e) => ({
@@ -143,25 +159,27 @@ export function filterRules({ endpoints, hookPort, localPorts = [], family = 4 }
     // root has no business there. /terminate would let a job stop itself.
     rules.push({
       what: `local port ${hookPort} (lifecycle hooks)`,
-      match: ['skuid != 0', 'oifname "lo"', `dport ${hookPort}`, 'drop'],
-      text: `meta skuid != 0 oifname "lo" tcp dport ${hookPort} counter drop`,
+      who: owners.who,
+      match: [owners.match, 'oifname "lo"', `dport ${hookPort}`, 'drop'],
+      text: `${owners.text} oifname "lo" tcp dport ${hookPort} counter drop`,
     });
   }
   for (const port of localPorts) {
     if (!Number.isInteger(port) || port < 1 || port > 65535 || port === hookPort) throw new Error('a local port is not a port number');
     rules.push({
       what: `local port ${port} (sign-in listener)`,
-      match: ['skuid != 0', 'oifname "lo"', `dport ${port}`, 'drop'],
-      text: `meta skuid != 0 oifname "lo" tcp dport ${port} counter drop`,
+      who: owners.who,
+      match: [owners.match, 'oifname "lo"', `dport ${port}`, 'drop'],
+      text: `${owners.text} oifname "lo" tcp dport ${port} counter drop`,
     });
   }
   return rules;
 }
 
 /** One family's table as one `nft -f` script: created, emptied and filled in one transaction. */
-export function filterRuleset({ table, endpoints, hookPort, localPorts = [], family = 4 }) {
+export function filterRuleset({ table, endpoints, hookPort, localPorts = [], family = 4, uids }) {
   if (!TABLE_NAME.test(table)) throw new Error('the nftables table name is not usable');
-  const rules = filterRules({ endpoints, hookPort, localPorts, family });
+  const rules = filterRules({ endpoints, hookPort, localPorts, family, uids });
   const keyword = FAMILIES[family];
   return [
     `table ${keyword} ${table}`,
@@ -177,13 +195,13 @@ export function filterRuleset({ table, endpoints, hookPort, localPorts = [], fam
 }
 
 /** Which of one family's rules `nft list table` output does not show. Pure. */
-export function missingRules(listing, { endpoints, hookPort, localPorts = [], family = 4 }) {
+export function missingRules(listing, { endpoints, hookPort, localPorts = [], family = 4, uids }) {
   const text = String(listing);
   if (!/hook output/.test(text)) return [`the ${FAMILIES[family] ?? '?'} table has no chain on the output hook`];
   const lines = text.split('\n');
-  return filterRules({ endpoints, hookPort, localPorts, family })
+  return filterRules({ endpoints, hookPort, localPorts, family, uids })
     .filter((rule) => !lines.some((line) => rule.match.every((part) => line.includes(part))))
-    .map((rule) => `no rule drops non-root traffic to ${rule.what}`);
+    .map((rule) => `no rule drops ${rule.who ?? 'non-root'} traffic to ${rule.what}`);
 }
 
 /** nft's answer when the kernel has no such family (or feature). */
@@ -221,7 +239,7 @@ const readOwnStatus = () => readFileSync('/proc/self/status', 'utf8');
  *   failed install (nft -f without CAP_NET_ADMIN exits 1 and prints nothing)
  * @returns {{ install(): { ok: boolean, problem?: string }, check(): { ok: boolean, problems: string[] }, remove(): void, describe(): object }}
  */
-export function createNftFilter({ endpoints, hookPort, localPorts = [], table = 'updraft_isolation', nft = 'nft', spawnSync = nodeSpawnSync, readStatus = readOwnStatus }) {
+export function createNftFilter({ endpoints, hookPort, localPorts = [], uids, table = 'updraft_isolation', nft = 'nft', spawnSync = nodeSpawnSync, readStatus = readOwnStatus }) {
   const run = (args) => {
     const result = spawnSync(nft, args, { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] });
     // nft's message comes first; the lines after it only point into the input.
@@ -243,7 +261,7 @@ export function createNftFilter({ endpoints, hookPort, localPorts = [], table = 
     try {
       dir = mkdtempSync(path.join(tmpdir(), 'updraft-nft-'));
       const file = path.join(dir, `ruleset-${FAMILIES[family]}.nft`);
-      writeFileSync(file, filterRuleset({ table, endpoints, hookPort, localPorts, family }), { mode: 0o600 });
+      writeFileSync(file, filterRuleset({ table, endpoints, hookPort, localPorts, family, uids }), { mode: 0o600 });
       return run(['-f', file]);
     } catch (error) {
       return { ok: false, problem: error?.message ?? String(error) };
@@ -276,7 +294,7 @@ export function createNftFilter({ endpoints, hookPort, localPorts = [], table = 
       for (const family of families) {
         const listed = run(['list', 'table', FAMILIES[family], table]);
         if (!listed.ok) problems.push(`the packet filter's ${FAMILIES[family]} table is not there: ${listed.problem}`);
-        else problems.push(...missingRules(listed.stdout, { endpoints, hookPort, localPorts, family }));
+        else problems.push(...missingRules(listed.stdout, { endpoints, hookPort, localPorts, family, uids }));
       }
       return { ok: problems.length === 0, problems };
     },
@@ -289,6 +307,7 @@ export function createNftFilter({ endpoints, hookPort, localPorts = [], table = 
       endpoints: endpoints.map((e) => `${e.address}${e.port === undefined ? '' : `:${e.port}`}`),
       hookPort: hookPort ?? null,
       ...(localPorts.length ? { localPorts: [...localPorts] } : {}),
+      ...(uids === undefined ? {} : { uids: [...new Set(uids)].sort((a, b) => a - b) }),
       ipv6: ipv6.filtered === false ? ipv6.note : 'filtered',
     }),
   };

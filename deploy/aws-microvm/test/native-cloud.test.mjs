@@ -400,6 +400,22 @@ describe('a shared subscription session holding the Claude and ChatGPT logins', 
       .toEqual(['no rule drops non-root traffic to local port 8081 (sign-in listener)']);
     expect(() => filterRules({ endpoints: [], hookPort: 9000, localPorts: [9000] })).toThrow();
   });
+  it('drops exactly the named uids where given, as nft lists the rule, and endpoints still for every uid but root', () => {
+    const named = filterRules({ endpoints: [{ address: '169.254.169.254', family: 4 }], hookPort: 9000, localPorts: [8081], uids: [1002, 1000, 1001, 1000] });
+    expect(named.map((r) => r.text)).toEqual([
+      'meta skuid != 0 ip daddr 169.254.169.254 counter drop',
+      'meta skuid { 1000, 1001, 1002 } oifname "lo" tcp dport 9000 counter drop',
+      'meta skuid { 1000, 1001, 1002 } oifname "lo" tcp dport 8081 counter drop',
+    ]);
+    expect(filterRules({ endpoints: [], localPorts: [8081], uids: [1001] })[0].text).toBe('meta skuid 1001 oifname "lo" tcp dport 8081 counter drop');
+    const listed = (rule) => `table ip t {\n\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n\t\t${rule}\n\t}\n}`;
+    const o = { endpoints: [], localPorts: [8081], uids: [1000, 1001] };
+    expect(missingRules(listed('meta skuid { 1000, 1001 } oifname "lo" tcp dport 8081 counter packets 0 bytes 0 drop'), o)).toEqual([]);
+    // A rule for other uids, or the old every-uid-but-root rule, is not this one.
+    expect(missingRules(listed('meta skuid { 1000, 10011 } oifname "lo" tcp dport 8081 counter packets 0 bytes 0 drop'), o)).toEqual(['no rule drops uid 1000, 1001 traffic to local port 8081 (sign-in listener)']);
+    expect(missingRules(listed('meta skuid != 0 oifname "lo" tcp dport 8081 counter packets 0 bytes 0 drop'), o)).toHaveLength(1);
+    for (const uids of [[], [0, 1000], [1.5]]) expect(() => filterRules({ endpoints: [], localPorts: [8081], uids })).toThrow('not unprivileged');
+  });
   it('mounts Codex\'s own access point on a persistent worker', () => {
     expect(bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', codexAccessPointId: 'fsap-87654321' })).codexAccessPointId).toBe('fsap-87654321');
     expect(() => bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', codexAccessPointId: 'fsap-12345678' }))).toThrow();

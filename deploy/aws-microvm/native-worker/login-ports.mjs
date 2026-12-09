@@ -1,9 +1,12 @@
 // The sign-in listeners' loopback guard, from boot (docs/shared-subscription-worker.md).
 //
 // Each CLI's sign-in listener (Claude's 8081, Codex's 8082) runs as that CLI's own identity and
-// trusts the MicroVM gateway to have authenticated whoever reaches it. So no local process but
-// root may connect to either: a compromised Claude-identity process must not drive Codex's
-// sign-in, nor the other way round, and neither may a job. The per-job packet filter
+// trusts the MicroVM gateway to have authenticated whoever reaches it. So none of the worker's
+// own non-root identities may connect to either: a compromised Claude-identity process must not
+// drive Codex's sign-in, nor the other way round, and neither may a job. Those identities (the
+// job's and each CLI's) are dropped by UID. Not "every UID but root": the gateway's forwarder
+// delivers the browser's connection, and Lambda's lifecycle calls, over loopback as a non-root
+// user that is not one of the worker's processes, so that rule refused every sign-in. The per-job packet filter
 // (runner/isolation.mjs) also drops these ports, but only while a job runs and only with agent
 // isolation on. This guard is its own root-owned nftables table, installed before any listener
 // or CLI process starts, never removed while the VM lives, and proved before the worker
@@ -15,6 +18,7 @@ import net from 'node:net';
 import os from 'node:os';
 import { spawn, spawnSync as nodeSpawnSync } from 'node:child_process';
 import { identityCommand } from './service.mjs';
+import { trustedFile } from './policy.mjs';
 import { LOGIN_PORTS } from './browser-login.mjs';
 
 export const LOGIN_PORT_TABLE = 'updraft_login_ports';
@@ -31,10 +35,23 @@ export function nftPath(exists = existsSync) {
   return ['/usr/sbin/nft', '/sbin/nft', '/usr/bin/nft'].find((candidate) => exists(candidate)) ?? '/usr/sbin/nft';
 }
 
+/**
+ * The worker's own non-root identities (the job's, Claude's and, where installed, Codex's), read
+ * from the root-owned worker configuration before the boot can load all of it (loadConfig also
+ * checks the credential homes, which are not mounted yet). Throws, failing the boot, without them.
+ */
+export function guardUids(file = '/etc/updraft-native-worker.json', { trusted = trustedFile, read = readFileSync } = {}) {
+  trusted(file);
+  const c = JSON.parse(read(file, 'utf8'));
+  const uids = [c.workerUid, c.claudeUid, ...(c.codexUid === undefined ? [] : [c.codexUid])];
+  if (uids.some((uid) => !Number.isInteger(uid) || uid < 1000)) throw new Error('the sign-in port guard has no worker identities to drop');
+  return uids;
+}
+
 /** Installs and checks the guard (the sign-in ports and the hook port). Throws, failing the boot, if it is not in place. */
-export async function installLoginPortGuard({ load = () => import('/opt/updraft/runner/isolation.mjs'), nft = nftPath() } = {}) {
+export async function installLoginPortGuard({ load = () => import('/opt/updraft/runner/isolation.mjs'), nft = nftPath(), uids = guardUids() } = {}) {
   const { createNftFilter } = await load();
-  const filter = createNftFilter({ endpoints: [], hookPort: HOOK_PORT, localPorts: PORTS, table: LOGIN_PORT_TABLE, nft });
+  const filter = createNftFilter({ endpoints: [], hookPort: HOOK_PORT, localPorts: PORTS, uids, table: LOGIN_PORT_TABLE, nft });
   const installed = filter.install();
   if (!installed.ok) throw new Error(`the sign-in port guard could not be installed: ${installed.problem}`);
   const checked = filter.check();

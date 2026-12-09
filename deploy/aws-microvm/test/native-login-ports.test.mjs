@@ -4,34 +4,38 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createNftFilter } from '../image/runner/isolation.mjs';
-import { LOGIN_PORT_TABLE, nftPath, assertLoginPortsGuarded, connects, connectsAs, installLoginPortGuard, localAddresses, workerIdentities } from '../native-worker/login-ports.mjs';
+import { LOGIN_PORT_TABLE, nftPath, assertLoginPortsGuarded, connects, connectsAs, guardUids, installLoginPortGuard, localAddresses, workerIdentities } from '../native-worker/login-ports.mjs';
 
 const config = { workerUid: 990, workerGid: 990, claudeUid: 991, claudeGid: 991, codexUid: 992, codexGid: 992 };
 const identities = workerIdentities(config);
 
 describe('sign-in port guard, from boot', () => {
-  it('installs its own table dropping non-root loopback traffic to both sign-in ports, and checks it', async () => {
+  const uids = [990, 991, 992];
+
+  it("installs its own table dropping the worker identities' loopback traffic to both sign-in ports, and checks it", async () => {
     const created = [];
     const filter = { install: vi.fn(() => ({ ok: true })), check: vi.fn(() => ({ ok: true, problems: [] })), describe: () => ({ table: LOGIN_PORT_TABLE }) };
-    await installLoginPortGuard({ load: async () => ({ createNftFilter: (o) => { created.push(o); return filter; } }), nft: '/usr/sbin/nft' });
-    expect(created).toEqual([{ endpoints: [], hookPort: 9000, localPorts: [8081, 8082], table: 'updraft_login_ports', nft: '/usr/sbin/nft' }]);
+    await installLoginPortGuard({ load: async () => ({ createNftFilter: (o) => { created.push(o); return filter; } }), nft: '/usr/sbin/nft', uids });
+    expect(created).toEqual([{ endpoints: [], hookPort: 9000, localPorts: [8081, 8082], uids, table: 'updraft_login_ports', nft: '/usr/sbin/nft' }]);
     expect(filter.install).toHaveBeenCalledOnce();
     expect(filter.check).toHaveBeenCalledOnce();
   });
 
-  it('builds rules that drop every uid but root on loopback for 8081, 8082 and the hook port, and nothing else', async () => {
+  it("builds rules that drop the job's and each CLI's uid on loopback for 8081, 8082 and the hook port, and nothing else", async () => {
     let script = '';
     const spawnSync = vi.fn((_nft, args) => {
       if (args[0] === '-f') script += fs.readFileSync(args[1], 'utf8');
       return { status: 0, stdout: '', stderr: '' };
     });
     const created = [];
-    await expect(installLoginPortGuard({ load: async () => ({ createNftFilter: (o) => { created.push(o); return createNftFilter({ ...o, spawnSync }); } }) }))
+    await expect(installLoginPortGuard({ load: async () => ({ createNftFilter: (o) => { created.push(o); return createNftFilter({ ...o, spawnSync }); } }), uids: [992, 990, 991] }))
       .rejects.toThrow('is not in place');
     expect(script).toContain('table ip updraft_login_ports');
-    expect(script).toContain('meta skuid != 0 oifname "lo" tcp dport 8081 counter drop');
-    expect(script).toContain('meta skuid != 0 oifname "lo" tcp dport 8082 counter drop');
-    expect(script).toContain('meta skuid != 0 oifname "lo" tcp dport 9000 counter drop');
+    expect(script).toContain('meta skuid { 990, 991, 992 } oifname "lo" tcp dport 8081 counter drop');
+    expect(script).toContain('meta skuid { 990, 991, 992 } oifname "lo" tcp dport 8082 counter drop');
+    expect(script).toContain('meta skuid { 990, 991, 992 } oifname "lo" tcp dport 9000 counter drop');
+    // Not every uid but root: the gateway's forwarder, a non-root user, must still reach them.
+    expect(script).not.toContain('skuid != 0');
     expect(script).not.toMatch(/daddr/);
     // A separate table: the per-job filter's install and removal never touch it.
     expect(script).not.toContain('updraft_isolation');
@@ -39,10 +43,25 @@ describe('sign-in port guard, from boot', () => {
 
   it('fails the boot when the guard cannot be installed or is not in place', async () => {
     const load = (filter) => async () => ({ createNftFilter: () => filter });
-    await expect(installLoginPortGuard({ load: load({ install: () => ({ ok: false, problem: 'no CAP_NET_ADMIN' }), check: vi.fn() }) }))
+    await expect(installLoginPortGuard({ load: load({ install: () => ({ ok: false, problem: 'no CAP_NET_ADMIN' }), check: vi.fn() }), uids }))
       .rejects.toThrow('could not be installed: no CAP_NET_ADMIN');
-    await expect(installLoginPortGuard({ load: load({ install: () => ({ ok: true }), check: () => ({ ok: false, problems: ['no rule drops non-root traffic to local port 8082'] }) }) }))
+    await expect(installLoginPortGuard({ load: load({ install: () => ({ ok: true }), check: () => ({ ok: false, problems: ['no rule drops non-root traffic to local port 8082'] }) }), uids }))
       .rejects.toThrow('not in place: no rule drops non-root traffic to local port 8082');
+  });
+});
+
+describe("the guard's identities", () => {
+  const at = (c) => guardUids('/etc/w.json', { trusted: () => {}, read: () => JSON.stringify(c) });
+  it("are the job's, Claude's and, where installed, Codex's uids, from the trusted worker config", () => {
+    expect(at({ workerUid: 1000, claudeUid: 1001, codexUid: 1002 })).toEqual([1000, 1001, 1002]);
+    expect(at({ workerUid: 1000, claudeUid: 1001 })).toEqual([1000, 1001]);
+    const untrusted = () => { throw new Error('worker installation must be root-owned'); };
+    expect(() => guardUids('/etc/w.json', { trusted: untrusted, read: () => '{}' })).toThrow('root-owned');
+  });
+  it('fail the boot without a usable identity: never a guard that drops nobody, or root', () => {
+    for (const c of [{ claudeUid: 1001 }, { workerUid: 0, claudeUid: 1001 }, { workerUid: 1000, claudeUid: '1001' }, { workerUid: 1000, claudeUid: 1001, codexUid: 5 }]) {
+      expect(() => at(c)).toThrow('no worker identities');
+    }
   });
 });
 
