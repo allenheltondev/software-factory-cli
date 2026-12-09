@@ -14,7 +14,20 @@ const image = {
 const endpoint = 'microvm.example.on.aws';
 const microvmIdentifier = 'microvm-smoke';
 
-function fixture(message: object, lifecycleStatus = 403, refusals = 0) {
+const JOB_FILTER = '{"workerStartup":"job-filter","uids":[1000,1001,1002],"endpoints":2}';
+const LIFECYCLE = '{"workerStartup":"lifecycle","route":"/terminate"}';
+
+/** A CloudWatch Logs client whose stream holds `lines`, read whole on every call. */
+function logsOf(lines: string[]) {
+  const send = vi.fn((command: unknown) => {
+    if (!(command instanceof GetLogEventsCommand)) throw new Error('unexpected logs command');
+    if (command.input.nextToken) return { events: [], nextForwardToken: command.input.nextToken };
+    return { events: lines.map((message) => ({ message })), nextForwardToken: 'end' };
+  });
+  return { client: { send } as unknown as CloudWatchLogsClient, send };
+}
+
+function fixture(message: object, lifecycleStatus = 403, refusals = 0, records = [JOB_FILTER, LIFECYCLE]) {
   const send = vi.fn((command: unknown) => {
     if (command instanceof RunMicrovmCommand) return { microvmId: microvmIdentifier };
     if (command instanceof GetMicrovmCommand) return { state: 'RUNNING', endpoint };
@@ -41,7 +54,8 @@ function fixture(message: object, lifecycleStatus = 403, refusals = 0) {
   vi.stubGlobal('WebSocket', Socket);
   const waits: number[] = [];
   const wait = async (ms: number) => { waits.push(ms); };
-  return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'claude', { wait }), send, onConnect, waits };
+  const logs = logsOf(records);
+  return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'claude', { wait, logs: logs.client }), send, onConnect, waits };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -77,6 +91,28 @@ describe('the Claude image release smoke test', () => {
     const { run, send } = fixture({ status: 'failed' });
     await expect(run()).rejects.toThrow('the worker did not return an official Claude sign-in link');
     expect(send.mock.lastCall?.[0]).toBeInstanceOf(TerminateMicrovmCommand);
+  });
+
+  it('asks the worker to install the job filter before its sign-in listener', async () => {
+    const { run, send } = fixture({ url: 'https://claude.ai/oauth/authorize' });
+    await run();
+    const payload = JSON.parse((send.mock.calls[0]![0] as RunMicrovmCommand).input.runHookPayload!);
+    expect(payload).toMatchObject({ storage: 'ephemeral', smoke: 'job-filter' });
+    // Stopped once, before its log is read for the terminate hook's record.
+    expect(send.mock.calls.filter(([c]) => c instanceof TerminateMicrovmCommand)).toHaveLength(1);
+  });
+
+  it('refuses activation when the worker never records installing the job filter', async () => {
+    const { run, send, waits } = fixture({ url: 'https://claude.ai/oauth/authorize' }, 403, 0, [LIFECYCLE]);
+    await expect(run()).rejects.toThrow('the worker did not record installing the job filter');
+    expect(waits.length).toBeGreaterThan(10);
+    expect(send.mock.lastCall?.[0]).toBeInstanceOf(TerminateMicrovmCommand);
+  });
+
+  it('refuses activation when no lifecycle call reaches the worker after the job filter', async () => {
+    // A lifecycle record from before the filter proves nothing about the filter.
+    const { run } = fixture({ url: 'https://claude.ai/oauth/authorize' }, 403, 0, [LIFECYCLE, JOB_FILTER]);
+    await expect(run()).rejects.toThrow('no lifecycle call reached the worker after its job filter was installed');
   });
 
   it('refuses activation if the browser grant reaches the lifecycle port', async () => {
@@ -137,6 +173,12 @@ describe('the Codex session smoke test (#125)', () => {
     const { run, send } = fixture({ url: 'https://claude.ai/oauth/authorize' });
     await run();
     expect(JSON.parse((send.mock.calls[0]![0] as RunMicrovmCommand).input.runHookPayload!).cloud).not.toHaveProperty('provider');
+  });
+
+  it('sends the job-filter smoke flag only on the Claude smoke', async () => {
+    const { run, send } = codexFixture({ '/codex-login': true });
+    await run();
+    expect(JSON.parse((send.mock.calls[0]![0] as RunMicrovmCommand).input.runHookPayload!)).not.toHaveProperty('smoke');
   });
 });
 
@@ -207,6 +249,10 @@ describe("the smoke test names the worker's startup failure", () => {
     expect(startupRecord('2026 {"workerStartup":"failed","phase":"x","reason":"a <b> https://claude.ai/oauth?c=1"}')).toEqual({ state: 'failed', phase: 'x', reason: 'a b [link]' });
     expect(startupRecord('{"workerStartup":"phase","phase":"sign-in-port-check","reason":"ignored"}')).toEqual({ state: 'phase', phase: 'sign-in-port-check' });
     expect(startupRecord('{"workerStartup":"ready"}')).toEqual({ state: 'ready' });
+    expect(startupRecord(JOB_FILTER)).toEqual({ state: 'job-filter', uids: [1000, 1001, 1002] });
+    expect(startupRecord('{"workerStartup":"job-filter","uids":[0]}')).toBeUndefined();
+    expect(startupRecord(LIFECYCLE)).toEqual({ state: 'lifecycle', route: '/terminate' });
+    expect(startupRecord('{"workerStartup":"lifecycle","route":"https://x"}')).toBeUndefined();
     expect(startupRecord('{"url":"https://claude.ai/oauth/authorize"}')).toBeUndefined();
     expect(startupRecord('{"workerStartup":"failed","phase":"Not A Phase!"}')).toBeUndefined();
   });

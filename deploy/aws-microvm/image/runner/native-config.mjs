@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { parse, stringify } from 'yaml';
+import { createNftFilter, credentialEndpoints } from './isolation.mjs';
 
 export const NATIVE_RUNTIME = '/opt/updraft/bin/updraft-native-worker';
 export const NATIVE_IMAGE = 'native-claude-worker';
@@ -8,6 +9,17 @@ export const NATIVE_GROUP = 'native-claude-worker';
 /** The native worker's sign-in listeners (browser-login.mjs LOGIN_PORTS): Claude's, Codex's. */
 export const NATIVE_LOGIN_PORTS = [8081, 8082];
 const PROVIDERS = ['claude', 'codex'];
+
+/**
+ * The packet filter a native worker's isolated job installs (run-job.mjs), from that job's
+ * environment: every uid but root kept from the credential endpoints, and the worker's own
+ * identities (`uids`) from the hook port and both sign-in ports. The release smoke installs this
+ * same filter on its signed-out worker (hooks.mjs), so the gateway is checked through it.
+ */
+export function nativeJobFilter({ env, hookPort, uids, ...options }) {
+  const endpoints = credentialEndpoints(env);
+  return { endpoints, filter: createNftFilter({ endpoints, hookPort, localPorts: NATIVE_LOGIN_PORTS, uids, ...options }) };
+}
 
 /**
  * The native worker's own identities, from its root dispatcher's `UPDRAFT_NATIVE_GUARD_UIDS`

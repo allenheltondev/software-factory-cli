@@ -4,7 +4,7 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createNftFilter, filterRuleset } from '../image/runner/isolation.mjs';
-import { NATIVE_LOGIN_PORTS, nativeGuardUids } from '../image/runner/native-config.mjs';
+import { NATIVE_LOGIN_PORTS, nativeGuardUids, nativeJobFilter } from '../image/runner/native-config.mjs';
 import { runnerEnvironment } from '../native-worker/cloud.mjs';
 import { LOGIN_PORT_TABLE, nftPath, assertLoginPortsGuarded, connects, connectsAs, guardUids, installLoginPortGuard, localAddresses, workerIdentities } from '../native-worker/login-ports.mjs';
 
@@ -220,5 +220,9 @@ describe("a native job's identities, from its root dispatcher", () => {
       expect(() => nativeGuardUids(text, 1000), String(text)).toThrow('did not name its own identities');
     }
     expect(() => nativeGuardUids('1001,1002', 1000)).toThrow('leave out the job user (uid 1000)');
+  });
+  it("build one filter for the job runner and the release smoke: the sign-in ports and hook port, for those identities", () => {
+    const { filter } = nativeJobFilter({ env: {}, hookPort: 9000, uids: [1002, 1000, 1001], nft: '/usr/sbin/nft' });
+    expect(filter.describe()).toMatchObject({ hookPort: 9000, localPorts: [...NATIVE_LOGIN_PORTS], uids: [1000, 1001, 1002] });
   });
 });

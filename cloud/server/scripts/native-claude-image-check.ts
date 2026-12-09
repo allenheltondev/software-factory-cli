@@ -55,6 +55,9 @@ export async function checkNativeClaudeImage(
     ingressNetworkConnectors: [connectors + 'HTTP_INGRESS'], egressNetworkConnectors: [connectors + 'INTERNET_EGRESS'],
     runHookPayload: JSON.stringify({
       storage: 'ephemeral',
+      // The Claude smoke also installs a native job's packet filter on the worker, before its
+      // sign-in listener (hooks.mjs), so sign-in and the lifecycle calls are checked through it.
+      ...(provider === 'claude' ? { smoke: 'job-filter' } : {}),
       cloud: {
         region: image.region, brokerFunctionName: image.brokerFunctionName,
         workerId: 'signed-out-smoke', workerVersion: 'smoke', imageVersion: image.version,
@@ -66,6 +69,12 @@ export async function checkNativeClaudeImage(
   if (!vm.microvmId) throw new Error('AWS returned no smoke worker ID');
   const id = vm.microvmId;
   const signal = AbortSignal.timeout(180_000);
+  let terminated = false;
+  const terminate = async () => {
+    if (terminated) return;
+    terminated = true;
+    await client.send(new TerminateMicrovmCommand({ microvmIdentifier: id }), { abortSignal: AbortSignal.timeout(15000) });
+  };
   try {
     console.log(`==> checking signed-out worker ${id} (logs: ${image.logGroup})`);
     let address: string | undefined;
@@ -119,12 +128,58 @@ export async function checkNativeClaudeImage(
       // Opening the route does nothing behind it: the socket closes before any message.
       if (!await listening(token, '/claude-login', port)) throw new Error('the browser WebSocket failed to connect');
       await verifyLoginPrompt(endpoint, token);
+      // Sign-in passed with the job filter installed. Now that it was, and that Lambda's
+      // lifecycle calls still reach the hook port through it: stopping the worker sends its
+      // terminate hook, which the worker logs (hooks.mjs).
+      if (!logs) throw new Error('the job filter check needs the worker log (no CloudWatch Logs client)');
+      await terminate();
+      await jobFilterReached(logs, image.logGroup, logStream, wait);
     }
   } catch (error) {
     const startup = logs ? await startupFailure(logs, image.logGroup, logStream, wait) : '';
     throw new Error(`${label} sign-in smoke failed for version ${image.version} (worker ${id}, logs ${image.logGroup} stream ${logStream}): ${error instanceof Error ? error.message : 'unknown error'}${startup}`, { cause: error });
   } finally {
-    await client.send(new TerminateMicrovmCommand({ microvmIdentifier: id }), { abortSignal: AbortSignal.timeout(15000) });
+    await terminate();
+  }
+}
+
+/** How long to wait for the worker's job-filter and lifecycle records after sign-in passed. */
+export const LIFECYCLE_WAIT_MS = 90_000;
+
+/**
+ * Reads the worker's log until it shows the job filter installed (with the worker's identities)
+ * and a lifecycle call that reached the hook port after the boot, so after that filter. Throws,
+ * naming what is missing, after `ms`.
+ */
+export async function jobFilterReached(logs: CloudWatchLogsClient, logGroupName: string, logStreamName: string, wait: (ms: number) => Promise<unknown>, ms = LIFECYCLE_WAIT_MS): Promise<{ uids: number[]; route: string }> {
+  let filter: { uids: number[] } | undefined;
+  let route: string | undefined;
+  for (let waited = 0; ; waited += LISTENER_POLL_MS) {
+    // Each poll reads the stream from its head, so order within the stream decides.
+    filter = undefined;
+    route = undefined;
+    let nextToken: string | undefined;
+    try {
+      for (;;) {
+        const page = await logs.send(new GetLogEventsCommand({ logGroupName, logStreamName, startFromHead: true, nextToken }));
+        for (const event of page.events ?? []) {
+          const found = startupRecord(event.message ?? '');
+          if (found?.state === 'job-filter') filter = found;
+          else if (found?.state === 'lifecycle' && filter) route = found.route;
+        }
+        if (!page.nextForwardToken || page.nextForwardToken === nextToken || !page.events?.length) break;
+        nextToken = page.nextForwardToken;
+      }
+    } catch (error) {
+      if (!(error instanceof LogsResourceNotFound)) throw error;
+    }
+    if (filter && route) return { uids: filter.uids, route };
+    if (waited + LISTENER_POLL_MS > ms) {
+      throw new Error(filter
+        ? 'no lifecycle call reached the worker after its job filter was installed'
+        : 'the worker did not record installing the job filter');
+    }
+    await wait(LISTENER_POLL_MS);
   }
 }
 
@@ -149,7 +204,7 @@ export async function startupFailure(logs: CloudWatchLogsClient, logGroupName: s
           if (found?.state === 'failed') return `; the worker's startup failed in phase ${found.phase}${found.reason ? `: ${found.reason}` : ' (no reason given)'}`;
           if (found?.state === 'ready') ready = true;
           else if (found?.state === 'guard') guard = found;
-          else if (found) last = found.phase;
+          else if (found?.state === 'phase') last = found.phase;
         }
         if (!page.nextForwardToken || page.nextForwardToken === nextToken || !page.events?.length) break;
         nextToken = page.nextForwardToken;
@@ -178,13 +233,23 @@ export function describeGuard(g: GuardRecord): string {
  * One startup record (hooks.mjs): `failed` with its phase and a plain-words reason, a `phase` the
  * boot entered, or `ready`. Phase names are plain words only.
  */
-export function startupRecord(line: string): { state: 'failed' | 'phase'; phase: string; reason?: string } | { state: 'ready' } | GuardRecord | undefined {
+export function startupRecord(line: string):
+  | { state: 'failed' | 'phase'; phase: string; reason?: string } | { state: 'ready' } | GuardRecord
+  | { state: 'job-filter'; uids: number[] } | { state: 'lifecycle'; route: string } | undefined {
   const at = line.indexOf('{"workerStartup":');
   if (at < 0) return undefined;
   try {
     const record = JSON.parse(line.slice(at).trim()) as { workerStartup?: unknown; phase?: unknown; reason?: unknown };
     if (record.workerStartup === 'ready') return { state: 'ready' };
     if (record.workerStartup === 'guard') return guardRecord(record as { drops?: unknown; processes?: unknown });
+    if (record.workerStartup === 'job-filter') {
+      const uids = (record as { uids?: unknown }).uids;
+      return Array.isArray(uids) && uids.length && uids.every((u) => Number.isInteger(u) && u >= 1000) ? { state: 'job-filter', uids: uids as number[] } : undefined;
+    }
+    if (record.workerStartup === 'lifecycle') {
+      const route = (record as { route?: unknown }).route;
+      return typeof route === 'string' && /^\/[\w/-]{1,80}$/.test(route) ? { state: 'lifecycle', route } : undefined;
+    }
     if (record.workerStartup !== 'failed' && record.workerStartup !== 'phase') return undefined;
     if (typeof record.phase !== 'string' || !/^[a-z-]{1,40}$/.test(record.phase)) return undefined;
     if (record.workerStartup === 'phase') return { state: 'phase', phase: record.phase };

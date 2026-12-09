@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { assignmentLogins, cloudConfig, cloudLogins, runnerEnvironment, startCloudWorker, TRANSIENT_BUDGET_MS } from '../native-worker/cloud.mjs';
 import { brokerResponse, transientInvokeError } from '../image/runner/worker-control.mjs';
-import { bootPayload, startupRecord } from '../native-worker/hooks.mjs';
+import { bootPayload, installJobFilterForSmoke, startupRecord } from '../native-worker/hooks.mjs';
 import { loginRouteFor } from '../native-worker/browser-login.mjs';
 import { nativeConfig, NATIVE_LOGIN_PORTS, NATIVE_RUNTIME, parseNativeProviders } from '../image/runner/native-config.mjs';
 import { LOGIN_PORTS } from '../native-worker/browser-login.mjs';
@@ -252,6 +252,37 @@ describe('root subscription worker Cloud loop', () => {
     await worker.done;
     expect(heartbeats).toBeGreaterThan(1);
     expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+  });
+});
+
+describe("the release smoke's job filter on a signed-out worker", () => {
+  const smoke = (extra) => JSON.stringify({ storage: 'ephemeral', smoke: 'job-filter', cloud: config, ...extra });
+  it('accepts the smoke flag only on a disposable Cloud session', () => {
+    expect(bootPayload(smoke()).smoke).toBe('job-filter');
+    expect(bootPayload(JSON.stringify({ storage: 'ephemeral', cloud: config })).smoke).toBeUndefined();
+    expect(() => bootPayload(JSON.stringify({ storage: 'ephemeral', smoke: 'job-filter' }))).toThrow();
+    expect(() => bootPayload(smoke({ smoke: 'off' }))).toThrow();
+    expect(() => bootPayload(smoke({ smoke: true }))).toThrow();
+    expect(() => bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', smoke: 'job-filter', cloud: config }))).toThrow();
+    expect(() => bootPayload(smoke({ storage: 'efs' }))).toThrow();
+  });
+  it("installs a native job's filter, with the worker's identities and the hook port, and checks it", async () => {
+    const calls = [];
+    const filter = { install: vi.fn(() => ({ ok: true })), check: vi.fn(() => ({ ok: true })) };
+    const load = async () => ({ nativeJobFilter: (options) => { calls.push(options); return { endpoints: ['169.254.170.2'], filter }; } });
+    const result = await installJobFilterForSmoke(config, { load, uids: [1000, 1001, 1002], nft: '/usr/sbin/nft', env: {} });
+    expect(result).toEqual({ uids: [1000, 1001, 1002], endpoints: ['169.254.170.2'] });
+    expect(calls[0]).toMatchObject({ hookPort: 9000, uids: [1000, 1001, 1002], nft: '/usr/sbin/nft' });
+    expect(filter.install).toHaveBeenCalledOnce();
+    expect(filter.check).toHaveBeenCalledOnce();
+  });
+  it('fails the boot when the filter cannot be installed or is not in place', async () => {
+    const loadWith = (filter) => async () => ({ nativeJobFilter: () => ({ endpoints: [], filter }) });
+    const options = { uids: [1000], nft: '/usr/sbin/nft', env: {} };
+    await expect(installJobFilterForSmoke(config, { ...options, load: loadWith({ install: () => ({ ok: false, problem: 'nft exited 1' }), check: () => ({ ok: true }) }) }))
+      .rejects.toThrow("the sign-in port guard's job filter could not be installed: nft exited 1");
+    await expect(installJobFilterForSmoke(config, { ...options, load: loadWith({ install: () => ({ ok: true }), check: () => ({ ok: false, problems: ['no rule drops uid 1000 traffic to 8081'] }) }) }))
+      .rejects.toThrow("the sign-in port guard's job filter is not in place: no rule drops uid 1000 traffic to 8081");
   });
 });
 
@@ -559,6 +590,8 @@ describe('startup records (the release smoke reads them)', () => {
   it('names the phase the boot entered, and ready, and nothing else', () => {
     expect(JSON.parse(startupRecord('sign-in-port-check'))).toEqual({ workerStartup: 'phase', phase: 'sign-in-port-check' });
     expect(JSON.parse(startupRecord('ready'))).toEqual({ workerStartup: 'ready' });
+    expect(JSON.parse(startupRecord('job-filter', { uids: [1000, 1001], endpoints: ['169.254.170.2'] }))).toEqual({ workerStartup: 'job-filter', uids: [1000, 1001], endpoints: 1 });
+    expect(JSON.parse(startupRecord('lifecycle', { route: '/aws/lambda-microvms/runtime/v1/terminate' }))).toEqual({ workerStartup: 'lifecycle', route: '/aws/lambda-microvms/runtime/v1/terminate' });
   });
 });
 

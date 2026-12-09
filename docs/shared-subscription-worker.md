@@ -112,6 +112,12 @@ one cannot see the other's files through it.
   (`UPDRAFT_NATIVE_GUARD_UIDS`; a job without them is not started), and every UID but root on the
   credential endpoints. That table outlives the job, so with "every UID but root" on these ports
   the first job would end sign-in and the lifecycle calls for the rest of the VM's life.
+  The image build's Claude smoke check tests this on a real VM: its signed-out worker
+  (`smoke: 'job-filter'` in the run hook, accepted only on a disposable Cloud session) installs
+  the per-job table with the same code the runner uses (`nativeJobFilter` in `native-config.mjs`)
+  before its sign-in listener, so the boot's proof runs with both tables in place. The smoke then
+  signs in through the gateway and stops the worker, and requires the worker's log to record the
+  terminate hook arriving after the filter. A version that fails either is never recorded.
 
 ### Threat model
 

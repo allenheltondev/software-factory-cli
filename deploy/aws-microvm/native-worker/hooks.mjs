@@ -6,15 +6,19 @@ import path from 'node:path';
 import { loadConfig } from './policy.mjs';
 import { assertEphemeralHome, startService } from './service.mjs';
 import { LOGIN_PORTS, startBrowserLogin } from './browser-login.mjs';
-import { assertLoginPortsGuarded, guardReport, installLoginPortGuard, workerIdentities } from './login-ports.mjs';
+import { assertLoginPortsGuarded, guardReport, guardUids, HOOK_PORT, installLoginPortGuard, nftPath, workerIdentities } from './login-ports.mjs';
 import { startProbe } from './probe.mjs';
-import { cloudConfig, cloudLogins, startCloudWorker } from './cloud.mjs';
+import { cloudConfig, cloudLogins, runnerEnvironment, startCloudWorker } from './cloud.mjs';
 
 export function bootPayload(text) {
   const p = JSON.parse(text);
   if (!p || typeof p !== 'object') throw new Error('invalid storage references');
   const fields = Object.keys(p).filter((key) => key !== 'cloud').sort().join(',');
-  const ephemeral = fields === 'storage' && p.storage === 'ephemeral';
+  // `smoke: 'job-filter'`: the release smoke's signed-out worker also installs a native job's
+  // packet filter before its sign-in listeners, so the smoke reaches them through it. Only on a
+  // disposable Cloud session; it only adds a filter.
+  const smoke = fields === 'smoke,storage' && p.smoke === 'job-filter' && p.cloud !== undefined;
+  const ephemeral = (fields === 'storage' || smoke) && p.storage === 'ephemeral';
   // A persistent worker: Claude's access point, and Codex's own where the image installs Codex.
   const efs = ['accessPointId,fileSystemId', 'accessPointId,codexAccessPointId,fileSystemId'].includes(fields) &&
     typeof p.fileSystemId === 'string' && /^fs-[a-f0-9]{8,40}$/.test(p.fileSystemId) &&
@@ -31,8 +35,26 @@ export function bootPayload(text) {
  * reads them to tell a worker still starting from one that is up (native-claude-image-check.ts).
  */
 export function startupRecord(phase, report) {
+  if (phase === 'job-filter') return JSON.stringify({ workerStartup: 'job-filter', uids: report.uids, endpoints: report.endpoints.length });
+  if (phase === 'lifecycle') return JSON.stringify({ workerStartup: 'lifecycle', route: report.route });
   if (phase === 'guard') return JSON.stringify({ workerStartup: 'guard', drops: report.drops, processes: report.processes });
   return JSON.stringify(phase === 'ready' ? { workerStartup: 'ready' } : { workerStartup: 'phase', phase });
+}
+
+/**
+ * The release smoke's test of a native job's packet filter (bootPayload `smoke`): installs the
+ * filter a job on this worker installs (runner/native-config.mjs nativeJobFilter, from the
+ * environment its dispatcher gives a job), and lists it back. Throws, failing the boot, if it is
+ * not in place. The boot's proof then runs with it installed.
+ */
+export async function installJobFilterForSmoke(cloudSettings, { load = () => import('/opt/updraft/runner/native-config.mjs'), uids = guardUids(), nft = nftPath(), env = process.env } = {}) {
+  const { nativeJobFilter } = await load();
+  const { endpoints, filter } = nativeJobFilter({ env: runnerEnvironment(cloudSettings, { payload: {} }, env, undefined, uids), hookPort: HOOK_PORT, uids, nft });
+  const installed = filter.install();
+  if (!installed.ok) throw new Error(`the sign-in port guard's job filter could not be installed: ${installed.problem}`);
+  const checked = filter.check();
+  if (!checked.ok) throw new Error(`the sign-in port guard's job filter is not in place: ${checked.problems.join('; ')}`);
+  return { uids, endpoints };
 }
 
 /** Seconds after the boot at which the sign-in guard's drops are logged (the smoke's window). */
@@ -50,6 +72,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   let terminating = false;
   let started = false;
   let pending = false;
+  const lifecycleSeen = new Set();
   // Privileged provider lifecycle interface. Application endpoint tokens MUST exclude
   // port 9000; use endpoint-token.mjs and its deployed gateway probe when provisioning.
   const server = http.createServer((request, response) => {
@@ -57,6 +80,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     void (async () => {
       const route = request.url;
       if (request.method !== 'POST') { response.writeHead(405).end(); return; }
+      // Once per route after the boot: the release smoke reads that Lambda's lifecycle calls still
+      // reach this port through the packet filters (route names only).
+      if (started && !lifecycleSeen.has(route) && ['/ready', '/aws/lambda-microvms/runtime/v1/ready', '/aws/lambda-microvms/runtime/v1/terminate'].includes(route)) {
+        lifecycleSeen.add(route);
+        process.stdout.write(`${startupRecord('lifecycle', { route })}\n`);
+      }
       if (['/ready', '/aws/lambda-microvms/runtime/v1/ready'].includes(route)) { response.writeHead(200).end(); return; }
       if (route === '/aws/lambda-microvms/runtime/v1/run') {
         if (started || pending) { response.writeHead(409).end(); return; }
@@ -69,7 +98,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
             if (Buffer.byteLength(body) > 16384) throw new Error('oversized lifecycle request');
           }
           const lifecycle = JSON.parse(body);
-          const { storage, fileSystemId, accessPointId, codexAccessPointId, cloud: cloudSettings } = bootPayload(lifecycle.runHookPayload);
+          const { storage, fileSystemId, accessPointId, codexAccessPointId, cloud: cloudSettings, smoke } = bootPayload(lifecycle.runHookPayload);
           const ephemeral = storage === 'ephemeral';
           // A Cloud session's sign-in listeners trust the gateway, so before any of them, or any
           // CLI process, starts: no local identity but root may reach their ports (login-ports.mjs).
@@ -98,6 +127,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
             probe = await startProbe(config);
             // One sign-in listener per login the session holds, each as its own CLI's identity.
             if (signIn.length) {
+              // The release smoke: a job's filter in place before any listener, as after a job.
+              if (smoke) {
+                phase = 'job-filter'; progress(phase);
+                process.stdout.write(`${startupRecord('job-filter', await installJobFilterForSmoke(cloudSettings))}\n`);
+              }
               phase = 'browser-login-listener'; progress(phase);
               for (const provider of signIn) logins.push(await startBrowserLogin(config, provider));
               // Proved before registration, so before any assignment: every listener refuses the
