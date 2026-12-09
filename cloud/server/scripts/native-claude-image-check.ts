@@ -6,6 +6,19 @@ import {
   type LambdaMicrovmsClient,
 } from '@aws-sdk/client-lambda-microvms';
 
+/** How long a RUNNING worker may take to start its sign-in listener. */
+export const LISTENER_WAIT_MS = 90_000;
+const LISTENER_POLL_MS = 5000;
+
+/** Polls `opens` until it answers true or `ms` have passed (counted in polls, so a fake clock works). */
+export async function untilOpen(opens: () => Promise<boolean>, ms: number, wait: (ms: number) => Promise<unknown>): Promise<boolean> {
+  for (let waited = 0; ; waited += LISTENER_POLL_MS) {
+    if (await opens()) return true;
+    if (waited + LISTENER_POLL_MS > ms) return false;
+    await wait(LISTENER_POLL_MS);
+  }
+}
+
 interface SmokeImage {
   imageArn: string;
   version: string;
@@ -29,7 +42,7 @@ export async function checkNativeClaudeImage(
   client: LambdaMicrovmsClient,
   image: SmokeImage,
   provider: 'claude' | 'codex' | 'shared' = 'claude',
-  { logs, wait = (ms: number) => pause(ms) }: { logs?: CloudWatchLogsClient; wait?: (ms: number) => Promise<unknown> } = {},
+  { logs, wait = (ms: number) => pause(ms), listenerWaitMs = LISTENER_WAIT_MS }: { logs?: CloudWatchLogsClient; wait?: (ms: number) => Promise<unknown>; listenerWaitMs?: number } = {},
 ) {
   const label = provider === 'codex' ? 'Codex' : provider === 'shared' ? 'Shared subscription' : 'Claude';
   if (!image.brokerFunctionName) throw new Error('the stack has no BrokerFunctionName output');
@@ -89,17 +102,24 @@ export async function checkNativeClaudeImage(
     });
     await hook.body?.cancel();
     if (![401, 403].includes(hook.status)) throw new Error(`browser grant did not deny the lifecycle port: HTTP ${hook.status}`);
+    // RUNNING comes before the worker has finished starting: its sign-in listener starts late in
+    // the boot (hooks.mjs), after the port guard, the storage and the service. Wait for it.
+    const listening = (t: string, path: '/codex-login' | '/claude-login', p: number) => untilOpen(() => routeOpens(endpoint, t, path, p), listenerWaitMs, wait);
     if (provider === 'codex') {
-      if (!await routeOpens(endpoint, token, '/codex-login', port)) throw new Error('the Codex worker did not serve its sign-in route');
+      if (!await listening(token, '/codex-login', port)) throw new Error('the Codex worker did not serve its sign-in route');
       if (await routeOpens(endpoint, token, '/claude-login', port)) throw new Error('the Codex worker served the Claude sign-in route');
     } else if (provider === 'shared') {
       // Both logins, each only on its own port: Claude's prompt on 8081, Codex's route on 8082.
       const codexToken = await grantFor(8082);
-      if (!await routeOpens(endpoint, codexToken, '/codex-login', 8082)) throw new Error('the shared worker did not serve the Codex sign-in route on its port');
+      if (!await listening(codexToken, '/codex-login', 8082)) throw new Error('the shared worker did not serve the Codex sign-in route on its port');
       if (await routeOpens(endpoint, codexToken, '/claude-login', 8082)) throw new Error("the shared worker served Claude's sign-in route on Codex's port");
       if (await routeOpens(endpoint, token, '/codex-login', 8081)) throw new Error("the shared worker served Codex's sign-in route on Claude's port");
       await verifyLoginPrompt(endpoint, token);
-    } else await verifyLoginPrompt(endpoint, token);
+    } else {
+      // Opening the route does nothing behind it: the socket closes before any message.
+      if (!await listening(token, '/claude-login', port)) throw new Error('the browser WebSocket failed to connect');
+      await verifyLoginPrompt(endpoint, token);
+    }
   } catch (error) {
     const startup = logs ? await startupFailure(logs, image.logGroup, logStream, wait) : '';
     throw new Error(`${label} sign-in smoke failed for version ${image.version} (worker ${id}, logs ${image.logGroup} stream ${logStream}): ${error instanceof Error ? error.message : 'unknown error'}${startup}`, { cause: error });
@@ -115,6 +135,8 @@ export async function checkNativeClaudeImage(
  * stream is read a few times. Empty when it has none (or cannot be read: the failure stands as it is).
  */
 export async function startupFailure(logs: CloudWatchLogsClient, logGroupName: string, logStreamName: string, wait: (ms: number) => Promise<unknown>, attempts = 6): Promise<string> {
+  let last: string | undefined;
+  let ready = false;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt) await wait(5000);
     let nextToken: string | undefined;
@@ -123,7 +145,9 @@ export async function startupFailure(logs: CloudWatchLogsClient, logGroupName: s
         const page = await logs.send(new GetLogEventsCommand({ logGroupName, logStreamName, startFromHead: true, nextToken }));
         for (const event of page.events ?? []) {
           const found = startupRecord(event.message ?? '');
-          if (found) return `; the worker's startup failed in phase ${found.phase}${found.reason ? `: ${found.reason}` : ' (no reason given)'}`;
+          if (found?.state === 'failed') return `; the worker's startup failed in phase ${found.phase}${found.reason ? `: ${found.reason}` : ' (no reason given)'}`;
+          if (found?.state === 'ready') ready = true;
+          else if (found) last = found.phase;
         }
         if (!page.nextForwardToken || page.nextForwardToken === nextToken || !page.events?.length) break;
         nextToken = page.nextForwardToken;
@@ -132,18 +156,26 @@ export async function startupFailure(logs: CloudWatchLogsClient, logGroupName: s
       if (!(error instanceof LogsResourceNotFound)) return `; its log stream could not be read (${error instanceof Error ? error.name : 'unknown error'})`;
     }
   }
+  if (ready) return '; the worker had finished starting (no startup failure)';
+  if (last) return `; the worker logged no startup failure and was still starting, in phase ${last}`;
   return '; the worker logged no startup failure';
 }
 
-/** One startup-failure record, with only plain words in its phase and reason. */
-export function startupRecord(line: string): { phase: string; reason?: string } | undefined {
-  const at = line.indexOf('{"workerStartup":"failed"');
+/**
+ * One startup record (hooks.mjs): `failed` with its phase and a plain-words reason, a `phase` the
+ * boot entered, or `ready`. Phase names are plain words only.
+ */
+export function startupRecord(line: string): { state: 'failed' | 'phase'; phase: string; reason?: string } | { state: 'ready' } | undefined {
+  const at = line.indexOf('{"workerStartup":');
   if (at < 0) return undefined;
   try {
     const record = JSON.parse(line.slice(at).trim()) as { workerStartup?: unknown; phase?: unknown; reason?: unknown };
-    if (record.workerStartup !== 'failed' || typeof record.phase !== 'string' || !/^[a-z-]{1,40}$/.test(record.phase)) return undefined;
+    if (record.workerStartup === 'ready') return { state: 'ready' };
+    if (record.workerStartup !== 'failed' && record.workerStartup !== 'phase') return undefined;
+    if (typeof record.phase !== 'string' || !/^[a-z-]{1,40}$/.test(record.phase)) return undefined;
+    if (record.workerStartup === 'phase') return { state: 'phase', phase: record.phase };
     const reason = typeof record.reason === 'string' ? record.reason.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '[link]').replace(/[^\w .,:;'()/[\]-]/g, '').slice(0, 300) : undefined;
-    return { phase: record.phase, ...(reason ? { reason } : {}) };
+    return { state: 'failed', phase: record.phase, ...(reason ? { reason } : {}) };
   } catch {
     return undefined;
   }

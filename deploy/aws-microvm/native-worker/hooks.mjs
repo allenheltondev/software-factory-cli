@@ -25,6 +25,19 @@ export function bootPayload(text) {
   return p;
 }
 
+/**
+ * One startup record on stdout, which the MicroVM ships to CloudWatch: the phase the boot entered,
+ * or `ready` once it answered the run hook. Phase names only, never a value; the release smoke
+ * reads them to tell a worker still starting from one that is up (native-claude-image-check.ts).
+ */
+export function startupRecord(phase) {
+  return JSON.stringify(phase === 'ready' ? { workerStartup: 'ready' } : { workerStartup: 'phase', phase });
+}
+
+function progress(phase) {
+  process.stdout.write(`${startupRecord(phase)}\n`);
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let service;
   let probe;
@@ -45,7 +58,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         if (started || pending) { response.writeHead(409).end(); return; }
         pending = true;
         try {
-          phase = 'boot-payload';
+          phase = 'boot-payload'; progress(phase);
           let body = '';
           for await (const chunk of request) {
             body += chunk;
@@ -59,11 +72,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
           // Independent of the per-job filter and agent isolation; failing to install fails the boot.
           const signIn = ephemeral && cloudSettings ? cloudLogins(cloudSettings) : [];
           if (signIn.length) {
-            phase = 'sign-in-port-guard';
+            phase = 'sign-in-port-guard'; progress(phase);
             await installLoginPortGuard();
           }
           const storageArgs = ephemeral ? ['--ephemeral'] : [fileSystemId, accessPointId, ...(codexAccessPointId ? [codexAccessPointId] : [])];
-          phase = 'credential-storage';
+          phase = 'credential-storage'; progress(phase);
           await new Promise((resolve, reject) => execFile('/bin/sh', ['/opt/updraft/native-worker/mount-home.sh', ...storageArgs],
             { timeout: 45000, maxBuffer: 65536 }, (error, _stdout, stderr) => {
               if (error && ephemeral) {
@@ -72,25 +85,25 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
               }
               if (error) reject(error); else resolve();
             }));
-          phase = 'worker-config';
+          phase = 'worker-config'; progress(phase);
           const config = loadConfig('/etc/updraft-native-worker.json');
-          phase = 'repository-isolation';
+          phase = 'repository-isolation'; progress(phase);
           service = await startService(config, undefined, ephemeral ? assertEphemeralHome : undefined);
           try {
-            phase = 'health-listener';
+            phase = 'health-listener'; progress(phase);
             probe = await startProbe(config);
             // One sign-in listener per login the session holds, each as its own CLI's identity.
             if (signIn.length) {
-              phase = 'browser-login-listener';
+              phase = 'browser-login-listener'; progress(phase);
               for (const provider of signIn) logins.push(await startBrowserLogin(config, provider));
               // Proved before registration, so before any assignment: every listener refuses the
               // job's and each CLI's identity, in both directions.
-              phase = 'sign-in-port-check';
+              phase = 'sign-in-port-check'; progress(phase);
               await assertLoginPortsGuarded(signIn.map((provider) => LOGIN_PORTS[provider]), workerIdentities(config));
             }
           } catch (error) { for (const login of logins) login.kill(); await probe?.close(); await service.close(); throw error; }
           if (cloudSettings) {
-            phase = 'cloud-registration';
+            phase = 'cloud-registration'; progress(phase);
             try { cloud = await startCloudWorker(cloudSettings, lifecycle.microvmId, service); }
             catch (error) { for (const login of logins) login.kill(); await probe.close(); await service.close(); throw error; }
           }
@@ -105,6 +118,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
             }
           });
           started = true;
+          progress('ready');
           response.writeHead(200).end();
         } finally { pending = false; }
         return;

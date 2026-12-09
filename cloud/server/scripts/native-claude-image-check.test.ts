@@ -14,7 +14,7 @@ const image = {
 const endpoint = 'microvm.example.on.aws';
 const microvmIdentifier = 'microvm-smoke';
 
-function fixture(message: object, lifecycleStatus = 403) {
+function fixture(message: object, lifecycleStatus = 403, refusals = 0) {
   const send = vi.fn((command: unknown) => {
     if (command instanceof RunMicrovmCommand) return { microvmId: microvmIdentifier };
     if (command instanceof GetMicrovmCommand) return { state: 'RUNNING', endpoint };
@@ -27,13 +27,21 @@ function fixture(message: object, lifecycleStatus = 403) {
     constructor(url: URL, options: unknown) {
       super();
       onConnect(url.href, options);
-      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) })));
+      // The listener refuses the first `refusals` connections: it is not up yet.
+      const refused = onConnect.mock.calls.length <= refusals;
+      queueMicrotask(() => {
+        if (refused) { this.dispatchEvent(new Event('error')); return; }
+        this.dispatchEvent(new Event('open'));
+        this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+      });
     }
     close() {}
   }
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: lifecycleStatus })));
   vi.stubGlobal('WebSocket', Socket);
-  return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image), send, onConnect };
+  const waits: number[] = [];
+  const wait = async (ms: number) => { waits.push(ms); };
+  return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'claude', { wait }), send, onConnect, waits };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -47,6 +55,21 @@ describe('the Claude image release smoke test', () => {
       protocols: ['lambda-microvms', 'lambda-microvms.authentication.smoke-token', 'lambda-microvms.port.8081'],
       headers: { Origin: 'null' },
     });
+    expect(send.mock.lastCall?.[0]).toBeInstanceOf(TerminateMicrovmCommand);
+  });
+
+  it('waits for a RUNNING worker whose sign-in listener is not up yet, then checks it', async () => {
+    const { run, onConnect, waits } = fixture({ url: 'https://claude.ai/oauth/authorize' }, 403, 3);
+    await run();
+    // Three refused while it started, one that opened, then the sign-in check itself.
+    expect(onConnect).toHaveBeenCalledTimes(5);
+    expect(waits).toEqual([5000, 5000, 5000]);
+  });
+
+  it('gives up on a listener that never comes up, after the wait', async () => {
+    const { run, onConnect, send } = fixture({ url: 'https://claude.ai/oauth/authorize' }, 403, 1000);
+    await expect(run()).rejects.toThrow('the browser WebSocket failed to connect');
+    expect(onConnect).toHaveBeenCalledTimes(19);
     expect(send.mock.lastCall?.[0]).toBeInstanceOf(TerminateMicrovmCommand);
   });
 
@@ -89,7 +112,7 @@ describe('the Codex session smoke test (#125)', () => {
     }
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 403 })));
     vi.stubGlobal('WebSocket', Socket);
-    return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'codex'), send, opened, closed, ports };
+    return { run: () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'codex', { wait: async () => {} }), send, opened, closed, ports };
   }
 
   it('starts the image as a Codex session and checks it serves only /codex-login', async () => {
@@ -155,14 +178,23 @@ describe("the smoke test names the worker's startup failure", () => {
     expect(send.mock.lastCall?.[0]).toBeInstanceOf(TerminateMicrovmCommand);
   });
 
+  it('names the phase a worker was still starting in, or says it had finished', async () => {
+    const phase = (p: string) => `{"workerStartup":"phase","phase":"${p}"}`;
+    const starting = [phase('credential-storage'), phase('sign-in-port-check')];
+    await expect(failing(Array(6).fill(starting)).run()).rejects.toThrow(/; the worker logged no startup failure and was still starting, in phase sign-in-port-check$/);
+    await expect(failing(Array(6).fill([...starting, '{"workerStartup":"ready"}'])).run()).rejects.toThrow(/; the worker had finished starting \(no startup failure\)$/);
+  });
+
   it('says so when the stream has no startup failure', async () => {
     const { run } = failing([['booting'], [], [], [], [], []]);
     await expect(run()).rejects.toThrow(/; the worker logged no startup failure$/);
   });
 
   it('takes only the phase and a plain reason from a record, never another line', () => {
-    expect(startupRecord('{"workerStartup":"failed","phase":"credential-storage"}')).toEqual({ phase: 'credential-storage' });
-    expect(startupRecord('2026 {"workerStartup":"failed","phase":"x","reason":"a <b> https://claude.ai/oauth?c=1"}')).toEqual({ phase: 'x', reason: 'a b [link]' });
+    expect(startupRecord('{"workerStartup":"failed","phase":"credential-storage"}')).toEqual({ state: 'failed', phase: 'credential-storage' });
+    expect(startupRecord('2026 {"workerStartup":"failed","phase":"x","reason":"a <b> https://claude.ai/oauth?c=1"}')).toEqual({ state: 'failed', phase: 'x', reason: 'a b [link]' });
+    expect(startupRecord('{"workerStartup":"phase","phase":"sign-in-port-check","reason":"ignored"}')).toEqual({ state: 'phase', phase: 'sign-in-port-check' });
+    expect(startupRecord('{"workerStartup":"ready"}')).toEqual({ state: 'ready' });
     expect(startupRecord('{"url":"https://claude.ai/oauth/authorize"}')).toBeUndefined();
     expect(startupRecord('{"workerStartup":"failed","phase":"Not A Phase!"}')).toBeUndefined();
   });

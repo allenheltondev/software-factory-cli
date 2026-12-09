@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { assignmentLogins, cloudConfig, cloudLogins, runnerEnvironment, startCloudWorker, TRANSIENT_BUDGET_MS } from '../native-worker/cloud.mjs';
 import { brokerResponse, transientInvokeError } from '../image/runner/worker-control.mjs';
-import { bootPayload } from '../native-worker/hooks.mjs';
+import { bootPayload, startupRecord } from '../native-worker/hooks.mjs';
 import { loginRouteFor } from '../native-worker/browser-login.mjs';
 import { nativeConfig, NATIVE_LOGIN_PORTS, NATIVE_RUNTIME, parseNativeProviders } from '../image/runner/native-config.mjs';
 import { LOGIN_PORTS } from '../native-worker/browser-login.mjs';
@@ -536,5 +536,12 @@ describe('broker invocation classification', () => {
     // A plain refusal of a poll stays final.
     const refusedPoll = (() => { try { brokerResponse({ Payload: Buffer.from(JSON.stringify({ ok: false })) }, 'poll'); } catch (e) { return e; } })();
     expect(refusedPoll.transient).toBeUndefined();
+  });
+});
+
+describe('startup records (the release smoke reads them)', () => {
+  it('names the phase the boot entered, and ready, and nothing else', () => {
+    expect(JSON.parse(startupRecord('sign-in-port-check'))).toEqual({ workerStartup: 'phase', phase: 'sign-in-port-check' });
+    expect(JSON.parse(startupRecord('ready'))).toEqual({ workerStartup: 'ready' });
   });
 });
