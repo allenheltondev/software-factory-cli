@@ -3,7 +3,8 @@ import {
   type LambdaMicrovmsClient,
 } from '@aws-sdk/client-lambda-microvms';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { checkNativeClaudeImage } from './native-claude-image-check.js';
+import { GetLogEventsCommand, ResourceNotFoundException, type CloudWatchLogsClient } from '@aws-sdk/client-cloudwatch-logs';
+import { checkNativeClaudeImage, startupRecord } from './native-claude-image-check.js';
 
 const image = {
   imageArn: 'arn:aws:lambda:us-east-1:123456789012:microvm-image:updraft-native-claude',
@@ -113,5 +114,56 @@ describe('the Codex session smoke test (#125)', () => {
     const { run, send } = fixture({ url: 'https://claude.ai/oauth/authorize' });
     await run();
     expect(JSON.parse((send.mock.calls[0]![0] as RunMicrovmCommand).input.runHookPayload!).cloud).not.toHaveProperty('provider');
+  });
+});
+
+describe("the smoke test names the worker's startup failure", () => {
+  const failing = (lines: string[][]) => {
+    const send = vi.fn((command: unknown) => {
+      if (command instanceof RunMicrovmCommand) return { microvmId: microvmIdentifier };
+      if (command instanceof GetMicrovmCommand) return { state: 'RUNNING', endpoint };
+      if (command instanceof CreateMicrovmAuthTokenCommand) return { authToken: { 'X-aws-proxy-auth': 'smoke-token' } };
+      if (command instanceof TerminateMicrovmCommand) return {};
+      throw new Error('unexpected MicroVM command');
+    });
+    class Socket extends EventTarget {
+      constructor() {
+        super();
+        queueMicrotask(() => this.dispatchEvent(new Event('error')));
+      }
+      close() {}
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 403 })));
+    vi.stubGlobal('WebSocket', Socket);
+    let read = 0;
+    const logs = vi.fn((command: unknown) => {
+      if (!(command instanceof GetLogEventsCommand)) throw new Error('unexpected logs command');
+      const page = lines[read++];
+      if (!page) throw new ResourceNotFoundException({ message: 'no stream', $metadata: {} });
+      return { events: page.map((message) => ({ message })), nextForwardToken: `t${read}` };
+    });
+    const run = () => checkNativeClaudeImage({ send } as unknown as LambdaMicrovmsClient, image, 'claude', { logs: { send: logs } as unknown as CloudWatchLogsClient, wait: async () => {} });
+    return { run, send, logs };
+  };
+
+  it('reads its own log stream and adds the phase and reason to the failure', async () => {
+    const { run, send, logs } = failing([[], ['{"workerStartup":"failed","phase":"sign-in-port-check","reason":"the sign-in port guard does not hold: x"}']]);
+    await expect(run()).rejects.toThrow(/the browser WebSocket failed to connect; the worker's startup failed in phase sign-in-port-check: the sign-in port guard does not hold: x$/);
+    const stream = (send.mock.calls[0]![0] as RunMicrovmCommand).input.logging!.cloudWatch!.logStream!;
+    expect(stream).toMatch(/^sign-in-smoke\/claude\/6\.0\//);
+    expect(logs.mock.calls[0]![0]).toMatchObject({ input: { logGroupName: 'worker-logs', logStreamName: stream } });
+    expect(send.mock.lastCall?.[0]).toBeInstanceOf(TerminateMicrovmCommand);
+  });
+
+  it('says so when the stream has no startup failure', async () => {
+    const { run } = failing([['booting'], [], [], [], [], []]);
+    await expect(run()).rejects.toThrow(/; the worker logged no startup failure$/);
+  });
+
+  it('takes only the phase and a plain reason from a record, never another line', () => {
+    expect(startupRecord('{"workerStartup":"failed","phase":"credential-storage"}')).toEqual({ phase: 'credential-storage' });
+    expect(startupRecord('2026 {"workerStartup":"failed","phase":"x","reason":"a <b> https://claude.ai/oauth?c=1"}')).toEqual({ phase: 'x', reason: 'a b [link]' });
+    expect(startupRecord('{"url":"https://claude.ai/oauth/authorize"}')).toBeUndefined();
+    expect(startupRecord('{"workerStartup":"failed","phase":"Not A Phase!"}')).toBeUndefined();
   });
 });
