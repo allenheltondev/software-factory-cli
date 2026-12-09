@@ -253,7 +253,12 @@ export function startupRecord(line: string):
     if (record.workerStartup !== 'failed' && record.workerStartup !== 'phase') return undefined;
     if (typeof record.phase !== 'string' || !/^[a-z-]{1,40}$/.test(record.phase)) return undefined;
     if (record.workerStartup === 'phase') return { state: 'phase', phase: record.phase };
-    const reason = typeof record.reason === 'string' ? record.reason.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '[link]').replace(/[^\w .,:;'()/[\]-]/g, '').slice(0, 300) : undefined;
+    const said = typeof record.reason === 'string' ? record.reason.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S*/gi, '[link]').replace(/[^\w .,:;'()/[\]-]/g, '').slice(0, 300) : undefined;
+    // Without a plain reason, the error's kind (hooks.mjs failureKind): bare identifiers only.
+    const ident = (value: unknown) => (typeof value === 'string' && /^[A-Za-z_]\w{0,60}$/.test(value) ? value : undefined);
+    const kind = ident((record as { error?: unknown }).error);
+    const code = ident((record as { code?: unknown }).code);
+    const reason = said || (kind ? `an unnamed error (${kind}${code ? `, ${code}` : ''})` : undefined);
     return { state: 'failed', phase: record.phase, ...(reason ? { reason } : {}) };
   } catch {
     return undefined;

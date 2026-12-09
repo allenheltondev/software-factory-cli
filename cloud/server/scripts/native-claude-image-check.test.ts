@@ -249,6 +249,8 @@ describe("the smoke test names the worker's startup failure", () => {
     expect(startupRecord('2026 {"workerStartup":"failed","phase":"x","reason":"a <b> https://claude.ai/oauth?c=1"}')).toEqual({ state: 'failed', phase: 'x', reason: 'a b [link]' });
     expect(startupRecord('{"workerStartup":"phase","phase":"sign-in-port-check","reason":"ignored"}')).toEqual({ state: 'phase', phase: 'sign-in-port-check' });
     expect(startupRecord('{"workerStartup":"ready"}')).toEqual({ state: 'ready' });
+    expect(startupRecord('{"workerStartup":"failed","phase":"job-filter","error":"TypeError","code":"ERR_X"}')).toEqual({ state: 'failed', phase: 'job-filter', reason: 'an unnamed error (TypeError, ERR_X)' });
+    expect(startupRecord('{"workerStartup":"failed","phase":"job-filter","error":"a b","code":"<x>"}')).toEqual({ state: 'failed', phase: 'job-filter' });
     expect(startupRecord(JOB_FILTER)).toEqual({ state: 'job-filter', uids: [1000, 1001, 1002] });
     expect(startupRecord('{"workerStartup":"job-filter","uids":[0]}')).toBeUndefined();
     expect(startupRecord(LIFECYCLE)).toEqual({ state: 'lifecycle', route: '/terminate' });

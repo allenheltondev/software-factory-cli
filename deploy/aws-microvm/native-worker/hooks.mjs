@@ -87,6 +87,14 @@ export async function cleanUp(logins, probe, service) {
   }
 }
 
+/** The kind of a boot failure: the error's class name and Node error code, each a bare identifier. */
+export function failureKind(error) {
+  const plain = (value) => (typeof value === 'string' && /^[A-Za-z_][\w]{0,60}$/.test(value) ? value : undefined);
+  const name = error instanceof Error ? plain(error.name) ?? 'Error' : typeof error;
+  const code = plain(error?.code);
+  return { error: name, ...(code ? { code } : {}) };
+}
+
 function progress(phase) {
   process.stdout.write(`${startupRecord(phase)}\n`);
 }
@@ -215,7 +223,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         'unexpected mount inside the disposable Claude home', 'probe listener exited before readiness',
       ].includes(error.message) || /^the sign-in (port guard|listener)/.test(error.message) ? error.message.slice(0, 500) : undefined;
       // On stdout, which the MicroVM ships to CloudWatch (stderr alone left a failed boot with no log).
-      const record = JSON.stringify({ workerStartup: 'failed', phase, ...(reason ? { reason } : {}) });
+      // The error's kind (its class name and Node error code) is never a value, so it is recorded
+      // even when the message is not one of the plain ones above.
+      const kind = failureKind(error);
+      const record = JSON.stringify({ workerStartup: 'failed', phase, ...(reason ? { reason } : {}), ...kind });
       console.error(record);
       process.stdout.write(`${record}
 `);

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { assignmentLogins, cloudConfig, cloudLogins, runnerEnvironment, startCloudWorker, TRANSIENT_BUDGET_MS } from '../native-worker/cloud.mjs';
 import { brokerResponse, transientInvokeError } from '../image/runner/worker-control.mjs';
-import { bootPayload, cleanUp, installJobFilterForSmoke, startupRecord } from '../native-worker/hooks.mjs';
+import { bootPayload, cleanUp, failureKind, installJobFilterForSmoke, startupRecord } from '../native-worker/hooks.mjs';
 import { loginRouteFor } from '../native-worker/browser-login.mjs';
 import { nativeConfig, NATIVE_LOGIN_PORTS, NATIVE_RUNTIME, parseNativeProviders } from '../image/runner/native-config.mjs';
 import { LOGIN_PORTS } from '../native-worker/browser-login.mjs';
@@ -252,6 +252,16 @@ describe('root subscription worker Cloud loop', () => {
     await worker.done;
     expect(heartbeats).toBeGreaterThan(1);
     expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+  });
+});
+
+describe("a failed boot's record names the error's kind, never its value", () => {
+  it('records the class name and Node error code as bare identifiers', () => {
+    expect(failureKind(Object.assign(new TypeError('x'), { code: 'ERR_MODULE_NOT_FOUND' }))).toEqual({ error: 'TypeError', code: 'ERR_MODULE_NOT_FOUND' });
+    expect(failureKind(new Error('secret value'))).toEqual({ error: 'Error' });
+    expect(failureKind(Object.assign(new Error('x'), { code: 'a b/c' }))).toEqual({ error: 'Error' });
+    expect(failureKind('a thrown string')).toEqual({ error: 'string' });
+    expect(failureKind(undefined)).toEqual({ error: 'undefined' });
   });
 });
 
