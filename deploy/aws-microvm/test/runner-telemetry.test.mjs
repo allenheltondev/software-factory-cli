@@ -43,10 +43,10 @@ function setup({ captureContent = false, keys = [], limits } = {}) {
   const exporter = {
     spans: [],
     stats: { exported: 0, failed: 0, dropped: 0, lastError: null },
-    first: new Set(),
-    push(s, { first = false } = {}) {
+    priority: new Map(),
+    push(s, { priority } = {}) {
       this.spans.push(s);
-      if (first) this.first.add(s.spanId);
+      if (priority) this.priority.set(s.spanId, priority);
     },
     async flush() {
       this.stats.exported = this.spans.length;
@@ -242,7 +242,8 @@ describe('agent telemetry: Claude Code', () => {
     const agent = one(spans, 'invoke_agent implement / claude-opus');
     expect(sub.parentSpanId).toBe(tool.spanId);
     expect(byName(spans, 'execute_tool ls').length).toBeLessThan(5);
-    expect([...t.exporter.first]).toEqual(expect.arrayContaining([tool.spanId, sub.spanId, agent.spanId, one(spans, 'invoke_workflow updraft').spanId]));
+    const p = t.exporter.priority;
+    expect([p.get(one(spans, 'invoke_workflow updraft').spanId), p.get(agent.spanId), p.get(sub.spanId), p.get(tool.spanId)]).toEqual(['top', 'top', 'parent', 'parent']);
     expectCompleteAncestry(spans);
   });
 
@@ -264,7 +265,7 @@ describe('agent telemetry: Claude Code', () => {
     expect(planChat.parentSpanId).toBe(agent.spanId);
     // Only the budgeted subagent's Task call jumps the queue.
     const tasks = byName(spans, 'execute_tool Task');
-    expect(tasks.filter((s) => t.exporter.first.has(s.spanId))).toHaveLength(1);
+    expect(tasks.filter((s) => t.exporter.priority.get(s.spanId) === 'parent')).toHaveLength(1);
     expectCompleteAncestry(spans);
   });
 
@@ -993,32 +994,37 @@ describe('the OTLP exporter', () => {
     expect(exporter.stats).toMatchObject({ exported: 1, failed: 1, lastError: 'HTTP 401' });
   });
 
-  it('sends parent spans (the root, invoke_agent) ahead of the queue, so a short stop budget cannot cost the trace its root', async () => {
+  it('sends the top tier (the root, invoke_agent) in a request of its own, then subagent parents, then the rest', async () => {
     const bodies = [];
-    const exporter = createExporter({ endpoint: 'https://api.honeycomb.io', apiKey: 'k', resource: {}, fetch: async (url, init) => (bodies.push(JSON.parse(init.body)), { ok: true, status: 200 }) });
+    const exporter = createExporter({ endpoint: 'https://api.honeycomb.io', apiKey: 'k', resource: {}, fetch: async (url, init) => (bodies.push(JSON.parse(init.body).resourceSpans[0].scopeSpans[0].spans), { ok: true, status: 200 }) });
     for (let i = 0; i < 1000; i++) exporter.push({ ...span, spanId: i.toString(16).padStart(16, '0') });
-    exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { first: true });
-    expect(exporter.pending()).toBe(1001);
+    exporter.push({ ...span, spanId: 'e'.repeat(16), name: 'invoke_agent sub' }, { priority: 'parent' });
+    exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { priority: 'top' });
+    expect(exporter.pending()).toBe(1002);
     await exporter.flush();
-    const sent = bodies.flatMap((b) => b.resourceSpans[0].scopeSpans[0].spans);
-    expect(sent).toHaveLength(1001);
-    expect(sent[0].spanId).toBe('f'.repeat(16));
-    expect(bodies[0].resourceSpans[0].scopeSpans[0].spans).toHaveLength(400);
+    expect(bodies[0].map((s) => s.spanId)).toEqual(['f'.repeat(16)]);
+    expect(bodies[1][0].spanId).toBe('e'.repeat(16));
+    expect(bodies[1]).toHaveLength(400);
+    expect(bodies.flat()).toHaveLength(1002);
   });
 
-  it('keeps the root when the queue overflows, dropping ordinary spans first and then the oldest parents', async () => {
+  it('on overflow drops ordinary spans first, then the oldest subagent parents, and never the top tier', async () => {
     const bodies = [];
     const exporter = createExporter({ endpoint: 'https://api.honeycomb.io', apiKey: 'k', resource: {}, fetch: async (url, init) => (bodies.push(JSON.parse(init.body)), { ok: true, status: 200 }) });
     const id = (n) => n.toString(16).padStart(16, '0');
+    for (let i = 0; i < 10; i++) exporter.push({ ...span, spanId: id(2_000_000 + i), name: 'invoke_agent implement' }, { priority: 'top' });
     for (let i = 0; i < 100; i++) exporter.push({ ...span, spanId: id(i) });
-    for (let i = 0; i < MAX_QUEUED_SPANS; i++) exporter.push({ ...span, spanId: id(1_000_000 + i), name: 'invoke_agent sub' }, { first: true });
-    exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { first: true });
+    for (let i = 0; i < MAX_QUEUED_SPANS; i++) exporter.push({ ...span, spanId: id(1_000_000 + i), name: 'invoke_agent sub' }, { priority: 'parent' });
+    exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { priority: 'top' });
     expect(exporter.pending()).toBe(MAX_QUEUED_SPANS);
-    expect(exporter.stats.dropped).toBe(101);
+    expect(exporter.stats.dropped).toBe(111);
     await exporter.flush();
     const sent = bodies.flatMap((b) => b.resourceSpans[0].scopeSpans[0].spans);
-    expect(sent.some((s) => s.spanId === 'f'.repeat(16))).toBe(true);
-    expect(sent.some((s) => s.name !== 'invoke_agent sub' && s.name !== 'invoke_workflow updraft')).toBe(false);
+    expect(sent.filter((s) => s.name === 'invoke_workflow updraft' || s.name === 'invoke_agent implement')).toHaveLength(11);
+    // The oldest subagent parents went, not the newest.
+    expect(sent.some((s) => s.spanId === id(1_000_000))).toBe(false);
+    expect(sent.some((s) => s.spanId === id(1_000_000 + MAX_QUEUED_SPANS - 1))).toBe(true);
+    expect(sent.some((s) => s.name === 'execute_tool Bash')).toBe(false);
   });
 
   for (const [what, blocked] of [
@@ -1039,15 +1045,58 @@ describe('the OTLP exporter', () => {
       for (let i = 0; i < 10; i++) exporter.push({ ...span, spanId: i.toString(16).padStart(16, '0') });
       void exporter.flush();
       await new Promise((r) => setTimeout(r, 50));
-      exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { first: true });
+      exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { priority: 'top' });
       const started = Date.now();
       await exporter.shutdown(2_000);
       expect(Date.now() - started).toBeLessThan(2_000);
-      expect(bodies[0][0].spanId).toBe('f'.repeat(16));
+      expect(bodies[0].map((s) => s.spanId)).toEqual(['f'.repeat(16)]);
       expect(exporter.accepted('f'.repeat(16))).toBe(true);
       // The interrupted batch was put back, not lost: it went with the root.
       expect(bodies.flat()).toHaveLength(11);
       expect(exporter.pending()).toBe(0);
+    });
+  }
+
+  for (const [what, blocked] of [
+    ['hangs', (init) => new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))))],
+    ['keeps failing and retrying', async () => ({ ok: false, status: 503 })],
+  ]) {
+    it(`tracer.stop: a periodic export that ${what} when the job ends does not keep the root from going out within the stop budget`, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updraft-telemetry-stop-'));
+      const runsDir = path.join(dir, 'logs', 'runs');
+      fs.mkdirSync(path.join(runsDir, 'run_1'), { recursive: true });
+      fs.writeFileSync(
+        path.join(runsDir, 'run_1', 'run.log'),
+        [`${header()}`, claude.stream(claude.init()), claude.stream(claude.assistantToolUse('toolu_1', 'npm test')), claude.stream(claude.toolResult('toolu_1', 'ok'))].join('\n'),
+      );
+      const accepted = [];
+      let periodicStarted = false;
+      const fetch = async (url, init) => {
+        const spans = JSON.parse(init.body).resourceSpans[0].scopeSpans[0].spans;
+        if (!spans.some((s) => !s.parentSpanId)) {
+          periodicStarted = true;
+          return blocked(init);
+        }
+        rootAt ??= Date.now();
+        accepted.push(...spans);
+        return { ok: true, status: 200 };
+      };
+      let rootAt;
+      const exporter = createExporter({ endpoint: 'https://api.honeycomb.io', apiKey: 'k', resource: {}, fetch, timeoutMs: 60_000 });
+      const tracer = createAgentTracer({ runsDir, exporter, pollMs: 5, exportMs: 10 });
+      tracer.start();
+      // The periodic export takes the run's ordinary spans and is stuck on them.
+      for (let i = 0; i < 200 && !periodicStarted; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(periodicStarted).toBe(true);
+      const started = Date.now();
+      const report = await tracer.stop({ outcome: 'succeeded', budgetMs: 1_500 });
+      // The root at once; the children the destination still will not take use the rest of the budget, no more.
+      expect(rootAt - started).toBeLessThan(500);
+      expect(Date.now() - started).toBeLessThan(2_000);
+      const root = accepted.find((s) => !s.parentSpanId);
+      expect(root?.name).toBe('invoke_workflow updraft');
+      expect(exporter.accepted(report.rootSpanId)).toBe(true);
+      expect(accepted.some((s) => s.name === 'invoke_agent implement / claude-opus')).toBe(true);
     });
   }
 

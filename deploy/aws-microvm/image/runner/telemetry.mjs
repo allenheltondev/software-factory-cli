@@ -176,12 +176,17 @@ async function rejectedSpans(res, size) {
  */
 export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName = 'x-honeycomb-team', headers: extraHeaders = {}, resource, redact = (t) => t, fetch: fetchImpl = globalThis.fetch, log = () => {}, timeoutMs = 10_000, now = Date.now }) {
   const queue = [];
-  /**
-   * Parent spans (the job's root, each agent's invoke_agent, verification): sent ahead of the
-   * queue and never dropped for room. They end last, after their children; behind a long queue
-   * a short stop budget would lose them, and the trace in Honeycomb would have no root.
+  /*
+   * Parent spans end after their children, so they would be queued behind them: behind a long
+   * queue a short stop budget would lose them, and the trace in Honeycomb would have no root.
+   * They are sent ahead instead, in two tiers. `top`: the job's root and each run's invoke_agent
+   * and verification span, never dropped for room (one root, at most two per run, and at most
+   * MAX_RUNS runs). `parents`: each subagent and the Task call that started it, at most
+   * 2 * MAX_SUBAGENTS_PER_RUN per run, dropped for room only after every ordinary span; their
+   * budget keeps them far below MAX_QUEUED_SPANS, so a sent child never loses its parent this way.
    */
-  const firstQueue = [];
+  const top = [];
+  const parents = [];
   // The one way out: every string of every span, and of the resource, passes the job's redactor
   // here, whatever produced it (a span name, a tool or model name read from the transcript, an
   // id, a URL). Content was redacted when it was recorded too; redacting twice changes nothing.
@@ -218,13 +223,14 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
     });
 
   /** Puts an interrupted batch back where its spans came from, at the front. */
-  function requeue({ first, rest }) {
-    firstQueue.unshift(...first);
-    queue.unshift(...rest);
+  function requeue(parts) {
+    top.unshift(...parts.top);
+    parents.unshift(...parts.parents);
+    queue.unshift(...parts.rest);
   }
 
   async function post(parts, signal) {
-    const batch = [...parts.first, ...parts.rest];
+    const batch = [...parts.top, ...parts.parents, ...parts.rest];
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (signal.aborted) return requeue(parts);
       const time = Math.min(timeoutMs, left());
@@ -272,25 +278,32 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
     log(`agent telemetry: ${batch.length} span(s) not sent (${stats.lastError})`);
   }
 
-  /** Past MAX_QUEUED_SPANS in all, the oldest ordinary spans go first; parents only when no ordinary span is left. */
+  const queued = () => top.length + parents.length + queue.length;
+
+  /** Past MAX_QUEUED_SPANS in all, the oldest ordinary spans go; subagent parents only when none is left; the top tier never. */
   function bound() {
-    let over = firstQueue.length + queue.length - MAX_QUEUED_SPANS;
+    let over = queued() - MAX_QUEUED_SPANS;
     if (over <= 0) return;
     const ordinary = Math.min(over, queue.length);
     queue.splice(0, ordinary);
     over -= ordinary;
-    // The root is pushed last of all: the oldest parents go before it.
-    if (over > 0) firstQueue.splice(0, over);
-    stats.dropped += ordinary + Math.max(0, over);
+    const subagent = Math.min(Math.max(0, over), parents.length);
+    parents.splice(0, subagent);
+    stats.dropped += ordinary + subagent;
   }
 
   function flush() {
     const signal = interrupt.signal;
     sending = sending.then(async () => {
-      while (!signal.aborted && (firstQueue.length || queue.length)) {
-        const first = firstQueue.splice(0, EXPORT_BATCH);
-        const rest = queue.splice(0, EXPORT_BATCH - first.length);
-        await post({ first, rest }, signal);
+      while (!signal.aborted && queued()) {
+        // The top tier in a request of its own, so the root's first attempt never waits on, or
+        // fails with, a large batch of children.
+        if (top.length) {
+          await post({ top: top.splice(0, EXPORT_BATCH), parents: [], rest: [] }, signal);
+          continue;
+        }
+        const p = parents.splice(0, EXPORT_BATCH);
+        await post({ top: [], parents: p, rest: queue.splice(0, EXPORT_BATCH - p.length) }, signal);
       }
     });
     return sending;
@@ -299,18 +312,19 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
   return {
     stats,
     /**
-     * `first`: a parent span (the job's root, an invoke_agent, verification). It ends after its
-     * children, so it would be queued behind them; it is sent ahead of every ordinary span instead.
+     * `priority`: 'top' for the job's root and a run's invoke_agent or verification span, sent
+     * before anything else; 'parent' for a subagent and its Task call, sent next; none for the rest.
      */
-    push(span, { first = false } = {}) {
-      (first ? firstQueue : queue).push(redactSpan(span, redact));
+    push(span, { priority } = {}) {
+      (priority === 'top' ? top : priority === 'parent' ? parents : queue).push(redactSpan(span, redact));
       bound();
     },
     /** Sends everything queued so far (one request at a time). */
     flush,
     /**
      * The last send, within `budgetMs`: the request in flight (perhaps an ordinary batch on its
-     * second retry) is cut short and put back, then the parents go first, then the rest, with no
+     * second retry) is cut short and put back, then the top tier goes in a request of its own,
+     * then the subagent parents, then the rest, with no
      * request or retry wait outlasting the budget.
      */
     async shutdown(budgetMs) {
@@ -321,7 +335,7 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
       await sending.catch(() => {});
       await flush();
     },
-    pending: () => firstQueue.length + queue.length,
+    pending: queued,
     /** Whether Honeycomb accepted this span: false while it is queued, and when its batch failed or was dropped. */
     accepted: (spanId) => accepted.has(spanId),
   };
@@ -684,9 +698,9 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     span.ended = true;
     span.end = Math.max(span.start, span.end ?? at);
     // A parent ends after its children: past the cap it is still sent, or they would hang from nothing.
-    const parent = span === agentSpan || span === verifySpan || span.parent === true;
-    if (parent || spans++ < maxSpans) {
-      emit(span, parent);
+    const priority = span === agentSpan || span === verifySpan ? 'top' : span.parent === true ? 'parent' : undefined;
+    if (priority || spans++ < maxSpans) {
+      emit(span, priority);
       noteMark(span);
     }
   }
@@ -1592,9 +1606,9 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
   let exportTimer = null;
   let polling = Promise.resolve();
 
-  const emit = (span, first = false) => {
+  const emit = (span, priority) => {
     stats.spans += 1;
-    exporter.push(span, { first });
+    exporter.push(span, priority ? { priority } : {});
   };
 
   // Run logs are written by the job user, and the tracer runs as root and sends what it reads:
@@ -1883,7 +1897,7 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
               'updraft.change.test_files': lastChange?.testFiles,
               ...(failed ? { 'error.type': outcome ?? 'unknown' } : {}),
             },
-          }, true);
+          }, 'top');
         }
         await Promise.race([exporter.shutdown ? exporter.shutdown(budgetMs) : exporter.flush(), new Promise((r) => setTimeout(r, budgetMs).unref?.())]);
       } catch (error) {

@@ -10,7 +10,8 @@ export interface ExporterStats {
 
 export interface Exporter {
   stats: ExporterStats;
-  push(span: unknown, options?: { first?: boolean }): void;
+  /** 'top': the root, a run's invoke_agent or verification; 'parent': a subagent and its Task call. */
+  push(span: unknown, options?: { priority?: 'top' | 'parent' }): void;
   flush(): Promise<void>;
   /** The last send: cuts the request in flight short, then parents first, all within `budgetMs`. */
   shutdown(budgetMs: number): Promise<void>;
