@@ -934,6 +934,19 @@ describe('the OTLP exporter', () => {
     expect(exporter.stats).toMatchObject({ exported: 1, failed: 1, lastError: 'HTTP 401' });
   });
 
+  it('sends parent spans (the root, invoke_agent) ahead of the queue, so a short stop budget cannot cost the trace its root', async () => {
+    const bodies = [];
+    const exporter = createExporter({ endpoint: 'https://api.honeycomb.io', apiKey: 'k', resource: {}, fetch: async (url, init) => (bodies.push(JSON.parse(init.body)), { ok: true, status: 200 }) });
+    for (let i = 0; i < 1000; i++) exporter.push({ ...span, spanId: i.toString(16).padStart(16, '0') });
+    exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { first: true });
+    expect(exporter.pending()).toBe(1001);
+    await exporter.flush();
+    const sent = bodies.flatMap((b) => b.resourceSpans[0].scopeSpans[0].spans);
+    expect(sent).toHaveLength(1001);
+    expect(sent[0].spanId).toBe('f'.repeat(16));
+    expect(bodies[0].resourceSpans[0].scopeSpans[0].spans).toHaveLength(400);
+  });
+
   it('sends to an exact traces URL as given, a custom path kept', async () => {
     const urls = [];
     const exporter = createExporter({ tracesUrl: 'https://otlp.example.com/custom/traces', resource: {}, fetch: async (url) => (urls.push(url), { ok: true, status: 200 }) });

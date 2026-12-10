@@ -170,6 +170,12 @@ async function rejectedSpans(res, size) {
  */
 export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName = 'x-honeycomb-team', headers: extraHeaders = {}, resource, redact = (t) => t, fetch: fetchImpl = globalThis.fetch, log = () => {}, timeoutMs = 10_000, now = Date.now }) {
   const queue = [];
+  /**
+   * Parent spans (the job's root, each agent's invoke_agent, verification): sent ahead of the
+   * queue and never dropped for room. They end last, after their children; behind a long queue
+   * a short stop budget would lose them, and the trace in Honeycomb would have no root.
+   */
+  const firstQueue = [];
   // The one way out: every string of every span, and of the resource, passes the job's redactor
   // here, whatever produced it (a span name, a tool or model name read from the transcript, an
   // id, a URL). Content was redacted when it was recorded too; redacting twice changes nothing.
@@ -222,7 +228,11 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
 
   return {
     stats,
-    push(span) {
+    push(span, { first = false } = {}) {
+      if (first) {
+        firstQueue.push(redactSpan(span, redact));
+        return;
+      }
       queue.push(redactSpan(span, redact));
       if (queue.length > MAX_QUEUED_SPANS) {
         const over = queue.length - MAX_QUEUED_SPANS;
@@ -233,11 +243,15 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
     /** Sends everything queued so far (one request at a time). */
     flush() {
       sending = sending.then(async () => {
-        while (queue.length) await post(queue.splice(0, EXPORT_BATCH));
+        while (firstQueue.length || queue.length) {
+          const batch = firstQueue.splice(0, EXPORT_BATCH);
+          if (batch.length < EXPORT_BATCH) batch.push(...queue.splice(0, EXPORT_BATCH - batch.length));
+          await post(batch);
+        }
       });
       return sending;
     },
-    pending: () => queue.length,
+    pending: () => firstQueue.length + queue.length,
     /** Whether Honeycomb accepted this span: false while it is queued, and when its batch failed or was dropped. */
     accepted: (spanId) => accepted.has(spanId),
   };
@@ -598,8 +612,10 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     if (span.ended) return;
     span.ended = true;
     span.end = Math.max(span.start, span.end ?? at);
-    if (spans++ < MAX_SPANS_PER_RUN) {
-      emit(span);
+    // A parent ends after its children: past the cap it is still sent, or they would hang from nothing.
+    const parent = span === agentSpan || span === verifySpan || span.parent === true;
+    if (parent || spans++ < MAX_SPANS_PER_RUN) {
+      emit(span, parent);
       noteMark(span);
     }
   }
@@ -764,6 +780,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         parentSpanId: tool?.span.spanId ?? agentSpan?.spanId ?? rootSpanId,
         name: `invoke_agent ${name}`,
         kind: KIND_INTERNAL,
+        parent: true,
         start: tool?.span.start ?? at,
         attributes: { ...base(name), 'gen_ai.operation.name': 'invoke_agent', 'gen_ai.agent.description': content(tool?.input?.description) },
       };
@@ -1493,9 +1510,9 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
   let exportTimer = null;
   let polling = Promise.resolve();
 
-  const emit = (span) => {
+  const emit = (span, first = false) => {
     stats.spans += 1;
-    exporter.push(span);
+    exporter.push(span, { first });
   };
 
   // Run logs are written by the job user, and the tracer runs as root and sends what it reads:
@@ -1782,7 +1799,7 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
               'updraft.change.test_files': lastChange?.testFiles,
               ...(failed ? { 'error.type': outcome ?? 'unknown' } : {}),
             },
-          });
+          }, true);
         }
         await Promise.race([exporter.flush(), new Promise((r) => setTimeout(r, budgetMs).unref?.())]);
       } catch (error) {

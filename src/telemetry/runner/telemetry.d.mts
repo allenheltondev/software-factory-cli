@@ -10,7 +10,7 @@ export interface ExporterStats {
 
 export interface Exporter {
   stats: ExporterStats;
-  push(span: unknown): void;
+  push(span: unknown, options?: { first?: boolean }): void;
   flush(): Promise<void>;
   pending(): number;
   accepted(spanId: string): boolean;
