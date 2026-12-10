@@ -15,7 +15,8 @@ const endpoint = 'microvm.example.on.aws';
 const microvmIdentifier = 'microvm-smoke';
 
 const JOB_FILTER = '{"workerStartup":"job-filter","uids":[1000,1001,1002],"endpoints":2}';
-const LIFECYCLE = '{"workerStartup":"lifecycle","route":"/terminate"}';
+const LIFECYCLE = '{"workerStartup":"lifecycle","route":"/aws/lambda-microvms/runtime/v1/terminate"}';
+const READY = '{"workerStartup":"lifecycle","route":"/aws/lambda-microvms/runtime/v1/ready"}';
 
 /** A CloudWatch Logs client whose stream holds `lines`, read whole on every call. */
 function logsOf(lines: string[]) {
@@ -109,10 +110,15 @@ describe('the Claude image release smoke test', () => {
     expect(send.mock.lastCall?.[0]).toBeInstanceOf(TerminateMicrovmCommand);
   });
 
-  it('refuses activation when no lifecycle call reaches the worker after the job filter', async () => {
+  it('refuses activation when the terminate hook reaches the worker only before the job filter', async () => {
     // A lifecycle record from before the filter proves nothing about the filter.
     const { run } = fixture({ url: 'https://claude.ai/oauth/authorize' }, 403, 0, [LIFECYCLE, JOB_FILTER]);
-    await expect(run()).rejects.toThrow('no lifecycle call reached the worker after its job filter was installed');
+    await expect(run()).rejects.toThrow('the terminate hook did not reach the worker after its job filter was installed');
+  });
+
+  it('refuses activation when only a readiness probe reached the worker after the job filter', async () => {
+    const { run } = fixture({ url: 'https://claude.ai/oauth/authorize' }, 403, 0, [JOB_FILTER, READY]);
+    await expect(run()).rejects.toThrow('the terminate hook did not reach the worker after its job filter was installed');
   });
 
   it('refuses activation if the browser grant reaches the lifecycle port', async () => {
@@ -253,7 +259,7 @@ describe("the smoke test names the worker's startup failure", () => {
     expect(startupRecord('{"workerStartup":"failed","phase":"job-filter","error":"a b","code":"<x>"}')).toEqual({ state: 'failed', phase: 'job-filter' });
     expect(startupRecord(JOB_FILTER)).toEqual({ state: 'job-filter', uids: [1000, 1001, 1002] });
     expect(startupRecord('{"workerStartup":"job-filter","uids":[0]}')).toBeUndefined();
-    expect(startupRecord(LIFECYCLE)).toEqual({ state: 'lifecycle', route: '/terminate' });
+    expect(startupRecord(LIFECYCLE)).toEqual({ state: 'lifecycle', route: '/aws/lambda-microvms/runtime/v1/terminate' });
     expect(startupRecord('{"workerStartup":"lifecycle","route":"https://x"}')).toBeUndefined();
     expect(startupRecord('{"url":"https://claude.ai/oauth/authorize"}')).toBeUndefined();
     expect(startupRecord('{"workerStartup":"failed","phase":"Not A Phase!"}')).toBeUndefined();

@@ -143,12 +143,15 @@ export async function checkNativeClaudeImage(
   }
 }
 
+/** The lifecycle call that stopping the worker sends to its hook port (hooks.mjs). */
+export const TERMINATE_ROUTE = '/aws/lambda-microvms/runtime/v1/terminate';
+
 /** How long to wait for the worker's job-filter and lifecycle records after sign-in passed. */
 export const LIFECYCLE_WAIT_MS = 90_000;
 
 /**
  * Reads the worker's log until it shows the job filter installed (with the worker's identities)
- * and a lifecycle call that reached the hook port after the boot, so after that filter. Throws,
+ * and, after it, the terminate hook reaching the hook port (a readiness probe does not count). Throws,
  * naming what is missing, after `ms`.
  */
 export async function jobFilterReached(logs: CloudWatchLogsClient, logGroupName: string, logStreamName: string, wait: (ms: number) => Promise<unknown>, ms = LIFECYCLE_WAIT_MS): Promise<{ uids: number[]; route: string }> {
@@ -165,7 +168,8 @@ export async function jobFilterReached(logs: CloudWatchLogsClient, logGroupName:
         for (const event of page.events ?? []) {
           const found = startupRecord(event.message ?? '');
           if (found?.state === 'job-filter') filter = found;
-          else if (found?.state === 'lifecycle' && filter) route = found.route;
+          // The terminate hook itself, not a readiness probe: that is what stopping the worker sends.
+          else if (found?.state === 'lifecycle' && filter && found.route === TERMINATE_ROUTE) route = found.route;
         }
         if (!page.nextForwardToken || page.nextForwardToken === nextToken || !page.events?.length) break;
         nextToken = page.nextForwardToken;
@@ -176,7 +180,7 @@ export async function jobFilterReached(logs: CloudWatchLogsClient, logGroupName:
     if (filter && route) return { uids: filter.uids, route };
     if (waited + LISTENER_POLL_MS > ms) {
       throw new Error(filter
-        ? 'no lifecycle call reached the worker after its job filter was installed'
+        ? 'the terminate hook did not reach the worker after its job filter was installed'
         : 'the worker did not record installing the job filter');
     }
     await wait(LISTENER_POLL_MS);
