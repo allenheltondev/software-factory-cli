@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import * as claude from '../../../test/claude-stream.ts';
 import * as codex from '../../../test/codex-stream.ts';
 import { createRedactor } from '../image/runner/redact.mjs';
-import { MAX_ATTRIBUTE_CHARS, agentSpanIdFor, createAgentTracer, createExporter, otlpRequest, parseHeaderLine, toOtlpSpan } from '../image/runner/telemetry.mjs';
+import { MAX_ATTRIBUTE_CHARS, MAX_QUEUED_SPANS, agentSpanIdFor, createAgentTracer, createExporter, otlpRequest, parseHeaderLine, toOtlpSpan } from '../image/runner/telemetry.mjs';
 
 /** The header the worker writes at the top of run.log (src/worker/live.ts). */
 function header({ runId = 'run_1', kind = 'implement', agent = 'claude-opus', adapter = 'claude', model = 'claude-opus-4-1' } = {}) {
@@ -34,7 +34,7 @@ function header({ runId = 'run_1', kind = 'implement', agent = 'claude-opus', ad
   ].join('\n');
 }
 
-function setup({ captureContent = false, keys = [] } = {}) {
+function setup({ captureContent = false, keys = [], limits } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updraft-telemetry-'));
   const runsDir = path.join(dir, 'logs', 'runs');
   fs.mkdirSync(runsDir, { recursive: true });
@@ -43,8 +43,10 @@ function setup({ captureContent = false, keys = [] } = {}) {
   const exporter = {
     spans: [],
     stats: { exported: 0, failed: 0, dropped: 0, lastError: null },
-    push(s) {
+    first: new Set(),
+    push(s, { first = false } = {}) {
       this.spans.push(s);
+      if (first) this.first.add(s.spanId);
     },
     async flush() {
       this.stats.exported = this.spans.length;
@@ -54,7 +56,7 @@ function setup({ captureContent = false, keys = [] } = {}) {
     },
     pending: () => 0,
   };
-  const tracer = createAgentTracer({ runsDir, exporter, captureContent, redact: createRedactor(keys), now: () => clock.t, pollMs: 1e9, exportMs: 1e9 });
+  const tracer = createAgentTracer({ runsDir, exporter, captureContent, redact: createRedactor(keys), now: () => clock.t, pollMs: 1e9, exportMs: 1e9, ...(limits ? { limits } : {}) });
   const write = (run, text) => {
     fs.mkdirSync(path.join(runsDir, run), { recursive: true });
     fs.appendFileSync(path.join(runsDir, run, 'run.log'), text);
@@ -207,6 +209,63 @@ describe('agent telemetry: Claude Code', () => {
     expect(sub.attributes['gen_ai.agent.name']).toBe('implement / claude-opus / Explore');
     const subChat = spans.find((s) => s.name.startsWith('chat') && s.parentSpanId === sub.spanId);
     expect(subChat.attributes['gen_ai.agent.name']).toBe('implement / claude-opus / Explore');
+  });
+
+  /** Every sent span's parent was sent too (or it is the root): no span hangs from nothing. */
+  const expectCompleteAncestry = (spans) => {
+    const ids = new Set(spans.map((s) => s.spanId));
+    const orphans = spans.filter((s) => s.parentSpanId && !ids.has(s.parentSpanId)).map((s) => s.name);
+    expect(orphans).toEqual([]);
+    expect(spans.filter((s) => !s.parentSpanId).map((s) => s.name)).toEqual(['invoke_workflow updraft']);
+  };
+  const taskCall = (id, type = 'Explore') => ({
+    type: 'assistant',
+    parent_tool_use_id: null,
+    message: { id: `msg_${id}`, model: 'claude-sonnet-4-5', content: [{ type: 'tool_use', id, name: 'Task', input: { subagent_type: type, description: 'look', prompt: 'look' } }], stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 5 } },
+  });
+
+  it('sends a subagent and the Task call that started it past the span cap, so its spans keep their whole ancestry', async () => {
+    const t = setup({ limits: { spansPerRun: 3 } });
+    await t.step('run_1', `${header()}\n`, 0);
+    for (let i = 0; i < 5; i++) {
+      await t.step('run_1', claude.stream(claude.assistantToolUse(`toolu_${i}`, 'ls')), 100);
+      await t.step('run_1', claude.stream(claude.toolResult(`toolu_${i}`, 'ok')), 100);
+    }
+    await t.step('run_1', claude.stream(taskCall('toolu_task')), 100);
+    await t.step('run_1', claude.stream(claude.assistantText('found it', 'toolu_task')), 100);
+    await t.step('run_1', claude.stream(claude.toolResult('toolu_task', 'theme.ts')), 100);
+    await t.step('run_1', '---- end of agent output ----\noutcome: succeeded\n', 10);
+    await t.tracer.stop({ outcome: 'succeeded' });
+    const spans = t.exporter.spans;
+    const tool = one(spans, 'execute_tool Task');
+    const sub = one(spans, 'invoke_agent implement / claude-opus / Explore');
+    const agent = one(spans, 'invoke_agent implement / claude-opus');
+    expect(sub.parentSpanId).toBe(tool.spanId);
+    expect(byName(spans, 'execute_tool ls').length).toBeLessThan(5);
+    expect([...t.exporter.first]).toEqual(expect.arrayContaining([tool.spanId, sub.spanId, agent.spanId, one(spans, 'invoke_workflow updraft').spanId]));
+    expectCompleteAncestry(spans);
+  });
+
+  it('gives subagents past the per-run budget no span of their own: their spans hang from the agent span', async () => {
+    const t = setup({ limits: { subagentsPerRun: 1 } });
+    await t.step('run_1', `${header()}\n`, 0);
+    for (const id of ['toolu_a', 'toolu_b']) {
+      await t.step('run_1', claude.stream(taskCall(id, id === 'toolu_a' ? 'Explore' : 'Plan')), 100);
+      await t.step('run_1', claude.stream(claude.assistantText('done', id)), 100);
+      await t.step('run_1', claude.stream(claude.toolResult(id, 'ok')), 100);
+    }
+    await t.step('run_1', '---- end of agent output ----\noutcome: succeeded\n', 10);
+    await t.tracer.stop({ outcome: 'succeeded' });
+    const spans = t.exporter.spans;
+    const agent = one(spans, 'invoke_agent implement / claude-opus');
+    one(spans, 'invoke_agent implement / claude-opus / Explore');
+    expect(byName(spans, 'invoke_agent implement / claude-opus / Plan')).toHaveLength(0);
+    const planChat = spans.find((s) => s.name.startsWith('chat') && s.attributes['gen_ai.agent.name'] === 'implement / claude-opus / Plan');
+    expect(planChat.parentSpanId).toBe(agent.spanId);
+    // Only the budgeted subagent's Task call jumps the queue.
+    const tasks = byName(spans, 'execute_tool Task');
+    expect(tasks.filter((s) => t.exporter.first.has(s.spanId))).toHaveLength(1);
+    expectCompleteAncestry(spans);
   });
 
   it('names an Updraft MCP exec call by its shell operation and counts it like native Bash', async () => {
@@ -946,6 +1005,51 @@ describe('the OTLP exporter', () => {
     expect(sent[0].spanId).toBe('f'.repeat(16));
     expect(bodies[0].resourceSpans[0].scopeSpans[0].spans).toHaveLength(400);
   });
+
+  it('keeps the root when the queue overflows, dropping ordinary spans first and then the oldest parents', async () => {
+    const bodies = [];
+    const exporter = createExporter({ endpoint: 'https://api.honeycomb.io', apiKey: 'k', resource: {}, fetch: async (url, init) => (bodies.push(JSON.parse(init.body)), { ok: true, status: 200 }) });
+    const id = (n) => n.toString(16).padStart(16, '0');
+    for (let i = 0; i < 100; i++) exporter.push({ ...span, spanId: id(i) });
+    for (let i = 0; i < MAX_QUEUED_SPANS; i++) exporter.push({ ...span, spanId: id(1_000_000 + i), name: 'invoke_agent sub' }, { first: true });
+    exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { first: true });
+    expect(exporter.pending()).toBe(MAX_QUEUED_SPANS);
+    expect(exporter.stats.dropped).toBe(101);
+    await exporter.flush();
+    const sent = bodies.flatMap((b) => b.resourceSpans[0].scopeSpans[0].spans);
+    expect(sent.some((s) => s.spanId === 'f'.repeat(16))).toBe(true);
+    expect(sent.some((s) => s.name !== 'invoke_agent sub' && s.name !== 'invoke_workflow updraft')).toBe(false);
+  });
+
+  for (const [what, blocked] of [
+    ['hangs', (init) => new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))))],
+    ['keeps failing and retrying', async () => ({ ok: false, status: 503 })],
+  ]) {
+    it(`at shutdown, cuts short an ordinary export that ${what} and sends the root within the budget, then the rest`, async () => {
+      const bodies = [];
+      let ordinaryDown = true;
+      const fetch = async (url, init) => {
+        const spans = JSON.parse(init.body).resourceSpans[0].scopeSpans[0].spans;
+        if (ordinaryDown && !spans.some((s) => s.name === 'invoke_workflow updraft')) return blocked(init);
+        ordinaryDown = false;
+        bodies.push(spans);
+        return { ok: true, status: 200 };
+      };
+      const exporter = createExporter({ endpoint: 'https://api.honeycomb.io', apiKey: 'k', resource: {}, fetch, timeoutMs: 60_000 });
+      for (let i = 0; i < 10; i++) exporter.push({ ...span, spanId: i.toString(16).padStart(16, '0') });
+      void exporter.flush();
+      await new Promise((r) => setTimeout(r, 50));
+      exporter.push({ ...span, spanId: 'f'.repeat(16), name: 'invoke_workflow updraft' }, { first: true });
+      const started = Date.now();
+      await exporter.shutdown(2_000);
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(bodies[0][0].spanId).toBe('f'.repeat(16));
+      expect(exporter.accepted('f'.repeat(16))).toBe(true);
+      // The interrupted batch was put back, not lost: it went with the root.
+      expect(bodies.flat()).toHaveLength(11);
+      expect(exporter.pending()).toBe(0);
+    });
+  }
 
   it('sends to an exact traces URL as given, a custom path kept', async () => {
     const urls = [];

@@ -12,6 +12,8 @@ export interface Exporter {
   stats: ExporterStats;
   push(span: unknown, options?: { first?: boolean }): void;
   flush(): Promise<void>;
+  /** The last send: cuts the request in flight short, then parents first, all within `budgetMs`. */
+  shutdown(budgetMs: number): Promise<void>;
   pending(): number;
   accepted(spanId: string): boolean;
 }
