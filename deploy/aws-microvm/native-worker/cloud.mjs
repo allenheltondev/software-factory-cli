@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
+import { guardUids } from './login-ports.mjs';
 
 const LOGINS = ['claude', 'codex'];
 /**
@@ -44,10 +45,13 @@ export function assignmentLogins(config, named, served = cloudLogins(config)) {
  * overrides or control token. The runner is root and installs the packet filter itself, so its
  * PATH includes the sbin directories: Amazon Linux 2023 installs `nft` as /usr/sbin/nft.
  */
-export function runnerEnvironment(config, request, env = process.env, logins = undefined) {
+export function runnerEnvironment(config, request, env = process.env, logins = undefined, guarded = undefined) {
   return { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8', HOME: '/root', AWS_REGION: config.region,
     UPDRAFT_JOB_UID: '1000', UPDRAFT_JOB_GID: '1000', UPDRAFT_JOB_HOME: '/home/updraft', UPDRAFT_JOB_USER: 'updraft',
     UPDRAFT_NATIVE_WORKER: '1', UPDRAFT_RUN_REQUEST: JSON.stringify(request),
+    // The worker's own identities (login-ports.mjs guardUids): the per-job filter drops exactly
+    // these on the sign-in and hook ports, as the boot guard does, so the gateway still reaches them.
+    ...(guarded ? { UPDRAFT_NATIVE_GUARD_UIDS: guarded.join(',') } : {}),
     // Root-owned, from the run hook and Cloud's assignment, never from the job: which profiles run
     // on the subscription. A shared session names the job's logins; the older forms one provider.
     ...(config.logins ? { UPDRAFT_NATIVE_PROVIDERS: (logins ?? []).join(',') }
@@ -112,9 +116,14 @@ export async function startCloudWorker(config, microvmId, service, options = {})
       return undefined;
     }
   };
-  const launch = options.launch ?? ((request, logins) => spawn(process.execPath, ['/opt/updraft/runner/run-job.mjs'], {
-    env: runnerEnvironment(config, request, process.env, logins), stdio: ['ignore', 'inherit', 'inherit'],
-  }));
+  // Read at the first job, as the boot guard read them: a configuration without them already failed the boot.
+  let guarded = options.guardUids;
+  const launch = options.launch ?? ((request, logins) => {
+    guarded ??= guardUids();
+    return spawn(process.execPath, ['/opt/updraft/runner/run-job.mjs'], {
+      env: runnerEnvironment(config, request, process.env, logins, guarded), stdio: ['ignore', 'inherit', 'inherit'],
+    });
+  });
   const session = randomUUID();
   const interval = options.interval ?? 10_000;
   const controller = new globalThis.AbortController();

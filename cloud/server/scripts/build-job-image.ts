@@ -113,7 +113,7 @@ async function main() {
     logGroup: outputs.MicrovmLogGroup!, brokerFunctionName: outputs.BrokerFunctionName!,
   });
   async function verifyNative(version: string) {
-    await checkNativeClaudeImage(microvms, smokeImage(version));
+    await checkNativeClaudeImage(microvms, smokeImage(version), 'claude', { logs });
     console.log(`==> Claude worker version ${version} passed the AWS sign-in smoke test`);
     await ensureCodex(version);
   }
@@ -131,7 +131,7 @@ async function main() {
         if (!outputs.TableName) throw new Error('the stack has no TableName output');
         return (await createImageCapabilities(outputs.TableName, clients.dynamo)(v)).codex;
       },
-      smoke: (v) => checkNativeClaudeImage(microvms, smokeImage(v), 'codex'),
+      smoke: (v) => checkNativeClaudeImage(microvms, smokeImage(v), 'codex', { logs }),
       record: (v) => recordCodexCapability(clients.dynamo, outputs.TableName!, v, NATIVE_CODEX_VERSION),
       log: (line) => console.log(line),
       ...(process.env.GITHUB_STEP_SUMMARY ? { summary: (line: string) => appendFileSync(process.env.GITHUB_STEP_SUMMARY!, `${line}\n`) } : {}),
@@ -152,7 +152,7 @@ async function main() {
         // Both logins only on a version already verified with Codex.
         return capabilities.logins || !capabilities.codex;
       },
-      smoke: (v) => checkNativeClaudeImage(microvms, smokeImage(v), 'shared'),
+      smoke: (v) => checkNativeClaudeImage(microvms, smokeImage(v), 'shared', { logs }),
       record: (v) => recordLoginsCapability(clients.dynamo, outputs.TableName!, v),
       log: (line) => console.log(line),
       ...(process.env.GITHUB_STEP_SUMMARY ? { summary: (line: string) => appendFileSync(process.env.GITHUB_STEP_SUMMARY!, `${line}\n`) } : {}),

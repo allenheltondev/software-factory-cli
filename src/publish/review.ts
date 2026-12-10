@@ -17,7 +17,7 @@
 // Same lease and attempt fence around every write as publication and the revision push.
 import { branchSha, observeLiveHead } from '../poller/head-lag.js';
 import { appendFile } from 'node:fs/promises';
-import { DEFAULT_MAX_REVISIONS, autoMergeMethod, ciSettings, reviewActive, reviseActive, type RepositoryConfig, type UpdraftConfig } from '../config/schema.js';
+import { DEFAULT_MAX_REVISIONS, autoMergeMethod, ciSettings, reviewActive, reviseActive, suggestionMode, type RepositoryConfig, type UpdraftConfig } from '../config/schema.js';
 import { recordError, transaction } from '../db/database.js';
 import {
   beginPrReview,
@@ -41,7 +41,7 @@ import { readStructuredFindings, type StructuredReview } from '../agents/finding
 import { acceptanceGate, assessAcceptance, gateReason, revisionCriteria, type AcceptanceAssessment, type AcceptanceGate } from '../agents/acceptance.js';
 import { previousAssessment, renderAcceptanceChecklist } from './acceptance.js';
 import { diffIndex } from './anchors.js';
-import { answerInThreads, applyFindingState, blockersLeftAfter, inlineComments, revisionFindingsOf, planThreads, recordPostedThreads, renderStructuredReview, verdictContradiction, withoutInline, type ThreadAnswers, type ThreadPlan } from './threads.js';
+import { answerInThreads, applyFindingState, blockersLeftAfter, inlineComments, revisionFindingsOf, planThreads, recordPostedThreads, overrideEnd, renderStructuredReview, verdictContradiction, withoutInline, type ThreadAnswers, type ThreadPlan } from './threads.js';
 import { countRevisions, enqueueRevision, getReviewRequest, revisionJob } from '../db/revisions.js';
 import { GitHubError, type PullRequestReviewSummary, type ReviewCommentInput } from '../github/api.js';
 import { sameLogin, workerLogin } from '../github/identity.js';
@@ -113,6 +113,8 @@ export function renderReview(o: {
   next: string;
   /** Why the reviewer's ready-to-merge is taken as changes requested (the acceptance criteria), if it is. */
   override?: string | null;
+  /** The head is held back for a person (only unverified acceptance criteria stand in the way). */
+  held?: boolean;
   /** The acceptance checklist (acceptance.ts), if the review had criteria to assess. */
   acceptance?: string | null;
   /** What ran the review (run-details.ts selectionLine): fixed words and inline code only. */
@@ -127,7 +129,7 @@ export function renderReview(o: {
     `Automated review of commit ${code(short(o.headSha))} by agent ${inline(o.agent)} (run ${code(o.runId)}). ${reviewFormSentence(o.form)}`,
     '',
     ...(o.selection ? [`<sub>${o.selection}</sub>`, ''] : []),
-    ...(o.override ? [`Updraft: the reviewer wrote ready to merge, but ${inline(o.override)}, so this counts as changes requested.`, ''] : []),
+    ...(o.override ? [`Updraft: the reviewer wrote ready to merge, but ${inline(o.override)}, ${overrideEnd(o.held)}`, ''] : []),
     '**Findings**',
     '',
     safeMarkdown(o.findings.trim() || '(the reviewer wrote no findings)', MAX_FINDINGS),
@@ -141,12 +143,24 @@ export function renderReview(o: {
 export { verdictStatus } from './verdict-status.js';
 
 /** The sentence under the findings: what happens next, as far as the config says. */
-function nextStep(config: UpdraftConfig, repo: RepositoryConfig, verdict: ReviewVerdict, used: number, held: AcceptanceGate | null = null): string {
+function nextStep(config: UpdraftConfig, repo: RepositoryConfig, verdict: ReviewVerdict, used: number, held: AcceptanceGate | null = null, suggestions = 0): string {
   if (held && !held.unmet.length && held.pending.length) {
-    return (
-      'If this is still the head commit, Updraft queues no revision: what is missing is evidence or clarification an agent cannot provide. ' +
-      'A person checks the unverified criteria (or clarifies the issue, which a new review then reads) and merges, or pushes a change for a new review.'
-    );
+    const person =
+      'A person checks the unverified criteria (or clarifies the issue, which a new review then reads) and merges, or pushes a change for a new review.';
+    const mode = suggestions ? suggestionMode(config, repo) : null;
+    const max = repo.maxRevisions ?? DEFAULT_MAX_REVISIONS;
+    if (mode === 'address' && reviseActive(config, repo) && used < max) {
+      return (
+        `If this is still the head commit, Updraft queues one revision for the suggestions (revision ${used + 1} of at most ${max}, unless this pull request already had one); ` +
+        'it cannot provide what the criteria are missing, which is evidence or clarification an agent cannot give. ' +
+        `Its push is reviewed again. ${person}`
+      );
+    }
+    if (mode === 'address' || mode === 'follow-up') {
+      const why = mode === 'follow-up' ? '' : !reviseActive(config, repo) ? ' (revisions are off for this repository)' : ` (this pull request has used its ${max} automatic revision(s))`;
+      return `If this is still the head commit, Updraft queues no revision: the suggestions go to a follow-up issue${why}, and what the criteria are missing is evidence or clarification an agent cannot provide. ${person}`;
+    }
+    return `If this is still the head commit, Updraft queues no revision: what is missing is evidence or clarification an agent cannot provide. ${person}`;
   }
   if (verdict === 'changes-requested') {
     if (!reviseActive(config, repo)) return 'Revisions are off for this repository, so the changes are up to a person.';
@@ -409,7 +423,7 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
               previous: previousAssessment(deps.db, { repoId: job.repoId, prNumber, runId, createdAt: rev.createdAt }),
             })
           : null;
-        const next = nextStep(deps.config, repo, verdict, countRevisions(deps.db, job.repoId, prNumber), holdForPerson ? enforced : null);
+        const next = nextStep(deps.config, repo, verdict, countRevisions(deps.db, job.repoId, prNumber), holdForPerson ? enforced : null, structured?.findings.filter((f) => f.severity !== 'blocker').length ?? 0);
         // How it is submitted (review-form.ts): a comment review, as always, unless a person
         // published the pull request and this worker (the App) may approve or request changes on it.
         const publisher = getPublication(deps.db, watched.sourceRunId)?.publisher ?? null;
@@ -500,6 +514,7 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
               plan: p,
               threads: (key) => threadOf(deps.db, job.repoId, prNumber, key),
               override: override ?? acceptanceOverride,
+              held: holdForPerson,
               next: checklist ? `${checklist}\n\n${next}` : next,
               marker,
               maxBody: MAX_BODY,
@@ -523,7 +538,7 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
           // A block that was read (it held only criteria) is not shown as raw JSON: the checklist says it.
           const findings = reading.structured ? reading.prose : result.findings;
           posted = await create({ commitId: headSha }, (f) =>
-            renderReview({ runId, agent: run.agent, verdict, headSha, findings, next, override: acceptanceOverride, acceptance: checklist, selection, form: f }),
+            renderReview({ runId, agent: run.agent, verdict, headSha, findings, next, override: acceptanceOverride, held: holdForPerson, acceptance: checklist, selection, form: f }),
           );
         }
         if (publisher?.kind === 'user') await dismissOutdatedApprovals(posted);
@@ -660,17 +675,24 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
       const answered = await answerInThreads(threadDeps, { repo: repoRef, prNumber, runId, headSha, round, login, comments: ownComments, answers, stillCurrent });
       if (answered.log.length) await runLog(answered.log);
     }
-    // 4. Ready for the current head, with suggestions open (review.suggestions): their one
-    // revision is queued now, from local state, so it runs before anything else happens to this
-    // head; the suggestion step (suggestions.ts) settles them otherwise, before the checks and the merge.
+    // 4. Ready for the current head, or held back for a person (needs-verification: no revision
+    // answers that, so none would reach its suggestions either), with suggestions open
+    // (review.suggestions): their one revision is queued now, from local state, so it runs before
+    // anything else happens to this head; the suggestion step (suggestions.ts) settles them
+    // otherwise, before the checks and the merge of a ready head. A held head stays held.
     let suggestions: QueueDecision | null = null;
-    if (outcome === 'ready') {
+    const held = outcome === 'needs-verification';
+    if (outcome === 'ready' || held) {
       hold();
       const fresh = getLoopPr(deps.db, job.repoId, prNumber);
-      if (fresh && fresh.headSha === headSha) suggestions = queueSuggestions(deps, repoRef, repo, fresh, { reviewUrl: rev.reviewUrl ?? request.pullRequest.url, worker: login });
+      if (fresh && fresh.headSha === headSha) suggestions = queueSuggestions(deps, repoRef, repo, fresh, { reviewUrl: rev.reviewUrl ?? request.pullRequest.url, worker: login, held });
       if (suggestions?.status === 'queued') {
         revisionJobId = suggestions.jobId;
-        await runLog([`suggestions: revision job ${suggestions.jobId} queued for ${suggestions.count} suggestion(s), before the checks and the merge of ${short(headSha)}`]);
+        await runLog([
+          held
+            ? `suggestions: revision job ${suggestions.jobId} queued for ${suggestions.count} suggestion(s) of ${short(headSha)}; a person still checks its acceptance criteria`
+            : `suggestions: revision job ${suggestions.jobId} queued for ${suggestions.count} suggestion(s), before the checks and the merge of ${short(headSha)}`,
+        ]);
       }
     }
 
@@ -680,7 +702,7 @@ export async function postReview(deps: PublishDeps, runId: string, opts: { signa
     // asks the person, so no comment is added here.
     const status =
       suggestions?.status === 'queued'
-        ? suggestionStatus(prNumber, headSha, suggestions.count, Boolean(autoMergeMethod(deps.config, repo)))
+        ? suggestionStatus(prNumber, headSha, suggestions.count, Boolean(autoMergeMethod(deps.config, repo)), held)
         : verdictStatus(deps.config, repo, outcome, prNumber, headSha);
     if (status && quietFor(deps.config, { repoId: job.repoId, repoFullName })) {
       await noteStatus({ api: deps.api, log }, { repo: repoRef, issue: job.issueNumber, target: { pr: prNumber }, sha: headSha, latest: true, ...(startOf(run) !== undefined ? { at: startOf(run)! } : {}), ...status });

@@ -3,7 +3,9 @@
 //
 // A ready-to-merge verdict can come with non-blocking suggestions. They never hold a head back as
 // blockers do, but they are not left as open threads either. Once the reviewer found the current
-// head ready:
+// head ready (or ready but held back for a person by an acceptance criterion only a person can
+// settle, outcome needs-verification: no other revision reaches its suggestions, and the head
+// stays held for that person whatever happens here):
 //   - address, with the revision budget (maxRevisions) allowing and none had yet: ONE revision of
 //     the pull request applies the suggestions the coding agent agrees with. It is an ordinary
 //     revision (kind `suggestions`, one per pull request: its review id is suggestions:<pr>), so
@@ -26,6 +28,7 @@ import {
   activeRevisionJob,
   clearSuggestIssue,
   getLoopPr,
+  heldForPerson,
   listSuggestionCandidates,
   noteSuggestAttempt,
   observeHead,
@@ -110,19 +113,28 @@ function noRevisionWords(why: NoRevision, max: number): string {
 }
 
 /** The worker's own list of the suggestions, for the revision's "review" body. Titles are the reviewer's. */
-function revisionSummary(headSha: string, open: readonly ReviewFinding[]): string {
+function revisionSummary(headSha: string, open: readonly ReviewFinding[], held = false): string {
   return [
-    `Updraft's reviewer found commit ${headSha} ready to merge and left ${open.length} non-blocking suggestion(s):`,
+    held
+      ? `Updraft's reviewer found no blockers in commit ${headSha} and left ${open.length} non-blocking suggestion(s). Some acceptance criteria still need a person to verify them; that is not this revision's to do.`
+      : `Updraft's reviewer found commit ${headSha} ready to merge and left ${open.length} non-blocking suggestion(s):`,
     ...open.map((f) => `- ${f.key}: ${f.title}${f.path ? ` (${f.path}${f.line !== null ? `:${f.line}` : ''})` : ''}`),
   ].join('\n');
 }
 
 /**
- * For a head the reviewer found ready (the PR's current head, as `pr` has it): queue its one
+ * For a head the reviewer found ready, or held back for a person (the PR's current head, as `pr` has it): queue its one
  * suggestion revision when the repository and the budget allow, or say what to do instead. Local
  * state only: no GitHub request. A head that already has a decision is left as it is.
  */
-export function queueSuggestions(deps: Pick<SuggestionDeps, 'db' | 'config' | 'log' | 'now'>, repo: RepoRef, cfg: RepositoryConfig, pr: LoopPr, o: { reviewUrl: string; worker: string }): QueueDecision {
+export function queueSuggestions(
+  deps: Pick<SuggestionDeps, 'db' | 'config' | 'log' | 'now'>,
+  repo: RepoRef,
+  cfg: RepositoryConfig,
+  pr: LoopPr,
+  /** held: the head is held back for a person (default: as its recorded verdict says). */
+  o: { reviewUrl: string; worker: string; held?: boolean },
+): QueueDecision {
   const { db } = deps;
   const sha = pr.headSha;
   const mode = suggestionMode(deps.config, cfg);
@@ -151,7 +163,7 @@ export function queueSuggestions(deps: Pick<SuggestionDeps, 'db' | 'config' | 'l
 
   const given = pending.slice(0, MAX_REVISION_SUGGESTIONS);
   const recordedAt = new Date((deps.now ?? Date.now)()).toISOString();
-  const trigger = suggestionsTrigger({ prNumber: pr.prNumber, headSha: sha, summary: revisionSummary(sha, given), worker: o.worker, url: o.reviewUrl, recordedAt });
+  const trigger = suggestionsTrigger({ prNumber: pr.prNumber, headSha: sha, summary: revisionSummary(sha, given, o.held ?? heldForPerson(db, pr)), worker: o.worker, url: o.reviewUrl, recordedAt });
   const findings: RevisionFinding[] = given.map((f) => ({ key: f.key, severity: 'suggestion', title: f.title, problem: f.problem, suggestion: f.suggestion, path: f.path, line: f.line, threadUrl: f.commentUrl }));
   const revision: RevisionRequest = {
     trigger: trigger.kind,
@@ -191,7 +203,16 @@ export function queueSuggestions(deps: Pick<SuggestionDeps, 'db' | 'config' | 'l
 }
 
 /** The status comment's line while the suggestion revision is on its way (quiet notifications). */
-export function suggestionStatus(prNumber: number, sha: string, count: number, merges: boolean): { stage: number; title: string; text: string } {
+export function suggestionStatus(prNumber: number, sha: string, count: number, merges: boolean, held = false): { stage: number; title: string; text: string } {
+  if (held) {
+    return {
+      stage: STATUS_STAGE.loop,
+      title: 'Addressing suggestions',
+      text:
+        `The review found \`${shortSha(sha)}\` of PR #${prNumber} done but some acceptance criteria unverified, with ${count} suggestion(s); ` +
+        'a revision applies the ones the coding agent agrees with, then a person checks the criteria and merges.',
+    };
+  }
   return {
     stage: STATUS_STAGE.loop,
     title: 'Addressing suggestions',
@@ -300,7 +321,11 @@ export async function evaluateSuggestions(deps: SuggestionDeps, repo: RepoRef, c
   try {
     startSuggestionsFor(db, candidate.repoId, candidate.prNumber, sha, now);
     const pr = getLoopPr(db, candidate.repoId, candidate.prNumber);
-    if (!pr || pr.state !== 'open' || pr.verdict !== 'ready-to-merge' || pr.verdictSha !== sha || pr.headSha !== sha || pr.suggestSha !== sha) return { status: 'none' };
+    if (!pr || pr.state !== 'open' || pr.verdictSha !== sha || pr.headSha !== sha || pr.suggestSha !== sha) return { status: 'none' };
+    // Ready, or held back for a person (whose suggestions no other revision reaches). A held head
+    // stays held: settling its suggestions sends it on to no check and no merge.
+    const held = heldForPerson(db, pr);
+    if (pr.verdict !== 'ready-to-merge' && !held) return { status: 'none' };
     if (pr.suggestState === 'settled') return { status: 'none' };
     const max = cfg.maxRevisions ?? DEFAULT_MAX_REVISIONS;
     let reason: string;
@@ -337,7 +362,7 @@ export async function evaluateSuggestions(deps: SuggestionDeps, repo: RepoRef, c
     } else {
       // No request for a head with nothing to answer: most heads.
       const login = openSuggestions(db, pr.repoId, pr.prNumber).length ? await workerLogin(deps.api) : '';
-      const decision = queueSuggestions(deps, repo, cfg, pr, { reviewUrl: pr.prUrl, worker: login });
+      const decision = queueSuggestions(deps, repo, cfg, pr, { reviewUrl: pr.prUrl, worker: login, held });
       if (decision.status === 'none') {
         // Nothing to answer on this head: it goes on to its checks and its merge at once.
         setSuggestState(db, pr.repoId, pr.prNumber, sha, { state: 'settled', reason: 'no open suggestions' }, now);
@@ -346,7 +371,7 @@ export async function evaluateSuggestions(deps: SuggestionDeps, repo: RepoRef, c
       if (decision.status === 'wait') return { status: 'waiting', reason: decision.reason };
       if (decision.status === 'queued') {
         if (quietFor(deps.config, { repoId: pr.repoId, repoFullName: repo.fullName })) {
-          await noteStatus({ api: deps.api, log }, { repo, issue: pr.issueNumber, target: { pr: pr.prNumber }, sha, latest: true, at: now(), ...suggestionStatus(pr.prNumber, sha, decision.count, Boolean(autoMergeMethod(deps.config, cfg))) });
+          await noteStatus({ api: deps.api, log }, { repo, issue: pr.issueNumber, target: { pr: pr.prNumber }, sha, latest: true, at: now(), ...suggestionStatus(pr.prNumber, sha, decision.count, Boolean(autoMergeMethod(deps.config, cfg)), held) });
         }
         return { status: 'fixing', jobId: decision.jobId };
       }
@@ -354,8 +379,9 @@ export async function evaluateSuggestions(deps: SuggestionDeps, repo: RepoRef, c
     }
     const done = await settleHead(deps, repo, cfg, pr, sha, reason, log, unlanded);
     if (done.status === 'settled' && released && quietFor(deps.config, { repoId: pr.repoId, repoFullName: repo.fullName })) {
-      // Back to where the review left the head: ready, with its checks or its merge to come.
-      const status = verdictStatus(deps.config, cfg, 'ready', pr.prNumber, sha);
+      // Back to where the review left the head: ready, with its checks or its merge to come, or
+      // held for a person to check its criteria.
+      const status = verdictStatus(deps.config, cfg, held ? 'needs-verification' : 'ready', pr.prNumber, sha);
       if (status) await noteStatus({ api: deps.api, log }, { repo, issue: pr.issueNumber, target: { pr: pr.prNumber }, sha, latest: true, at: now(), ...status });
     }
     return done;

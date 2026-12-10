@@ -6,7 +6,7 @@ import { abandonBrokerJob, createBrokerClient, startBrokerJob } from './broker.m
 import { BROKER_PAYLOAD_VERSION, ISOLATION_CHECK_PAYLOAD_VERSION, parseRunRequest } from './hooks.mjs';
 import { SANDBOX_IMAGE, SANDBOX_RUNTIME, createNftFilter, credentialEndpoints } from './isolation.mjs';
 import { checkImageIsolation, runJob } from './job.mjs';
-import { NATIVE_LOGIN_PORTS, configureNativeJob, parseNativeProviders } from './native-config.mjs';
+import { configureNativeJob, nativeGuardUids, nativeJobFilter, parseNativeProviders } from './native-config.mjs';
 
 const log = (message) => console.log(`[runner] ${message}`);
 
@@ -27,6 +27,9 @@ async function main() {
   // from Cloud's assignment and the run hook, intersected by the root dispatcher. Set only there.
   const nativeProviders = nativeWorker && process.env.UPDRAFT_NATIVE_PROVIDERS !== undefined
     ? parseNativeProviders(process.env.UPDRAFT_NATIVE_PROVIDERS) : undefined;
+  // The worker's own identities, from its root dispatcher (cloud.mjs runnerEnvironment), never the job.
+  const guardText = nativeWorker ? process.env.UPDRAFT_NATIVE_GUARD_UIDS : undefined;
+  delete process.env.UPDRAFT_NATIVE_GUARD_UIDS;
   delete process.env.UPDRAFT_NATIVE_WORKER;
   delete process.env.UPDRAFT_NATIVE_PROVIDER;
   delete process.env.UPDRAFT_NATIVE_PROVIDERS;
@@ -63,14 +66,21 @@ async function main() {
   const hookPort = Number(process.env.HOOK_PORT ?? 9000);
   let isolation;
   try {
-    const endpoints = credentialEndpoints(process.env);
+    // A native worker's sign-in and hook ports: dropped for its own identities only, as its boot
+    // guard does (native-worker/login-ports.mjs). The MicroVM gateway's forwarder reaches them over
+    // loopback as a non-root user that is none of them; "every uid but root" would refuse every
+    // sign-in and lifecycle call from the first job on, since this table outlives the job.
+    // Credential endpoints are dropped for every uid but root either way.
+    const { endpoints, filter } = nativeWorker
+      ? nativeJobFilter({ env: process.env, hookPort, uids: nativeGuardUids(guardText, jobUser.uid) })
+      : (() => { const e = credentialEndpoints(process.env); return { endpoints: e, filter: createNftFilter({ endpoints: e, hookPort }) }; })();
     isolation = {
       runtime: process.env.UPDRAFT_SANDBOX_RUNTIME ?? SANDBOX_RUNTIME,
       image: SANDBOX_IMAGE,
       nodePath: process.execPath,
       endpoints,
       hookPort,
-      filter: createNftFilter({ endpoints, hookPort, ...(nativeWorker ? { localPorts: NATIVE_LOGIN_PORTS } : {}) }),
+      filter,
       nativeWorker,
       ...(nativeProviders ? { nativeProviders } : nativeProvider === 'codex' ? { nativeProvider } : {}),
     };

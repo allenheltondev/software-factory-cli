@@ -1,20 +1,24 @@
 // The sign-in listeners' loopback guard, from boot (docs/shared-subscription-worker.md).
 //
 // Each CLI's sign-in listener (Claude's 8081, Codex's 8082) runs as that CLI's own identity and
-// trusts the MicroVM gateway to have authenticated whoever reaches it. So no local process but
-// root may connect to either: a compromised Claude-identity process must not drive Codex's
-// sign-in, nor the other way round, and neither may a job. The per-job packet filter
+// trusts the MicroVM gateway to have authenticated whoever reaches it. So none of the worker's
+// own non-root identities may connect to either: a compromised Claude-identity process must not
+// drive Codex's sign-in, nor the other way round, and neither may a job. Those identities (the
+// job's and each CLI's) are dropped by UID. Not "every UID but root": the gateway's forwarder
+// delivers the browser's connection, and Lambda's lifecycle calls, over loopback as a non-root
+// user that is not one of the worker's processes, so that rule refused every sign-in. The per-job packet filter
 // (runner/isolation.mjs) also drops these ports, but only while a job runs and only with agent
 // isolation on. This guard is its own root-owned nftables table, installed before any listener
 // or CLI process starts, never removed while the VM lives, and proved before the worker
 // registers: every non-root identity is refused on every listening port, both directions, while
 // root still reaches each (so the refusal is the filter's, not a listener that is not up). If
 // any of that fails, the boot fails: the worker never registers and gets no work.
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync as nodeSpawnSync } from 'node:child_process';
 import { identityCommand } from './service.mjs';
+import { trustedFile } from './policy.mjs';
 import { LOGIN_PORTS } from './browser-login.mjs';
 
 export const LOGIN_PORT_TABLE = 'updraft_login_ports';
@@ -31,10 +35,23 @@ export function nftPath(exists = existsSync) {
   return ['/usr/sbin/nft', '/sbin/nft', '/usr/bin/nft'].find((candidate) => exists(candidate)) ?? '/usr/sbin/nft';
 }
 
+/**
+ * The worker's own non-root identities (the job's, Claude's and, where installed, Codex's), read
+ * from the root-owned worker configuration before the boot can load all of it (loadConfig also
+ * checks the credential homes, which are not mounted yet). Throws, failing the boot, without them.
+ */
+export function guardUids(file = '/etc/updraft-native-worker.json', { trusted = trustedFile, read = readFileSync } = {}) {
+  trusted(file);
+  const c = JSON.parse(read(file, 'utf8'));
+  const uids = [c.workerUid, c.claudeUid, ...(c.codexUid === undefined ? [] : [c.codexUid])];
+  if (uids.some((uid) => !Number.isInteger(uid) || uid < 1000)) throw new Error('the sign-in port guard has no worker identities to drop');
+  return uids;
+}
+
 /** Installs and checks the guard (the sign-in ports and the hook port). Throws, failing the boot, if it is not in place. */
-export async function installLoginPortGuard({ load = () => import('/opt/updraft/runner/isolation.mjs'), nft = nftPath() } = {}) {
+export async function installLoginPortGuard({ load = () => import('/opt/updraft/runner/isolation.mjs'), nft = nftPath(), uids = guardUids() } = {}) {
   const { createNftFilter } = await load();
-  const filter = createNftFilter({ endpoints: [], hookPort: HOOK_PORT, localPorts: PORTS, table: LOGIN_PORT_TABLE, nft });
+  const filter = createNftFilter({ endpoints: [], hookPort: HOOK_PORT, localPorts: PORTS, uids, table: LOGIN_PORT_TABLE, nft });
   const installed = filter.install();
   if (!installed.ok) throw new Error(`the sign-in port guard could not be installed: ${installed.problem}`);
   const checked = filter.check();
@@ -107,4 +124,53 @@ export function workerIdentities(config) {
     { name: 'Claude', uid: config.claudeUid, gid: config.claudeGid },
     ...(config.codexUid === undefined ? [] : [{ name: 'Codex', uid: config.codexUid, gid: config.codexGid }]),
   ];
+}
+
+/**
+ * The guard's drop counters from an `nft list table` listing: packets dropped per guarded port
+ * (each rule is `... tcp dport <port> counter packets <n> bytes <m> drop`). Numbers only.
+ */
+export function guardDrops(listing) {
+  const drops = {};
+  for (const [, port, packets] of `${listing}`.matchAll(/dport (\d+) counter packets (\d+) /g)) {
+    drops[port] = (drops[port] ?? 0) + Number(packets);
+  }
+  return drops;
+}
+
+/**
+ * Every process on the VM as its name (the kernel's 15-character comm, never its arguments,
+ * which can hold a value) and real UID, from /proc/<pid>/status. Counted per name and UID.
+ */
+export function processIdentities({ procRoot = '/proc', readdir = readdirSync, read = readFileSync } = {}) {
+  const seen = new Map();
+  for (const pid of readdir(procRoot).filter((d) => /^\d+$/.test(d))) {
+    let status;
+    try { status = read(`${procRoot}/${pid}/status`, 'utf8'); } catch { continue; }
+    // Kernel threads (kthreadd, pid 2, and its children) are not who connects.
+    if (pid === '2' || /^PPid:\s*2$/m.test(status) || /^Kthread:\s*1$/m.test(status)) continue;
+    const name = /^Name:\s*(.*)$/m.exec(status)?.[1]?.trim();
+    const uid = Number(/^Uid:\s*(\d+)/m.exec(status)?.[1]);
+    if (!name || !Number.isInteger(uid)) continue;
+    const key = `${name}\u0000${uid}`;
+    seen.set(key, { name, uid, count: (seen.get(key)?.count ?? 0) + 1 });
+  }
+  return [...seen.values()].sort((a, b) => a.uid - b.uid || a.name.localeCompare(b.name)).slice(0, 80);
+}
+
+/**
+ * What the guard has dropped, and who runs on the VM: logged a few times after the boot so a
+ * failed release smoke can tell a guard that drops the gateway's connections from a listener the
+ * gateway never tries (native-claude-image-check.ts). Counters and process names only.
+ */
+export function guardReport({ nft = nftPath(), spawnSync = nodeSpawnSync, processes = processIdentities } = {}) {
+  const drops = {};
+  for (const family of ['ip', 'ip6']) {
+    const listed = spawnSync(nft, ['list', 'table', family, LOGIN_PORT_TABLE], { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'ignore'] });
+    if (listed.status !== 0) continue;
+    for (const [port, packets] of Object.entries(guardDrops(listed.stdout))) drops[port] = (drops[port] ?? 0) + packets;
+  }
+  let running = [];
+  try { running = processes(); } catch { /* the drops still say what they say */ }
+  return { drops, processes: running };
 }

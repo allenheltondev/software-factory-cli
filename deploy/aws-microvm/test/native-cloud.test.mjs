@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { assignmentLogins, cloudConfig, cloudLogins, runnerEnvironment, startCloudWorker, TRANSIENT_BUDGET_MS } from '../native-worker/cloud.mjs';
 import { brokerResponse, transientInvokeError } from '../image/runner/worker-control.mjs';
-import { bootPayload } from '../native-worker/hooks.mjs';
+import { bootPayload, cleanUp, failureKind, installJobFilterForSmoke, startupRecord } from '../native-worker/hooks.mjs';
 import { loginRouteFor } from '../native-worker/browser-login.mjs';
 import { nativeConfig, NATIVE_LOGIN_PORTS, NATIVE_RUNTIME, parseNativeProviders } from '../image/runner/native-config.mjs';
 import { LOGIN_PORTS } from '../native-worker/browser-login.mjs';
@@ -255,6 +255,64 @@ describe('root subscription worker Cloud loop', () => {
   });
 });
 
+describe("a failed boot's record names the error's kind, never its value", () => {
+  it('records the class name and Node error code as bare identifiers', () => {
+    expect(failureKind(Object.assign(new TypeError('x'), { code: 'ERR_MODULE_NOT_FOUND' }))).toEqual({ error: 'TypeError', code: 'ERR_MODULE_NOT_FOUND' });
+    expect(failureKind(new Error('secret value'))).toEqual({ error: 'Error' });
+    expect(failureKind(Object.assign(new Error('x'), { code: 'a b/c' }))).toEqual({ error: 'Error' });
+    expect(failureKind('a thrown string')).toEqual({ error: 'string' });
+    expect(failureKind(undefined)).toEqual({ error: 'undefined' });
+  });
+});
+
+describe('a failed boot cleans up without hiding its own error', () => {
+  it('stops every part, and a cleanup failure never throws', async () => {
+    const login = { kill: vi.fn(() => { throw new Error('gone'); }) };
+    const probe = { close: vi.fn(async () => { throw new TypeError('not started'); }) };
+    const service = { close: vi.fn(async () => {}) };
+    await expect(cleanUp([login, login], probe, service)).resolves.toBeUndefined();
+    expect(login.kill).toHaveBeenCalledTimes(2);
+    expect(probe.close).toHaveBeenCalledOnce();
+    expect(service.close).toHaveBeenCalledOnce();
+    await expect(cleanUp([], undefined, undefined)).resolves.toBeUndefined();
+  });
+});
+
+describe("the release smoke's job filter on a signed-out worker", () => {
+  const smoke = (extra) => JSON.stringify({ storage: 'ephemeral', smoke: 'job-filter', cloud: config, ...extra });
+  it('accepts the smoke flag only on a disposable Cloud session', () => {
+    expect(bootPayload(smoke()).smoke).toBe('job-filter');
+    expect(bootPayload(JSON.stringify({ storage: 'ephemeral', cloud: config })).smoke).toBeUndefined();
+    expect(() => bootPayload(JSON.stringify({ storage: 'ephemeral', smoke: 'job-filter' }))).toThrow();
+    expect(() => bootPayload(smoke({ smoke: 'off' }))).toThrow();
+    expect(() => bootPayload(smoke({ smoke: true }))).toThrow();
+    expect(() => bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', smoke: 'job-filter', cloud: config }))).toThrow();
+    expect(() => bootPayload(smoke({ storage: 'efs' }))).toThrow();
+  });
+  it("installs a native job's filter, with the worker's identities and the hook port, and checks it", async () => {
+    const calls = [];
+    const filter = { install: vi.fn(() => ({ ok: true })), check: vi.fn(() => ({ ok: true })) };
+    const load = async () => ({ nativeJobFilter: (options) => { calls.push(options); return { endpoints: ['169.254.170.2'], filter }; } });
+    const result = await installJobFilterForSmoke(config, { load, uids: [1000, 1001, 1002], nft: '/usr/sbin/nft', env: {} });
+    expect(result).toEqual({ uids: [1000, 1001, 1002], endpoints: ['169.254.170.2'] });
+    expect(calls[0]).toMatchObject({ hookPort: 9000, uids: [1000, 1001, 1002], nft: '/usr/sbin/nft' });
+    expect(filter.install).toHaveBeenCalledOnce();
+    expect(filter.check).toHaveBeenCalledOnce();
+  });
+  it('fails the boot when the filter cannot be installed or is not in place', async () => {
+    const loadWith = (filter) => async () => ({ nativeJobFilter: () => ({ endpoints: [], filter }) });
+    const options = { uids: [1000], nft: '/usr/sbin/nft', env: {} };
+    await expect(installJobFilterForSmoke(config, { ...options, load: loadWith({ install: () => ({ ok: false, problem: 'nft exited 1' }), check: () => ({ ok: true }) }) }))
+      .rejects.toThrow("the sign-in port guard's job filter could not be installed: nft exited 1");
+    await expect(installJobFilterForSmoke(config, { ...options, load: loadWith({ install: () => ({ ok: true }), check: () => ({ ok: false, problems: ['no rule drops uid 1000 traffic to 8081'] }) }) }))
+      .rejects.toThrow("the sign-in port guard's job filter is not in place: no rule drops uid 1000 traffic to 8081");
+    await expect(installJobFilterForSmoke(config, { ...options, load: async () => { throw new Error("Cannot find package 'yaml'\nat x"); } }))
+      .rejects.toThrow("the sign-in port guard's job filter failed (load the runner): Error: Cannot find package 'yaml'");
+    await expect(installJobFilterForSmoke(config, { ...options, load: loadWith({ install: () => ({ ok: true }), check: () => { throw new TypeError('x is not iterable'); } }) }))
+      .rejects.toThrow("the sign-in port guard's job filter failed (check): TypeError: x is not iterable");
+  });
+});
+
 // #125: a Codex session runs on the same image; its run hook names the provider, Claude's does not.
 describe('a Codex session on the subscription worker image', () => {
   const codex = { ...config, provider: 'codex' };
@@ -400,6 +458,22 @@ describe('a shared subscription session holding the Claude and ChatGPT logins', 
       .toEqual(['no rule drops non-root traffic to local port 8081 (sign-in listener)']);
     expect(() => filterRules({ endpoints: [], hookPort: 9000, localPorts: [9000] })).toThrow();
   });
+  it('drops exactly the named uids where given, as nft lists the rule, and endpoints still for every uid but root', () => {
+    const named = filterRules({ endpoints: [{ address: '169.254.169.254', family: 4 }], hookPort: 9000, localPorts: [8081], uids: [1002, 1000, 1001, 1000] });
+    expect(named.map((r) => r.text)).toEqual([
+      'meta skuid != 0 ip daddr 169.254.169.254 counter drop',
+      'meta skuid { 1000, 1001, 1002 } oifname "lo" tcp dport 9000 counter drop',
+      'meta skuid { 1000, 1001, 1002 } oifname "lo" tcp dport 8081 counter drop',
+    ]);
+    expect(filterRules({ endpoints: [], localPorts: [8081], uids: [1001] })[0].text).toBe('meta skuid 1001 oifname "lo" tcp dport 8081 counter drop');
+    const listed = (rule) => `table ip t {\n\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n\t\t${rule}\n\t}\n}`;
+    const o = { endpoints: [], localPorts: [8081], uids: [1000, 1001] };
+    expect(missingRules(listed('meta skuid { 1000, 1001 } oifname "lo" tcp dport 8081 counter packets 0 bytes 0 drop'), o)).toEqual([]);
+    // A rule for other uids, or the old every-uid-but-root rule, is not this one.
+    expect(missingRules(listed('meta skuid { 1000, 10011 } oifname "lo" tcp dport 8081 counter packets 0 bytes 0 drop'), o)).toEqual(['no rule drops uid 1000, 1001 traffic to local port 8081 (sign-in listener)']);
+    expect(missingRules(listed('meta skuid != 0 oifname "lo" tcp dport 8081 counter packets 0 bytes 0 drop'), o)).toHaveLength(1);
+    for (const uids of [[], [0, 1000], [1.5]]) expect(() => filterRules({ endpoints: [], localPorts: [8081], uids })).toThrow('not unprivileged');
+  });
   it('mounts Codex\'s own access point on a persistent worker', () => {
     expect(bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', codexAccessPointId: 'fsap-87654321' })).codexAccessPointId).toBe('fsap-87654321');
     expect(() => bootPayload(JSON.stringify({ fileSystemId: 'fs-12345678', accessPointId: 'fsap-12345678', codexAccessPointId: 'fsap-12345678' }))).toThrow();
@@ -536,5 +610,38 @@ describe('broker invocation classification', () => {
     // A plain refusal of a poll stays final.
     const refusedPoll = (() => { try { brokerResponse({ Payload: Buffer.from(JSON.stringify({ ok: false })) }, 'poll'); } catch (e) { return e; } })();
     expect(refusedPoll.transient).toBeUndefined();
+  });
+});
+
+describe('startup records (the release smoke reads them)', () => {
+  it('names the phase the boot entered, and ready, and nothing else', () => {
+    expect(JSON.parse(startupRecord('sign-in-port-check'))).toEqual({ workerStartup: 'phase', phase: 'sign-in-port-check' });
+    expect(JSON.parse(startupRecord('ready'))).toEqual({ workerStartup: 'ready' });
+    // The job filter's step is also a phase: its marker has no report, and must not throw.
+    expect(JSON.parse(startupRecord('job-filter'))).toEqual({ workerStartup: 'phase', phase: 'job-filter' });
+    expect(JSON.parse(startupRecord('job-filter', { uids: [1000, 1001], endpoints: ['169.254.170.2'] }))).toEqual({ workerStartup: 'job-filter', uids: [1000, 1001], endpoints: 1 });
+    expect(JSON.parse(startupRecord('lifecycle', { route: '/aws/lambda-microvms/runtime/v1/terminate' }))).toEqual({ workerStartup: 'lifecycle', route: '/aws/lambda-microvms/runtime/v1/terminate' });
+  });
+});
+
+describe('the sign-in guard report', () => {
+  it('counts drops per guarded port, across both tables, and names processes without their arguments', async () => {
+    const { guardDrops, guardReport, processIdentities } = await import('../native-worker/login-ports.mjs');
+    const rule = (port, n) => `meta skuid != 0 oifname "lo" tcp dport ${port} counter packets ${n} bytes ${n * 60} drop`;
+    expect(guardDrops([rule(8081, 4), rule(9000, 0)].join('\n'))).toEqual({ 8081: 4, 9000: 0 });
+    const spawnSync = (_nft, args) => ({ status: 0, stdout: args[2] === 'ip' ? rule(8081, 4) : rule(8081, 1) });
+    expect(guardReport({ nft: 'nft', spawnSync, processes: () => [] })).toEqual({ drops: { 8081: 5 }, processes: [] });
+    const files = {
+      '/p/1/status': 'Name:\tsystemd\nPPid:\t0\nUid:\t0\t0\t0\t0\n',
+      '/p/2/status': 'Name:\tkthreadd\nPPid:\t0\nUid:\t0\t0\t0\t0\n',
+      '/p/9/status': 'Name:\tkworker/0\nPPid:\t2\nUid:\t0\t0\t0\t0\n',
+      '/p/40/status': 'Name:\tnode\nPPid:\t1\nUid:\t1001\t1001\t1001\t1001\n',
+      '/p/41/status': 'Name:\tnode\nPPid:\t1\nUid:\t1001\t1001\t1001\t1001\n',
+    };
+    const read = (f) => { if (!(f in files)) throw new Error('gone'); return files[f]; };
+    expect(processIdentities({ procRoot: '/p', readdir: () => ['1', '2', '9', '40', '41', '42', 'self'], read })).toEqual([
+      { name: 'systemd', uid: 0, count: 1 },
+      { name: 'node', uid: 1001, count: 2 },
+    ]);
   });
 });
