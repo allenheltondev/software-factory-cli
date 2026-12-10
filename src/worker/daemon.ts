@@ -306,79 +306,86 @@ export async function runDaemon(deps: DaemonDeps): Promise<void> {
     };
     runLog.info('run started', { repo: job.repoFullName, issue: job.issueNumber, pool: run.pool, logPath: run.logPath });
     const done = (async () => {
-      let result: ExecutionResult;
+      // The trace's root span is sent when it ends: always, even when a step below throws, or
+      // every span already sent hangs from a root Honeycomb never gets.
+      let traceOutcome: string | undefined;
       try {
-        result = await executor.execute(claim, ctx);
-      } catch (err) {
-        result = { outcome: err instanceof StartFailedError ? 'start_failed' : 'failed', error: message(err) };
-      }
-      if (result.summary) {
+        let result: ExecutionResult;
         try {
-          setRunSummary(db, run.id, result.summary);
+          result = await executor.execute(claim, ctx);
         } catch (err) {
-          runLog.error('could not record run summary', { error: message(err) });
+          result = { outcome: err instanceof StartFailedError ? 'start_failed' : 'failed', error: message(err) };
         }
-      }
-      // What was recorded can differ from what the executor reported: a run the user canceled
-      // closes as canceled even if its agent finished first, and a run another worker already
-      // reconciled is left as that worker recorded it.
-      let finished: FinishedRun | null = null;
-      let policyRequeued = false;
-      try {
-        // Opt-in policy (usage limits, escalation): may close a clean-exit pre-edit deferral as
-        // failed and put the job back instead of failing it. A no-op without that configuration.
-        let policy: PolicyOutcome = { outcome: result.outcome, error: result.error ?? null };
-        if (config.capacity || hasEscalation(config)) {
+        if (result.summary) {
           try {
-            policy = decideFailureHandling(db, config, job, run, result, now());
+            setRunSummary(db, run.id, result.summary);
           } catch (err) {
-            runLog.error('could not apply failure policy; recording the run as reported', { error: message(err) });
+            runLog.error('could not record run summary', { error: message(err) });
           }
         }
-        // A wait the run declared is recorded with it, so the run is never succeeded without it.
-        const waitSettings = result.dependency && policy.outcome === 'succeeded' ? dependencyWaitSettings(job) : null;
-        finished = finishRun(db, run.id, {
-          outcome: policy.outcome,
-          error: policy.error ?? null,
-          now,
-          ...(policy.handling ? { handling: policy.handling } : {}),
-          ...(result.dependency && waitSettings
-            ? { dependency: { ...result.dependency, firstCheckAt: new Date(now() + Math.min(waitSettings.checkIntervalMs, waitSettings.maxWaitMs)).toISOString() } }
-            : {}),
-        });
-        policyRequeued = !!policy.handling && getJob(db, job.id)?.status === 'queued';
-        if (policy.handling) runLog.info('failure policy applied', { kind: policy.handling.kind, detail: policy.error ?? undefined });
-        if (finished?.canceledByUser) runLog.info('run canceled by user', { executorOutcome: result.outcome });
-        else runLog.info('run finished', { outcome: result.outcome, ...(result.error ? { error: result.error } : {}) });
-      } catch (err) {
-        runLog.error('could not record run result', { error: message(err) });
+        // What was recorded can differ from what the executor reported: a run the user canceled
+        // closes as canceled even if its agent finished first, and a run another worker already
+        // reconciled is left as that worker recorded it.
+        let finished: FinishedRun | null = null;
+        let policyRequeued = false;
+        try {
+          // Opt-in policy (usage limits, escalation): may close a clean-exit pre-edit deferral as
+          // failed and put the job back instead of failing it. A no-op without that configuration.
+          let policy: PolicyOutcome = { outcome: result.outcome, error: result.error ?? null };
+          if (config.capacity || hasEscalation(config)) {
+            try {
+              policy = decideFailureHandling(db, config, job, run, result, now());
+            } catch (err) {
+              runLog.error('could not apply failure policy; recording the run as reported', { error: message(err) });
+            }
+          }
+          // A wait the run declared is recorded with it, so the run is never succeeded without it.
+          const waitSettings = result.dependency && policy.outcome === 'succeeded' ? dependencyWaitSettings(job) : null;
+          finished = finishRun(db, run.id, {
+            outcome: policy.outcome,
+            error: policy.error ?? null,
+            now,
+            ...(policy.handling ? { handling: policy.handling } : {}),
+            ...(result.dependency && waitSettings
+              ? { dependency: { ...result.dependency, firstCheckAt: new Date(now() + Math.min(waitSettings.checkIntervalMs, waitSettings.maxWaitMs)).toISOString() } }
+              : {}),
+          });
+          policyRequeued = !!policy.handling && getJob(db, job.id)?.status === 'queued';
+          if (policy.handling) runLog.info('failure policy applied', { kind: policy.handling.kind, detail: policy.error ?? undefined });
+          if (finished?.canceledByUser) runLog.info('run canceled by user', { executorOutcome: result.outcome });
+          else runLog.info('run finished', { outcome: result.outcome, ...(result.error ? { error: result.error } : {}) });
+        } catch (err) {
+          runLog.error('could not record run result', { error: message(err) });
+        }
+        // The run is closed (its slot is free); publishing it is a separate step with its own record.
+        // A run that waits on another pull request publishes nothing; its issue hears about the wait.
+        if (finished?.dependency) {
+          runLog.info('run waits on another pull request', { on: `${finished.dependency.repo}#${finished.dependency.number}` });
+          if (deps.dependencyWatcher) await deps.dependencyWatcher.afterRun(run.id, controller.signal);
+        } else if (finished?.outcome === 'succeeded' && deps.publisher) {
+          await deps.publisher.afterRun(run.id, controller.signal);
+        }
+        // How a succeeded run that opened no pull request rests (quiet notifications).
+        if (finished?.outcome === 'succeeded' && deps.assignmentCommenter?.finished) {
+          await deps.assignmentCommenter.finished(job, run, controller.signal).catch((err: unknown) => runLog.error('status comment crashed', { error: message(err) }));
+        }
+        // Not for interrupted runs: the worker is stopping, and whoever stops it is there to retry.
+        // Decided by what was recorded: a run the user canceled is closed as canceled whatever the
+        // executor reported, and must not be announced as a failure.
+        if (finished && !policyRequeued && !finished.canceledByUser && (finished.outcome === 'failed' || finished.outcome === 'start_failed') && deps.failureCommenter) {
+          await deps.failureCommenter.afterRun(run.id, controller.signal);
+        }
+        // The issue's live status comment no longer says a worker is on it (quiet notifications).
+        if (finished && !policyRequeued && (finished.canceledByUser || finished.outcome === 'failed' || finished.outcome === 'start_failed') && deps.assignmentCommenter?.ended) {
+          await deps.assignmentCommenter
+            .ended(job, run, controller.signal, finished.canceledByUser ? 'canceled' : 'failed')
+            .catch((err: unknown) => runLog.error('status comment crashed', { error: message(err) }));
+        }
+        traceOutcome = finished?.outcome ?? result.outcome;
+      } finally {
+        // After publishing and commenting, so the trace has Updraft's own steps too.
+        if (runTrace) await runTrace.end(traceOutcome ?? 'failed');
       }
-      // The run is closed (its slot is free); publishing it is a separate step with its own record.
-      // A run that waits on another pull request publishes nothing; its issue hears about the wait.
-      if (finished?.dependency) {
-        runLog.info('run waits on another pull request', { on: `${finished.dependency.repo}#${finished.dependency.number}` });
-        if (deps.dependencyWatcher) await deps.dependencyWatcher.afterRun(run.id, controller.signal);
-      } else if (finished?.outcome === 'succeeded' && deps.publisher) {
-        await deps.publisher.afterRun(run.id, controller.signal);
-      }
-      // How a succeeded run that opened no pull request rests (quiet notifications).
-      if (finished?.outcome === 'succeeded' && deps.assignmentCommenter?.finished) {
-        await deps.assignmentCommenter.finished(job, run, controller.signal).catch((err: unknown) => runLog.error('status comment crashed', { error: message(err) }));
-      }
-      // Not for interrupted runs: the worker is stopping, and whoever stops it is there to retry.
-      // Decided by what was recorded: a run the user canceled is closed as canceled whatever the
-      // executor reported, and must not be announced as a failure.
-      if (finished && !policyRequeued && !finished.canceledByUser && (finished.outcome === 'failed' || finished.outcome === 'start_failed') && deps.failureCommenter) {
-        await deps.failureCommenter.afterRun(run.id, controller.signal);
-      }
-      // The issue's live status comment no longer says a worker is on it (quiet notifications).
-      if (finished && !policyRequeued && (finished.canceledByUser || finished.outcome === 'failed' || finished.outcome === 'start_failed') && deps.assignmentCommenter?.ended) {
-        await deps.assignmentCommenter
-          .ended(job, run, controller.signal, finished.canceledByUser ? 'canceled' : 'failed')
-          .catch((err: unknown) => runLog.error('status comment crashed', { error: message(err) }));
-      }
-      // After publishing and commenting, so the trace has Updraft's own steps too.
-      if (runTrace) await runTrace.end(finished?.outcome ?? result.outcome);
     })().finally(() => {
       inFlight.delete(run.id);
       wake.notify();

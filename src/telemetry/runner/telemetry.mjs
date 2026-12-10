@@ -24,7 +24,7 @@
 // opts in (`captureContent`), always redacted with the job's keys and key-shaped patterns, and
 // cut to MAX_ATTRIBUTE_CHARS. Without it, spans hold names, ids, timings, token counts, outcomes
 // and the verify commands (which are configuration, not content).
-/* global AbortSignal */
+/* global AbortController, AbortSignal */
 import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -63,7 +63,13 @@ export const MAX_ATTRIBUTE_CHARS = 16 * 1024;
 const MAX_RUNS = 64;
 /** The most of a run's prompt that is read. */
 const MAX_PROMPT_BYTES = 256 * 1024;
-const MAX_SPANS_PER_RUN = 20000;
+export const MAX_SPANS_PER_RUN = 20000;
+/**
+ * Subagents per run that get their own span (and their Task call kept as its parent) whatever the
+ * span cap; past it a subagent's spans hang from the run's agent span. A bound on what the
+ * transcript (job-controlled) can make the tracer send ahead of everything else.
+ */
+export const MAX_SUBAGENTS_PER_RUN = 64;
 /** Span events per span at most; past it they are counted, not kept. */
 export const MAX_EVENTS_PER_SPAN = 256;
 /** The most of one verify command's output that is kept for reading its test counts. */
@@ -144,7 +150,7 @@ export function otlpRequest(spans, resource) {
  */
 export function createLocalExporter() {
   const stats = { exported: 0, failed: 0, dropped: 0, requests: 0, lastError: null, lastOkAt: null };
-  return { stats, local: true, push() {}, flush: async () => {}, pending: () => 0, accepted: () => true };
+  return { stats, local: true, push() {}, flush: async () => {}, shutdown: async () => {}, pending: () => 0, accepted: () => true };
 }
 
 /**
@@ -170,6 +176,17 @@ async function rejectedSpans(res, size) {
  */
 export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName = 'x-honeycomb-team', headers: extraHeaders = {}, resource, redact = (t) => t, fetch: fetchImpl = globalThis.fetch, log = () => {}, timeoutMs = 10_000, now = Date.now }) {
   const queue = [];
+  /*
+   * Parent spans end after their children, so they would be queued behind them: behind a long
+   * queue a short stop budget would lose them, and the trace in Honeycomb would have no root.
+   * They are sent ahead instead, in two tiers. `top`: the job's root and each run's invoke_agent
+   * and verification span, never dropped for room (one root, at most two per run, and at most
+   * MAX_RUNS runs). `parents`: each subagent and the Task call that started it, at most
+   * 2 * MAX_SUBAGENTS_PER_RUN per run, dropped for room only after every ordinary span; their
+   * budget keeps them far below MAX_QUEUED_SPANS, so a sent child never loses its parent this way.
+   */
+  const top = [];
+  const parents = [];
   // The one way out: every string of every span, and of the resource, passes the job's redactor
   // here, whatever produced it (a span name, a tool or model name read from the transcript, an
   // id, a URL). Content was redacted when it was recorded too; redacting twice changes nothing.
@@ -183,8 +200,44 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
   const base = (endpoint ?? '').replace(/\/+$/, '');
   const url = tracesUrl ?? (/\/v1\/traces$/.test(base) ? base : `${base}/v1/traces`);
 
-  async function post(batch) {
+  /**
+   * Aborted to cut the request in flight short (shutdown): its batch goes back on its queues.
+   * Each flush runs under the controller that was current when it started.
+   */
+  let interrupt = new AbortController();
+  /** When the last request must be answered by (Date.now ms); Infinity until shutdown. */
+  let deadline = Infinity;
+  const left = () => deadline - Date.now();
+
+  /** Waits `ms`, or less when `signal` aborts. */
+  const pause = (ms, signal) =>
+    new Promise((resolve) => {
+      if (signal.aborted) return resolve();
+      const timer = setTimeout(done, ms);
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+      }
+      signal.addEventListener('abort', done, { once: true });
+    });
+
+  /** Puts an interrupted batch back where its spans came from, at the front. */
+  function requeue(parts) {
+    top.unshift(...parts.top);
+    parents.unshift(...parts.parents);
+    queue.unshift(...parts.rest);
+  }
+
+  async function post(parts, signal) {
+    const batch = [...parts.top, ...parts.parents, ...parts.rest];
     for (let attempt = 1; attempt <= 3; attempt++) {
+      if (signal.aborted) return requeue(parts);
+      const time = Math.min(timeoutMs, left());
+      if (time <= 0) {
+        stats.lastError = 'out of time';
+        break;
+      }
       try {
         stats.requests += 1;
         const res = await fetchImpl(url, {
@@ -193,7 +246,7 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
           body: JSON.stringify(otlpRequest(batch, cleanResource)),
           // A redirect is an answer, never followed: the key goes only where it was checked.
           redirect: 'manual',
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.any([AbortSignal.timeout(time), signal]),
         });
         if (res.ok) {
           // OTLP answers a partial success with 200 and how many spans it rejected, not which:
@@ -212,32 +265,77 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
         stats.lastError = `HTTP ${res.status}`;
         if (res.status < 500 && res.status !== 429) break;
       } catch (error) {
+        if (signal.aborted) return requeue(parts);
         stats.lastError = error?.name === 'TimeoutError' ? 'timeout' : (error?.name ?? 'error');
       }
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt * attempt));
+      const wait = 500 * attempt * attempt;
+      if (attempt < 3) {
+        if (wait >= left()) break;
+        await pause(wait, signal);
+      }
     }
     stats.failed += batch.length;
     log(`agent telemetry: ${batch.length} span(s) not sent (${stats.lastError})`);
   }
 
+  const queued = () => top.length + parents.length + queue.length;
+
+  /** Past MAX_QUEUED_SPANS in all, the oldest ordinary spans go; subagent parents only when none is left; the top tier never. */
+  function bound() {
+    let over = queued() - MAX_QUEUED_SPANS;
+    if (over <= 0) return;
+    const ordinary = Math.min(over, queue.length);
+    queue.splice(0, ordinary);
+    over -= ordinary;
+    const subagent = Math.min(Math.max(0, over), parents.length);
+    parents.splice(0, subagent);
+    stats.dropped += ordinary + subagent;
+  }
+
+  function flush() {
+    const signal = interrupt.signal;
+    sending = sending.then(async () => {
+      while (!signal.aborted && queued()) {
+        // The top tier in a request of its own, so the root's first attempt never waits on, or
+        // fails with, a large batch of children.
+        if (top.length) {
+          await post({ top: top.splice(0, EXPORT_BATCH), parents: [], rest: [] }, signal);
+          continue;
+        }
+        const p = parents.splice(0, EXPORT_BATCH);
+        await post({ top: [], parents: p, rest: queue.splice(0, EXPORT_BATCH - p.length) }, signal);
+      }
+    });
+    return sending;
+  }
+
   return {
     stats,
-    push(span) {
-      queue.push(redactSpan(span, redact));
-      if (queue.length > MAX_QUEUED_SPANS) {
-        const over = queue.length - MAX_QUEUED_SPANS;
-        queue.splice(0, over);
-        stats.dropped += over;
-      }
+    /**
+     * `priority`: 'top' for the job's root and a run's invoke_agent or verification span, sent
+     * before anything else; 'parent' for a subagent and its Task call, sent next; none for the rest.
+     */
+    push(span, { priority } = {}) {
+      (priority === 'top' ? top : priority === 'parent' ? parents : queue).push(redactSpan(span, redact));
+      bound();
     },
     /** Sends everything queued so far (one request at a time). */
-    flush() {
-      sending = sending.then(async () => {
-        while (queue.length) await post(queue.splice(0, EXPORT_BATCH));
-      });
-      return sending;
+    flush,
+    /**
+     * The last send, within `budgetMs`: the request in flight (perhaps an ordinary batch on its
+     * second retry) is cut short and put back, then the top tier goes in a request of its own,
+     * then the subagent parents, then the rest, with no
+     * request or retry wait outlasting the budget.
+     */
+    async shutdown(budgetMs) {
+      deadline = Date.now() + Math.max(0, budgetMs);
+      const previous = interrupt;
+      interrupt = new AbortController();
+      previous.abort();
+      await sending.catch(() => {});
+      await flush();
     },
-    pending: () => queue.length,
+    pending: queued,
     /** Whether Honeycomb accepted this span: false while it is queued, and when its batch failed or was dropped. */
     accepted: (spanId) => accepted.has(spanId),
   };
@@ -534,13 +632,14 @@ export function createBehavior() {
  * Lines come with the time they were read (`at`), which is when they were written, give or take
  * a poll.
  */
-export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, redact, emit, readPrompt }) {
+export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, redact, emit, readPrompt, maxSpans = MAX_SPANS_PER_RUN, maxSubagents = MAX_SUBAGENTS_PER_RUN }) {
   const h = { kind: 'implement' };
   let phase = 'header';
   let agentSpan = null;
   let verifySpan = null;
   let verifyStep = null;
   let spans = 0;
+  let subagents = 0;
   /** Claude: agent contexts by parent tool use id ('' for the main agent). */
   const contexts = new Map();
   /** Open tool spans by tool call id. */
@@ -598,8 +697,10 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     if (span.ended) return;
     span.ended = true;
     span.end = Math.max(span.start, span.end ?? at);
-    if (spans++ < MAX_SPANS_PER_RUN) {
-      emit(span);
+    // A parent ends after its children: past the cap it is still sent, or they would hang from nothing.
+    const priority = span === agentSpan || span === verifySpan ? 'top' : span.parent === true ? 'parent' : undefined;
+    if (priority || spans++ < maxSpans) {
+      emit(span, priority);
       noteMark(span);
     }
   }
@@ -758,12 +859,24 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       const tool = tools.get(key);
       const type = typeof tool?.input?.subagent_type === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(tool.input.subagent_type) ? tool.input.subagent_type : 'subagent';
       const name = laneName(type);
+      if (subagents >= maxSubagents || !agentSpan) {
+        // Past the budget: no span of its own (its spans hang from the run's agent span, which is
+        // always sent). A stand-in already ended, so it is never sent.
+        const standIn = { traceId, spanId: agentSpan?.spanId ?? rootSpanId, name: `invoke_agent ${name}`, start: at, attributes: {}, ended: true };
+        ctx = { span: standIn, name, last: at, chat: null, pendingInput: [], sub: true };
+        contexts.set(key, ctx);
+        return ctx;
+      }
+      subagents += 1;
+      // The Task call is the subagent's parent: it is sent whatever the span cap, like the subagent.
+      if (tool) tool.span.parent = true;
       const span = {
         traceId,
         spanId: newSpanId(),
         parentSpanId: tool?.span.spanId ?? agentSpan?.spanId ?? rootSpanId,
         name: `invoke_agent ${name}`,
         kind: KIND_INTERNAL,
+        parent: true,
         start: tool?.span.start ?? at,
         attributes: { ...base(name), 'gen_ai.operation.name': 'invoke_agent', 'gen_ai.agent.description': content(tool?.input?.description) },
       };
@@ -1482,7 +1595,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
  * reads what is left, ends the job's root span with what the summary says, and sends the rest
  * within `budgetMs`. Never throws.
  */
-export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: givenConfineTo = null, onlyRun = null, exporter, captureContent = false, redact = (t) => t, now = Date.now, log = () => {}, pollMs = TELEMETRY_POLL_MS, exportMs = EXPORT_INTERVAL_MS, fsImpl = fs, startedAt: jobStartedAt, traceId: givenTraceId }) {
+export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: givenConfineTo = null, onlyRun = null, exporter, captureContent = false, redact = (t) => t, now = Date.now, log = () => {}, pollMs = TELEMETRY_POLL_MS, exportMs = EXPORT_INTERVAL_MS, fsImpl = fs, startedAt: jobStartedAt, traceId: givenTraceId, limits = {} }) {
   const traceId = typeof givenTraceId === 'string' && /^[0-9a-f]{32}$/.test(givenTraceId) ? givenTraceId : newTraceId();
   const rootSpanId = newSpanId();
   // The job's start (before the tracer existed: isolation, the state, the coalescing wait), when the runner knows it.
@@ -1493,9 +1606,9 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
   let exportTimer = null;
   let polling = Promise.resolve();
 
-  const emit = (span) => {
+  const emit = (span, priority) => {
     stats.spans += 1;
-    exporter.push(span);
+    exporter.push(span, priority ? { priority } : {});
   };
 
   // Run logs are written by the job user, and the tracer runs as root and sends what it reads:
@@ -1619,6 +1732,8 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
             captureContent,
             redact,
             emit,
+            ...(limits.spansPerRun ? { maxSpans: limits.spansPerRun } : {}),
+            ...(limits.subagentsPerRun !== undefined ? { maxSubagents: limits.subagentsPerRun } : {}),
             readPrompt: async () => {
               // Capped before it is read, not after.
               const opened = await openConfined(name, 'prompt.md');
@@ -1782,9 +1897,9 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
               'updraft.change.test_files': lastChange?.testFiles,
               ...(failed ? { 'error.type': outcome ?? 'unknown' } : {}),
             },
-          });
+          }, 'top');
         }
-        await Promise.race([exporter.flush(), new Promise((r) => setTimeout(r, budgetMs).unref?.())]);
+        await Promise.race([exporter.shutdown ? exporter.shutdown(budgetMs) : exporter.flush(), new Promise((r) => setTimeout(r, budgetMs).unref?.())]);
       } catch (error) {
         log(`agent telemetry: ${error?.message ?? error}`);
       }
