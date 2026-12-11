@@ -785,11 +785,21 @@ export interface Overview {
   };
 }
 
+/** A page of a job's log: its bytes [start, end) of `size`. The page before it ends at `start`. */
 export interface JobLog {
   name: string;
   text: string;
   size: number;
+  start: number;
+  end: number;
+  /** There is more before it (start > 0). */
   truncated: boolean;
+}
+
+/** Which page: at most `limit` bytes (the server's default, 64 KiB, when absent), ending at byte `before` (an earlier page's `start`), or at the log's end. */
+export interface JobLogPage {
+  before?: number;
+  limit?: number;
 }
 
 // A tenant's configuration (server/src/tenants/console.ts and config-service.ts).
@@ -1003,8 +1013,13 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
     queue: (installationId: number, limit = 100) => request<{ queue: JobView[] }>(`/installations/${installationId}/queue?limit=${limit}`),
     resumeJob: (installationId: number, jobId: string) => request<{ resumed: true }>(`/installations/${installationId}/jobs/${encodeURIComponent(jobId)}/resume`, { method: 'POST' }),
     /** The end of a log; throws ApiError `log_expired` (410) once it is past the retention. */
-    jobLog: (installationId: number, jobId: string, name: string) =>
-      request<JobLog>(`/installations/${installationId}/jobs/${encodeURIComponent(jobId)}/logs/${encodeURIComponent(name)}`),
+    jobLog: (installationId: number, jobId: string, name: string, page: JobLogPage = {}) => {
+      const q = new URLSearchParams();
+      if (page.before !== undefined) q.set('before', String(page.before));
+      if (page.limit !== undefined) q.set('limit', String(page.limit));
+      const qs = q.toString();
+      return request<JobLog>(`/installations/${installationId}/jobs/${encodeURIComponent(jobId)}/logs/${encodeURIComponent(name)}${qs ? `?${qs}` : ''}`);
+    },
     telemetry: (installationId: number) => request<TelemetryView>(`/installations/${installationId}/telemetry`),
     updateTelemetry: (installationId: number, input: { enabled?: boolean; serviceName?: string; captureContent?: boolean; links?: TelemetryLinks }) =>
       request<TelemetryView>(`/installations/${installationId}/telemetry`, { method: 'PUT', body: JSON.stringify(input) }),

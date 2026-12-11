@@ -50,7 +50,7 @@ import type { RegistryPolicyService } from './native/registries.js';
  *   GET    /api/v1/installations/:id/jobs?limit=                recent jobs and how each ended
  *   GET    /api/v1/installations/:id/jobs/:jobId                one job, with its deliveries
  *   POST   /api/v1/installations/:id/jobs/:jobId/retry          run a job that did not finish its work again: 202 { jobId } of the new job
- *   GET    /api/v1/installations/:id/jobs/:jobId/logs/:name     the end of updraft.log or run.log
+ *   GET    /api/v1/installations/:id/jobs/:jobId/logs/:name     a page of updraft.log or run.log (?before=&limit=, bytes; default its last 64 KiB)
  *
  * A tenant's repository readiness (tenants/readiness-service.ts), members only, read only:
  *   GET    /api/v1/installations/:id/readiness?refresh=1        per repository: verified, failing (with the fix) or
@@ -501,7 +501,13 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
     });
     app.get('/v1/installations/:id/jobs/:jobId/logs/:name', async (c) => {
       const id = positive(c.req.param('id'));
-      return id ? c.json(await status.log(c.get('caller'), id, c.req.param('jobId'), c.req.param('name'))) : c.json({ error: 'not_found' }, 404);
+      if (!id) return c.json({ error: 'not_found' }, 404);
+      // A page: `limit` bytes at most, ending at byte `before` (an earlier page's `start`); both optional.
+      const int = (raw: string | undefined) => (raw === undefined ? undefined : /^\d{1,15}$/.test(raw) ? Number(raw) : NaN);
+      const before = int(c.req.query('before'));
+      const limit = int(c.req.query('limit'));
+      if (Number.isNaN(before) || Number.isNaN(limit) || before === 0 || limit === 0) return c.json({ error: 'bad_request' }, 400);
+      return c.json(await status.log(c.get('caller'), id, c.req.param('jobId'), c.req.param('name'), { ...(before !== undefined ? { before } : {}), ...(limit !== undefined ? { limit } : {}) }));
     });
   }
 

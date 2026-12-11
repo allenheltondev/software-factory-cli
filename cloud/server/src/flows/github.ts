@@ -77,6 +77,7 @@ export type FlowErrorCode =
   // Status and diagnostics (tenants/status-service.ts).
   | 'log_expired'
   | 'log_unavailable'
+  | 'invalid_log_page'
   // Agent keys (tenants/agent-key-service.ts).
   | 'invalid_key'
   | 'key_changed'

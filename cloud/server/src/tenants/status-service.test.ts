@@ -12,7 +12,7 @@ import { createS3LogReader } from './s3-logs.js';
 import { createWorkflowRecorder } from '../workflows/recorder.js';
 import { createMemoryWorkflowStore } from '../workflows/store.js';
 import { createWorkflowService } from './workflow-service.js';
-import { ACTIVITY_SAMPLE, createStatusService, LOG_TAIL_BYTES, missingPermissions, type LogReader, type StatusServiceDeps } from './status-service.js';
+import { ACTIVITY_SAMPLE, createStatusService, LOG_MAX_PAGE_BYTES, LOG_PAGE_BYTES, missingPermissions, type LogReader, type StatusServiceDeps } from './status-service.js';
 
 const caller = { sub: 'u1' } as Caller;
 const ALL = { metadata: 'read', contents: 'write', issues: 'write', pull_requests: 'write', checks: 'read', statuses: 'read' };
@@ -47,10 +47,14 @@ async function setup(opts: { installation?: GitHubInstallation | null | Error; l
   await store.putTenantWithMember(tenant(), { installationId: 55, sub: 'u1', role: 'owner', githubUserId: 1, githubLogin: 'pat', addedAt: '' });
   const gh = 'installation' in opts ? opts.installation : { id: 55, account: { id: 900, login: 'acme', type: 'Organization' }, suspendedAt: null, permissions: ALL };
   const reads: string[] = [];
-  const readLog: LogReader = async (key, max) => {
+  const readLog: LogReader = async (key, { bytes, end }) => {
     reads.push(key);
     const text = opts.logs?.[key];
-    return text === undefined ? null : { text: text.slice(-max), size: text.length };
+    if (text === undefined) return null;
+    const all = new TextEncoder().encode(text);
+    const stop = Math.min(end ?? all.length, all.length);
+    const start = Math.max(0, stop - bytes);
+    return { bytes: all.slice(start, stop), start, size: all.length };
   };
   const member = async (_c: Caller, id: number) => {
     if (id !== 55) throw new FlowError('not_authorized', 403, 'You are not a member of that installation');
@@ -607,18 +611,57 @@ describe('status and diagnostics (#71)', () => {
       await finished(store);
       const { status, body } = await get('55/jobs/job_status0001/logs/run.log');
       expect(status).toBe(200);
-      expect(body).toEqual({ name: 'run.log', text: 'agent said hi\nAuthorization: Bearer [redacted]\n', size: 63, truncated: false });
+      expect(body).toEqual({ name: 'run.log', text: 'agent said hi\nAuthorization: Bearer [redacted]\n', size: 63, start: 0, end: 63, truncated: false });
       expect(reads).toEqual([KEY]);
     });
 
-    it('cuts a long log to its end, at a whole line', async () => {
-      const long = `${'old line\n'.repeat(LOG_TAIL_BYTES / 9 + 10)}the failure\n`;
+    it('serves a long log a page at a time: its end first, each earlier page ending where the next starts, at whole lines', async () => {
+      const lines = Array.from({ length: 20_000 }, (_, i) => `line ${i}\n`);
+      const long = `${lines.join('')}the failure\n`;
       const { store, get } = await setup({ logs: { [KEY]: long } });
       await finished(store);
-      const { body } = await get('55/jobs/job_status0001/logs/run.log');
-      expect(body).toMatchObject({ truncated: true, size: long.length });
-      expect(String(body.text).startsWith('old line\n')).toBe(true);
-      expect(String(body.text).endsWith('the failure\n')).toBe(true);
+      const last = (await get('55/jobs/job_status0001/logs/run.log')).body;
+      expect(last).toMatchObject({ truncated: true, size: long.length, end: long.length });
+      expect(String(last.text).length).toBeLessThanOrEqual(LOG_PAGE_BYTES);
+      expect(String(last.text)).toMatch(/^line \d+\n/);
+      expect(String(last.text).endsWith('the failure\n')).toBe(true);
+      expect(long.slice(Number(last.start))).toBe(last.text);
+      // Paged back to the start, the pages are the whole log, with nothing lost or repeated.
+      let text = String(last.text);
+      let before = Number(last.start);
+      let requests = 1;
+      while (before > 0) {
+        const page = (await get(`55/jobs/job_status0001/logs/run.log?before=${before}&limit=50000`)).body;
+        expect(page.end).toBe(before);
+        text = String(page.text) + text;
+        before = Number(page.start);
+        requests += 1;
+      }
+      expect(text).toBe(long);
+      expect(requests).toBeGreaterThan(3);
+    });
+
+    it('never answers more than the most a page may be, and refuses a page that is not one', async () => {
+      const long = 'x\n'.repeat(LOG_MAX_PAGE_BYTES);
+      const { store, get } = await setup({ logs: { [KEY]: long } });
+      await finished(store);
+      const page = (await get(`55/jobs/job_status0001/logs/run.log?limit=${LOG_MAX_PAGE_BYTES * 4}`)).body;
+      expect(String(page.text).length).toBeLessThanOrEqual(LOG_MAX_PAGE_BYTES);
+      for (const q of ['before=0', 'before=-5', 'before=abc', 'limit=0', 'limit=1.5']) {
+        expect((await get(`55/jobs/job_status0001/logs/run.log?${q}`)).status).toBe(400);
+      }
+    });
+
+    it('starts a page at a whole line, so a character cut by the range is dropped, not garbled', async () => {
+      const log = `${'é'.repeat(40)}\nsecond line ✓\n`;
+      const { store, get } = await setup({ logs: { [KEY]: log } });
+      await finished(store);
+      const size = new TextEncoder().encode(log).length;
+      // 25 bytes from the end: the cut lands inside the first line's two-byte characters.
+      const page = (await get('55/jobs/job_status0001/logs/run.log?limit=25')).body;
+      expect(page).toMatchObject({ text: 'second line ✓\n', end: size, truncated: true });
+      expect(String(page.text)).not.toContain('\uFFFD');
+      expect(page.start).toBe(size - new TextEncoder().encode('second line ✓\n').length);
     });
 
     it('answers 404 for a log the job did not upload', async () => {
@@ -657,17 +700,23 @@ describe('status and diagnostics (#71)', () => {
         },
         'tenant-bucket',
       );
-    const ok = reader(() => ({ ContentRange: 'bytes 4-9/10', Body: { transformToString: async () => 'tail!\n' } }));
-    expect(await ok('tenants/55/results/d/m/run.log', 6)).toEqual({ text: 'tail!\n', size: 10 });
+    const body = new TextEncoder().encode('tail!\n');
+    const ok = reader(() => ({ ContentRange: 'bytes 4-9/10', Body: { transformToByteArray: async () => body } }));
+    expect(await ok('tenants/55/results/d/m/run.log', { bytes: 6 })).toEqual({ bytes: body, start: 4, size: 10 });
     expect(calls[0]).toEqual({ Bucket: 'tenant-bucket', Key: 'tenants/55/results/d/m/run.log', Range: 'bytes=-6' });
+    // An earlier page: the bytes before `end`.
+    await ok('k', { bytes: 6, end: 4 });
+    expect(calls[1]).toMatchObject({ Range: 'bytes=0-3' });
+    await ok('k', { bytes: 6, end: 100 });
+    expect(calls[2]).toMatchObject({ Range: 'bytes=94-99' });
     const fail = (name: string, status: number) => () => {
       throw Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
     };
     // Without s3:ListBucket, S3 answers a missing object with 403 AccessDenied.
-    expect(await reader(fail('AccessDenied', 403))('k', 6)).toBeNull();
-    expect(await reader(fail('NoSuchKey', 404))('k', 6)).toBeNull();
-    expect(await reader(fail('InvalidRange', 416))('k', 6)).toEqual({ text: '', size: 0 });
-    await expect(reader(fail('SlowDown', 503))('k', 6)).rejects.toThrow('SlowDown');
+    expect(await reader(fail('AccessDenied', 403))('k', { bytes: 6 })).toBeNull();
+    expect(await reader(fail('NoSuchKey', 404))('k', { bytes: 6 })).toBeNull();
+    expect(await reader(fail('InvalidRange', 416))('k', { bytes: 6 })).toEqual({ bytes: new Uint8Array(), start: 0, size: 0 });
+    await expect(reader(fail('SlowDown', 503))('k', { bytes: 6 })).rejects.toThrow('SlowDown');
   });
 
   it('records each delivery as one disposition', () => {

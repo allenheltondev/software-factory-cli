@@ -30,11 +30,27 @@ import { conversationUrl, linkSettingsForJob, timelineUrl, traceUrl, type LinkSe
  * ResultRetentionDays (the daily cleanup).
  */
 
-/** Reads the end of a log object: at most `maxBytes`, with the object's whole size; null when it is gone. */
-export type LogReader = (key: string, maxBytes: number) => Promise<{ text: string; size: number } | null>;
+/**
+ * Reads at most `bytes` of a log object, ending at byte `end` (exclusive), or at its end when
+ * `end` is absent: the bytes, where they start, and the object's whole size; null when it is gone.
+ */
+export type LogReader = (key: string, range: { bytes: number; end?: number }) => Promise<{ bytes: Uint8Array; start: number; size: number } | null>;
 
-/** The most of a log the API returns: its end, where a failure shows. */
-export const LOG_TAIL_BYTES = 1024 * 1024;
+/** One page of a log when the caller names no size: its end, where a failure shows, and no more. */
+export const LOG_PAGE_BYTES = 64 * 1024;
+/** The most of a log one request returns. */
+export const LOG_MAX_PAGE_BYTES = 1024 * 1024;
+
+/** A page of a log: `text` is its bytes [start, end) of `size`; earlier pages end at `start`. */
+export interface LogPage {
+  name: string;
+  text: string;
+  size: number;
+  start: number;
+  end: number;
+  /** There is more before it (start > 0). */
+  truncated: boolean;
+}
 const LIST_LIMIT = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -559,8 +575,12 @@ export function createStatusService({ store, github, agentKeys, readLog, request
       return { resumed: true };
     },
 
-    /** The end of one of a job's logs. The job is looked up in the tenant's own partition, so another tenant's log cannot be named. */
-    async log(caller: Caller, installationId: number, jobId: string, name: string): Promise<{ name: string; text: string; size: number; truncated: boolean }> {
+    /**
+     * A page of one of a job's logs: at most `limit` bytes (LOG_PAGE_BYTES by default), ending at
+     * byte `before` (an earlier page's `start`), or at the log's end. The job is looked up in the
+     * tenant's own partition, so another tenant's log cannot be named.
+     */
+    async log(caller: Caller, installationId: number, jobId: string, name: string, page: { before?: number; limit?: number } = {}): Promise<LogPage> {
       await github.member(caller, installationId);
       const job = JOB_ID.test(jobId) ? await store.getJobSummary(installationId, jobId) : null;
       if (!job || !LOG_NAMES.has(name) || !jobView(job).logs.includes(name) || !readLog) {
@@ -571,7 +591,10 @@ export function createStatusService({ store, github, agentKeys, readLog, request
       // deletes by: past it, expired. The object is written a little before the job's finish, so
       // the cleanup can take it up to that much before finish + retention: an hour of margin.
       const key = `tenants/${installationId}/results/${job.deliveryId}/${job.microvmId}/${name}`;
-      const out = await readLog(key, LOG_TAIL_BYTES);
+      const limit = Math.min(LOG_MAX_PAGE_BYTES, Math.max(1, page.limit ?? LOG_PAGE_BYTES));
+      // `before` is an earlier page's start: past 0, or there is nothing before it to ask for.
+      if (page.before !== undefined && !(Number.isSafeInteger(page.before) && page.before > 0)) throw new FlowError('invalid_log_page', 400, '`before` is a byte offset past 0');
+      const out = await readLog(key, { bytes: limit, ...(page.before !== undefined ? { end: page.before } : {}) });
       if (!out) {
         const ended = Date.parse(job.finishedAt ?? job.createdAt);
         if (now() > ended + resultRetentionDays * DAY_MS - HOUR_MS) {
@@ -582,12 +605,21 @@ export function createStatusService({ store, github, agentKeys, readLog, request
         log({ installationId, jobId, warning: `a log within the retention could not be read: ${key}` });
         throw new FlowError('log_unavailable', 502, 'The log could not be read just now; try again later');
       }
+      // A page that does not start the log starts at its first whole line (which also drops a
+      // character cut in two), unless the page is all one line: then it is that part of the line.
+      let bytes = out.bytes;
+      let start = out.start;
+      if (start > 0) {
+        const nl = bytes.indexOf(0x0a);
+        if (nl !== -1 && nl < bytes.length - 1) {
+          bytes = bytes.subarray(nl + 1);
+          start += nl + 1;
+        }
+      }
+      const end = out.start + out.bytes.length;
       // The runner redacted it with the job's keys; this catches anything shaped like a key it did not know.
-      let text = redact(out.text);
-      const truncated = out.size > LOG_TAIL_BYTES;
-      // Cut to its end: start at a whole line.
-      if (truncated) text = text.slice(text.indexOf('\n') + 1);
-      return { name, text, size: out.size, truncated };
+      const text = redact(new TextDecoder('utf-8').decode(bytes));
+      return { name, text, size: out.size, start, end, truncated: start > 0 };
     },
   };
 }

@@ -3,24 +3,26 @@ import type { LogReader } from './status-service.js';
 import type { StateReader } from './stats-service.js';
 
 /**
- * The end of a job's log object, read with a range (tenants/status-service.ts). The API's role
+ * A range of a job's log object: its last `bytes`, or the `bytes` before byte `end`
+ * (tenants/status-service.ts). The API's role
  * may read `tenants/*\/results/*` and nothing else, not even list the bucket, so S3 answers a
  * missing object with 403 AccessDenied rather than 404 NoSuchKey: from here the two cannot be
  * told apart. Both are reported as `missing`; the service decides from the job's age whether
  * that means expired (410) or not readable (an error to look into).
  */
 export function createS3LogReader(s3: Pick<S3Client, 'send'>, bucket: string): LogReader {
-  return async (key, maxBytes) => {
+  return async (key, { bytes: count, end }) => {
+    const range = end === undefined ? `bytes=-${count}` : `bytes=${Math.max(0, end - count)}-${end - 1}`;
     try {
-      const out = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=-${maxBytes}` }));
-      const range = /\/(\d+)$/.exec(out.ContentRange ?? '');
-      const text = (await out.Body?.transformToString('utf8')) ?? '';
-      return { text, size: range ? Number(range[1]) : (out.ContentLength ?? text.length) };
+      const out = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key, Range: range }));
+      const bytes = (await out.Body?.transformToByteArray()) ?? new Uint8Array();
+      const m = /bytes (\d+)-\d+\/(\d+)$/.exec(out.ContentRange ?? '');
+      return m ? { bytes, start: Number(m[1]), size: Number(m[2]) } : { bytes, start: 0, size: out.ContentLength ?? bytes.length };
     } catch (err) {
       const name = (err as { name?: string }).name;
       if (name === 'NoSuchKey' || name === 'AccessDenied') return null;
-      // An empty object cannot satisfy a suffix range.
-      if (name === 'InvalidRange') return { text: '', size: 0 };
+      // An empty object cannot satisfy a range (nor can a start past the object's end).
+      if (name === 'InvalidRange') return { bytes: new Uint8Array(), start: 0, size: 0 };
       throw err;
     }
   };

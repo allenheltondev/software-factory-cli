@@ -296,14 +296,69 @@ describe('JobPage (#71)', () => {
   });
 
   it('says when a log was cut to its end, and when it has expired', async () => {
+    const size = 5 * 1024 * 1024;
     const jobLog = vi
       .fn()
-      .mockResolvedValueOnce({ name: 'run.log', text: 'tail\n', size: 5 * 1024 * 1024, truncated: true })
+      .mockResolvedValueOnce({ name: 'run.log', text: 'tail\n', size, start: size - 5, end: size, truncated: true })
       .mockRejectedValue(new ApiError(410, 'log_expired', 'expired'));
     showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job(), deliveries: [] }), jobLog }));
     expect(await screen.findByTestId('log-size')).toHaveTextContent('of 5.0 MB');
     await userEvent.click(screen.getByText('Updraft log'));
     expect(await screen.findByText('This log has expired')).toBeInTheDocument();
+  });
+
+  describe('a long log, a page at a time', () => {
+    // A log of 30 bytes in three pages: 'one\ntwo\n' (0-8), 'three\nfour\n' (8-19), 'five\nsix\nseven\n' (19-35).
+    const pages = [
+      { text: 'one\ntwo\n', start: 0, end: 8 },
+      { text: 'three\nfour\n', start: 8, end: 19 },
+      { text: 'five\nsix\nseven\n', start: 19, end: 35 },
+    ];
+    const pageApi = () =>
+      vi.fn().mockImplementation(async (_id: number, _job: string, name: string, page: { before?: number } = {}) => {
+        const p = page.before === undefined ? pages[2]! : pages.find((x) => x.end === page.before)!;
+        return { name, ...p, size: 35, truncated: p.start > 0 };
+      });
+
+    it('reads only the last page at first, and an earlier one only when asked, above what is shown', async () => {
+      const jobLog = pageApi();
+      showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job(), deliveries: [] }), jobLog }));
+      expect(await screen.findByTestId('log-text')).toHaveTextContent('five six seven');
+      expect(jobLog).toHaveBeenCalledTimes(1);
+      expect(jobLog).toHaveBeenLastCalledWith(55, 'job_abcdefgh01', 'run.log');
+      expect(screen.getByTestId('log-size')).toHaveTextContent('The last 16 bytes of 35 bytes');
+      await userEvent.click(screen.getByTestId('log-earlier'));
+      await waitFor(() => expect(screen.getByTestId('log-text').textContent).toBe('three\nfour\nfive\nsix\nseven\n'));
+      expect(jobLog).toHaveBeenLastCalledWith(55, 'job_abcdefgh01', 'run.log', { before: 19 });
+      await userEvent.click(screen.getByTestId('log-earlier'));
+      await waitFor(() => expect(screen.getByTestId('log-text').textContent).toBe('one\ntwo\nthree\nfour\nfive\nsix\nseven\n'));
+      // At the start: nothing earlier to load.
+      expect(screen.queryByTestId('log-earlier')).toBeNull();
+      expect(screen.getByTestId('log-size')).toHaveTextContent('35 bytes');
+    });
+
+    it('downloads the whole log only when asked, reading the rest a page at a time without showing it', async () => {
+      const jobLog = pageApi();
+      const blobs: Blob[] = [];
+      const create = vi.fn((b: Blob) => (blobs.push(b), 'blob:x'));
+      Object.assign(URL, { createObjectURL: create, revokeObjectURL: vi.fn() });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+      try {
+        showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job(), deliveries: [] }), jobLog }));
+        const button = await screen.findByTestId('log-download');
+        expect(button).toHaveTextContent('Download full log (35 bytes)');
+        expect(jobLog).toHaveBeenCalledTimes(1);
+        await userEvent.click(button);
+        await waitFor(() => expect(click).toHaveBeenCalled());
+        expect(jobLog).toHaveBeenCalledWith(55, 'job_abcdefgh01', 'run.log', { before: 19, limit: 1024 * 1024 });
+        expect(jobLog).toHaveBeenCalledWith(55, 'job_abcdefgh01', 'run.log', { before: 8, limit: 1024 * 1024 });
+        expect(await blobs[0]!.text()).toBe('one\ntwo\nthree\nfour\nfive\nsix\nseven\n');
+        // What is shown is still the last page.
+        expect(screen.getByTestId('log-text').textContent).toBe('five\nsix\nseven\n');
+      } finally {
+        click.mockRestore();
+      }
+    });
   });
 
   describe('retrying', () => {

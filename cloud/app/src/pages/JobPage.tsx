@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Alert, Button, Card, CardBody, CardHeader, CardTitle, EmptyState, PageHero, PageHeroChip, PageHeroChips, PageHeroSubtitle, PageHeroTitle, SegmentedControl, Skeleton, StatusBadge } from '@readysetcloud/ui';
 import { ApiError, api as defaultApi, type ApiClient, type Delivery, type JobLog, type JobTimelineEntry, type JobTotals, type JobView } from '../api/client';
@@ -651,6 +651,12 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 }
 
 const LOG_LABEL: Record<string, string> = { 'run.log': 'Agent transcript', 'updraft.log': 'Updraft log' };
+/** Pages a full download is read in (the most the API answers at once). */
+const DOWNLOAD_PAGE_BYTES = 1024 * 1024;
+
+/** What of a log is loaded: its text from byte `start` to its end, of `size` in all. */
+type Shown = { text: string; start: number; size: number };
+type Step = { state: 'idle' } | { state: 'loading' } | { state: 'error'; message: string };
 
 function Logs({ job, api, installationId, names, name, onSelect }: {
   job: JobView;
@@ -661,17 +667,29 @@ function Logs({ job, api, installationId, names, name, onSelect }: {
   onSelect: (name: string) => void;
 }) {
   // Which log the loaded state is for: another one selected is loading until its answer arrives.
-  const [loaded, setLoaded] = useState<{ name: string; load: LogLoad } | null>(null);
+  // Only the log's last page is read at first (the API's default, 64 KiB): earlier pages, and
+  // the whole log for a download, only when asked for.
+  const [loaded, setLoaded] = useState<{ name: string; load: LogLoad; shown?: Shown } | null>(null);
   const log: LogLoad = loaded && loaded.name === name ? loaded.load : { state: 'loading' };
+  const shown = loaded && loaded.name === name ? loaded.shown : undefined;
   const [wrap, setWrap] = useState(true);
   const [copied, setCopied] = useState(false);
+  // Loading an earlier page, and a full download: each for the log it was asked for.
+  const [earlierOf, setEarlierOf] = useState<{ name: string; step: Step } | null>(null);
+  const [downloadOf, setDownloadOf] = useState<{ name: string; step: Step } | null>(null);
+  const earlier: Step = earlierOf?.name === name ? earlierOf.step : { state: 'idle' };
+  const downloading: Step = downloadOf?.name === name ? downloadOf.step : { state: 'idle' };
+  const setEarlier = (step: Step) => setEarlierOf({ name, step });
+  const setDownloading = (step: Step) => setDownloadOf({ name, step });
   const pre = useRef<HTMLPreElement>(null);
+  /** Where the view was before an earlier page went in above it, to keep the same lines in view. */
+  const keep = useRef<{ height: number; top: number } | null>(null);
 
   useEffect(() => {
     if (!name) return;
     let live = true;
     api.jobLog(installationId, job.jobId, name).then(
-      (out) => live && setLoaded({ name, load: { state: 'ok', log: out } }),
+      (out) => live && setLoaded({ name, load: { state: 'ok', log: out }, shown: { text: out.text, start: out.start ?? 0, size: out.size } }),
       (err: unknown) =>
         live &&
         setLoaded({
@@ -684,10 +702,28 @@ function Logs({ job, api, installationId, names, name, onSelect }: {
     };
   }, [api, installationId, job.jobId, name]);
 
-  // Open at the end, where a failure shows.
-  useEffect(() => {
-    if (pre.current) pre.current.scrollTop = pre.current.scrollHeight;
-  }, [loaded]);
+  // Open at the end, where a failure shows; after an earlier page, on the same lines as before.
+  useLayoutEffect(() => {
+    const el = pre.current;
+    if (!el) return;
+    if (keep.current) {
+      el.scrollTop = keep.current.top + (el.scrollHeight - keep.current.height);
+      keep.current = null;
+    } else el.scrollTop = el.scrollHeight;
+  }, [shown?.text]);
+
+  const loadEarlier = async () => {
+    if (!shown || shown.start <= 0) return;
+    setEarlier({ state: 'loading' });
+    try {
+      const page = await api.jobLog(installationId, job.jobId, name, { before: shown.start });
+      if (pre.current) keep.current = { height: pre.current.scrollHeight, top: pre.current.scrollTop };
+      setLoaded((cur) => (cur && cur.name === name && cur.shown ? { ...cur, shown: { ...cur.shown, text: page.text + cur.shown.text, start: page.start } } : cur));
+      setEarlier({ state: 'idle' });
+    } catch (err) {
+      setEarlier({ state: 'error', message: err instanceof Error ? err.message : 'Could not load the earlier part of the log.' });
+    }
+  };
 
   if (!names.length) {
     return (
@@ -705,7 +741,8 @@ function Logs({ job, api, installationId, names, name, onSelect }: {
     );
   }
 
-  const text = log.state === 'ok' ? log.log.text : '';
+  const text = shown?.text ?? '';
+  const partial = !!shown && shown.start > 0;
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
@@ -715,13 +752,34 @@ function Logs({ job, api, installationId, names, name, onSelect }: {
       // No clipboard (an insecure context): nothing to do.
     }
   };
-  const download = () => {
-    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  const save = (body: string) => {
+    const url = URL.createObjectURL(new Blob([body], { type: 'text/plain' }));
     const a = document.createElement('a');
     a.href = url;
     a.download = `${job.jobId}-${name}`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+  // The whole log, only when asked: what is not shown yet is read a page at a time, and saved
+  // without being put on the page.
+  const download = async () => {
+    if (!shown) return;
+    if (shown.start <= 0) return save(text);
+    setDownloading({ state: 'loading' });
+    try {
+      const parts = [text];
+      let before = shown.start;
+      while (before > 0) {
+        const page = await api.jobLog(installationId, job.jobId, name, { before, limit: DOWNLOAD_PAGE_BYTES });
+        if (page.start >= before) throw new Error('The log could not be read to its start.');
+        parts.unshift(page.text);
+        before = page.start;
+      }
+      save(parts.join(''));
+      setDownloading({ state: 'idle' });
+    } catch (err) {
+      setDownloading({ state: 'error', message: err instanceof Error ? err.message : 'Could not download the log.' });
+    }
   };
 
   return (
@@ -744,20 +802,33 @@ function Logs({ job, api, installationId, names, name, onSelect }: {
           <>
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <span data-testid="log-size">
-                {log.log.truncated ? `The last ${formatBytes(new Blob([text]).size)} of ${formatBytes(log.log.size)}` : formatBytes(log.log.size)}
+                {shown && partial ? `The last ${formatBytes(shown.size - shown.start)} of ${formatBytes(shown.size)}` : formatBytes(shown?.size ?? log.log.size)}
               </span>
               <span className="flex w-full flex-wrap gap-2 sm:ml-auto sm:w-auto">
                 <Button variant="ghost" onClick={() => setWrap((w) => !w)} aria-pressed={wrap}>
                   {wrap ? 'No wrap' : 'Wrap lines'}
                 </Button>
                 <Button variant="ghost" onClick={() => void copy()} disabled={!text}>
-                  {copied ? 'Copied' : 'Copy'}
+                  {copied ? 'Copied' : partial ? 'Copy shown' : 'Copy'}
                 </Button>
-                <Button variant="ghost" onClick={download} disabled={!text}>
-                  Download
+                <Button variant="ghost" onClick={() => void download()} disabled={!text || downloading.state === 'loading'} data-testid="log-download">
+                  {downloading.state === 'loading' ? 'Downloading…' : partial && shown ? `Download full log (${formatBytes(shown.size)})` : 'Download'}
                 </Button>
               </span>
             </div>
+            {downloading.state === 'error' && (
+              <Alert variant="error" data-testid="log-download-error">
+                {downloading.message}
+              </Alert>
+            )}
+            {partial && (
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <Button variant="ghost" onClick={() => void loadEarlier()} disabled={earlier.state === 'loading'} data-testid="log-earlier">
+                  {earlier.state === 'loading' ? 'Loading…' : 'Load earlier'}
+                </Button>
+                {earlier.state === 'error' && <span role="alert">{earlier.message}</span>}
+              </div>
+            )}
             {text ? (
               <pre
                 ref={pre}
