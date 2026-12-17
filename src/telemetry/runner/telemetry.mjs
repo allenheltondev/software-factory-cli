@@ -1334,6 +1334,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         hasTokenUsage ||= input !== undefined || output !== undefined;
       }
     } else if (line.startsWith('---- verification (')) {
+      // The run's last verification is the one its counts are kept of (the Job Finished event's quality).
+      summary.verify = {};
       verifySpan = {
         traceId,
         spanId: newSpanId(),
@@ -1429,6 +1431,16 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       a['updraft.test.failed'] = (a['updraft.test.failed'] ?? 0) + tests.failed;
       a['updraft.test.skipped'] = (a['updraft.test.skipped'] ?? 0) + tests.skipped;
       if (tests.failedTests?.length) a['updraft.test.failed_tests'] = [...(a['updraft.test.failed_tests'] ?? []), ...tests.failedTests].slice(0, 20);
+    }
+    // Counts only, added up over the verification's commands. Go's per-package counts are not tests.
+    if (summary.verify && tests && tests.unit !== 'package') {
+      const t = (summary.verify.tests ??= { passed: 0, failed: 0, skipped: 0, total: 0 });
+      for (const key of ['passed', 'failed', 'skipped', 'total']) t[key] += tests[key];
+    }
+    if (summary.verify && checks) {
+      const c = (summary.verify.checks ??= { errors: 0, warnings: 0 });
+      c.errors += checks.errors;
+      c.warnings += checks.warnings;
     }
     delete v.output;
     delete v.outputLines;

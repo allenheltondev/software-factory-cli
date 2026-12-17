@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import * as claude from '../../../test/claude-stream.ts';
 import * as codex from '../../../test/codex-stream.ts';
 import { createRedactor } from '../image/runner/redact.mjs';
+import { qualityOf } from '../image/runner/job.mjs';
 import { MAX_ATTRIBUTE_CHARS, MAX_QUEUED_SPANS, agentSpanIdFor, createAgentTracer, createExporter, otlpRequest, parseHeaderLine, toOtlpSpan } from '../image/runner/telemetry.mjs';
 
 /** The header the worker writes at the top of run.log (src/worker/live.ts). */
@@ -312,6 +313,50 @@ describe('agent telemetry: Claude Code', () => {
     expect(one(spans, 'invoke_agent implement / claude-opus')).toMatchObject({ error: true, attributes: { 'error.type': 'error_max_turns' } });
     expect(one(spans, 'execute_tool verify')).toMatchObject({ error: true, attributes: { 'error.type': 'exit_code', 'updraft.tool.exit_code': 1 } });
     expect(one(spans, 'invoke_workflow updraft')).toMatchObject({ error: true, attributes: { 'error.type': 'failed' } });
+  });
+});
+
+describe('agent telemetry: quality counts of the last verification', () => {
+  const body = `${claude.stream(claude.assistantText('done'))}---- end of agent output ----\n`;
+  const verification = (...commands) => [
+    '---- verification (run by the worker) ----',
+    ...commands.flatMap(([command, output, code], i) => [`---- verify ${i + 1}/${commands.length}: ${command} ----`, ...output, `exit: code ${code} after 1s`]),
+    `---- end of verification: ${commands.some(([, , code]) => code) ? 'failed' : 'passed'} ----`,
+    'outcome: succeeded',
+    '',
+  ].join('\n');
+
+  it("keeps each run's last verification as counts, and the job's quality is the last run's", async () => {
+    const t = setup();
+    await t.step('run_1', `${header()}\n${body}${verification(
+      ['npm run lint', ['✖ 5 problems (1 error, 4 warnings)'], 1],
+      ['npm test', [' FAIL  src/a.test.ts > a > b', '      Tests  1 failed | 11 passed (12)'], 1],
+    )}`, 1000);
+    await t.step('run_2', `${header({ runId: 'run_2', kind: 'revision' })}\n${body}${verification(
+      ['npm run typecheck', ['Found 2 errors in 1 file.'], 1],
+      ['npm test', ['      Tests  12 passed | 1 skipped (13)'], 0],
+      ['npm run test:e2e', ['      Tests  3 passed (3)'], 0],
+    )}`, 1000);
+    await t.step('run_3', `${header({ runId: 'run_3', kind: 'review' })}\n${body}outcome: succeeded\n`, 1000);
+    const out = await t.tracer.stop({ outcome: 'succeeded' });
+    expect(out.runs.map((r) => r.verify)).toEqual([
+      { tests: { passed: 11, failed: 1, skipped: 0, total: 12 }, checks: { errors: 1, warnings: 4 } },
+      { tests: { passed: 15, failed: 0, skipped: 1, total: 16 }, checks: { errors: 2, warnings: 0 } },
+      undefined,
+    ]);
+    // Counts only: no test names.
+    expect(JSON.stringify(out.runs)).not.toContain('src/a.test.ts');
+    expect(qualityOf({ telemetry: out })).toEqual({ tests: { passed: 15, failed: 0, skipped: 1, total: 16 }, checks: { errors: 2, warnings: 0 } });
+  });
+
+  it('leaves out what the last verification did not report, and is nothing for a job without one', async () => {
+    const t = setup();
+    await t.step('run_1', `${header()}\n${body}${verification(['npm test', ['      Tests  2 passed (2)'], 0])}`, 1000);
+    await t.step('run_2', `${header({ runId: 'run_2', kind: 'revision' })}\n${body}${verification(['make build', ['built'], 0])}`, 1000);
+    const out = await t.tracer.stop({ outcome: 'succeeded' });
+    expect(out.runs.map((r) => r.verify)).toEqual([{ tests: { passed: 2, failed: 0, skipped: 0, total: 2 } }, {}]);
+    expect(qualityOf({ telemetry: out })).toBeUndefined();
+    expect(qualityOf({})).toBeUndefined();
   });
 });
 

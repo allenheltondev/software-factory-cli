@@ -530,6 +530,38 @@ export function acceptanceGate(a: AcceptanceAssessment): AcceptanceGate {
   return { unmet, pending, passed: !unmet.length && !pending.length };
 }
 
+/**
+ * How a review left the criteria, as counts only (the Job Finished event's `quality.acceptance`):
+ * mandatory criteria by status, and how many optional ones were met. `not-applicable` is in no
+ * count. Null when the review assessed no criteria at all.
+ */
+export interface AcceptanceCounts {
+  total: number;
+  met: number;
+  unmet: number;
+  unverified: number;
+  needsClarification: number;
+  optionalTotal: number;
+  optionalMet: number;
+}
+
+export function acceptanceCounts(a: AcceptanceAssessment): AcceptanceCounts | null {
+  const rows = a.rows.filter((r) => r.status !== 'not-applicable');
+  if (!rows.length) return null;
+  const mandatory = rows.filter((r) => r.mandatory);
+  const optional = rows.filter((r) => !r.mandatory);
+  const n = (status: CriterionStatus) => mandatory.filter((r) => r.status === status).length;
+  return {
+    total: mandatory.length,
+    met: n('verified'),
+    unmet: n('unmet'),
+    unverified: n('unverified'),
+    needsClarification: n('needs-clarification'),
+    optionalTotal: optional.length,
+    optionalMet: optional.filter((r) => r.status === 'verified').length,
+  };
+}
+
 const ids = (rows: readonly CriterionAssessment[]) => (rows.length <= 4 ? rows.map((r) => r.id).join(', ') : `${rows.slice(0, 3).map((r) => r.id).join(', ')} and ${rows.length - 3} more`);
 
 /** Why the gate stands in the way, in the worker's words (it quotes no criterion text); null when it passed. */
