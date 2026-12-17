@@ -18,7 +18,8 @@ function run(model, effort) {
     'import json, os, runpy, sys, tomllib',
     'def exec_vibe(path, argv):',
     '    with open(os.path.join(os.environ["VIBE_HOME"], "config.toml"), "rb") as f:',
-    '        text = f.read().decode()',
+    // Python's text mode writes \r\n on Windows; the wrapper only ever runs on the Linux job image.
+    '        text = f.read().decode().replace("\\r\\n", "\\n")',
     '    print(json.dumps({"models": tomllib.loads(text)["models"], "text": text, "argv": argv[1:]}))',
     '    sys.exit(0)',
     'os.execv = exec_vibe',
@@ -115,6 +116,6 @@ alias = "updraft-mistral"
     const result = run('mistral-5-0-flash', effort);
     expect(result.status).toBe(1);
     expect(result.stdout).toBe('');
-    expect(result.stderr).toBe('Hosted Vibe takes a reasoning effort of low, medium, high, xhigh, max\n');
+    expect(result.stderr.replace(/\r\n/g, '\n')).toBe('Hosted Vibe takes a reasoning effort of low, medium, high, xhigh, max\n');
   });
 });
