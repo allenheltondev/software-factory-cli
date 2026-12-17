@@ -17,6 +17,10 @@ KNOWN_MODELS = {
 }
 KNOWN_MODELS["mistral-5-0-flash"] = KNOWN_MODELS["mistral-5-flash"]
 KNOWN_MODELS["mistral-5-0-nano"] = KNOWN_MODELS["mistral-5-nano"]
+# Vibe's standard thinking levels, sent to the API as `reasoning_effort` as written; the API says
+# which of them the model takes (Mistral 5: low, high, max). Not "off": Vibe leaves that out of the
+# request for a model it does not know, which would run at the API default instead.
+THINKING_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 args = sys.argv[1:]
 if args in (["--version"], ["--help"]):
@@ -34,6 +38,15 @@ if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", model):
     sys.exit("Hosted Vibe requires a Mistral API model ID")
 
 extra = "".join(f"{key} = {value}\n" for key, value in KNOWN_MODELS.get(model, {}).items())
+
+# No --thinking writes no level: Vibe then sends none and the API default applies.
+if "--thinking" in args:
+    index = args.index("--thinking")
+    thinking = args[index + 1] if index + 1 < len(args) else ""
+    del args[index:index + 2]
+    if thinking not in THINKING_LEVELS:
+        sys.exit(f"Hosted Vibe takes a reasoning effort of {', '.join(THINKING_LEVELS)}")
+    extra += f'thinking = "{thinking}"\n'
 
 home = Path(tempfile.mkdtemp(prefix="updraft-vibe-"))
 os.environ["VIBE_HOME"] = str(home)

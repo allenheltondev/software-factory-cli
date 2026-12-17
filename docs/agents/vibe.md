@@ -6,7 +6,8 @@ tested with Vibe 3.1.4.
 
 In your local Updraft config, use `execution.mode: live` and add a profile to a pool
 used by an implementation or review workflow. Set `model` to a Vibe model alias. Omit it to
-use the model selected in Vibe.
+use the model selected in Vibe. Set `effort` to a reasoning level. Omit it to keep the level
+in the model's Vibe config, or the provider's default when that sets none.
 
 ```yaml
 execution:
@@ -15,6 +16,7 @@ agents:
   mistral:
     adapter: vibe
     model: devstral-local
+    effort: high
     maxConcurrent: 1
 pools:
   mistral:
@@ -29,6 +31,12 @@ pools:
   another OpenAI-compatible server. Add its provider URL and model alias to your
   Vibe config, then use that alias in Updraft. A key is only needed if your
   endpoint requires one. See [Vibe offline models](https://docs.mistral.ai/vibe/code/cli/offline-models).
+
+`effort` becomes `vibe --thinking <level>`, which applies to that run and is not saved. Vibe
+3.1.4 knows `off`, `low`, `medium`, `high`, `xhigh` and `max`, also takes a level the model's
+`thinking_levels` lists, and sends the level to the provider as written, so the provider decides
+whether the model takes it. Mistral 5 models take `low`, `high` and `max`, and run at `high` when
+no level is sent. Several profiles can share a model and differ only in `effort`.
 
 For local inference with background network calls disabled, set
 `enable_telemetry = false` and `enable_update_checks = false` in Vibe's config
