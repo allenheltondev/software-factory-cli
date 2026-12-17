@@ -110,12 +110,13 @@ describe('benchmark dispatch preparation', () => {
     };
     const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
       issueOpenWithMarker: async () => true, launch });
-    const hiddenTests = { ref: 'refs/updraft/hidden/issue-17', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
+    const hiddenTests = { ref: 'refs/updraft/hidden/issue-17', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
     const arm = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
       benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' }, hiddenTests };
     for (const bad of [
       { ...hiddenTests, paths: ['../src'] }, { ...hiddenTests, paths: ['/tmp/x'] }, { ...hiddenTests, paths: [] },
       { ...hiddenTests, ref: 'refs/heads/main' }, { ...hiddenTests, ref: 'other/repo:refs/x' }, { ...hiddenTests, command: '' },
+      { ...hiddenTests, sha: undefined }, { ...hiddenTests, sha: 'main' }, { ...hiddenTests, sha: 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' },
       { ...hiddenTests, repository: 'other/repo' }, 'npm test',
     ]) expect(await dispatch({ ...arm, hiddenTests: bad })).toMatchObject({ status: 400, disposition: 'invalid_benchmark' });
     expect(launch).not.toHaveBeenCalled();
@@ -124,6 +125,8 @@ describe('benchmark dispatch preparation', () => {
     expect(launch.mock.calls[0]![0].benchmark!.hiddenTests).toEqual(hiddenTests);
     expect(await dispatch(arm)).toMatchObject({ disposition: 'duplicate', jobId: first.jobId });
     expect(await dispatch({ ...arm, hiddenTests: { ...hiddenTests, command: 'npm test' } })).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
+    // Another grader revision is another identity: paired arms are graded by the same tests.
+    expect(await dispatch({ ...arm, hiddenTests: { ...hiddenTests, sha: 'f'.repeat(40) } })).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
     const { hiddenTests: _, ...without } = arm;
     expect(await dispatch(without)).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
     // An arm dispatched without hidden tests launches as before.

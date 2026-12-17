@@ -270,15 +270,17 @@ To set one up:
    for example `git push origin <sha>:refs/updraft/hidden/<caseId>`. A clone, the base-branch fetch and GitHub's branch
    list never bring such a ref in front of an agent. Dispatch refuses `refs/heads/`, `refs/tags/` and `refs/pull/`.
 3. Add `hiddenTests` to the dispatch body (see [docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md)):
-   `{ "ref": "refs/updraft/hidden/<caseId>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`.
+   `{ "ref": "refs/updraft/hidden/<caseId>", "sha": "<40-hex commit>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`.
+   `sha` pins the grader revision for the run: send the same one for every arm of a case (resolve the ref once, for
+   example with `git ls-remote`). The runner refuses to grade when the ref no longer points at it (`error`).
    `paths` are relative, with no `.`, `..` or `.git` segment and no wildcards. The spec is part of the arm's identity:
    resubmitting an arm with a different one is a `409`.
 
 How it runs: the runner (`deploy/aws-microvm/image/runner/hidden-tests.mjs`) starts only after `updraft run-event`,
 and so every agent step of the job, has exited. As the job user, it makes an empty scratch repository in the job's state
 directory, fetches the job's final pull request head (`refs/pull/<n>/head`) and the hidden ref from the job's own repository
-with the installation token in git's environment only, checks out the head, then exactly `paths` from the hidden ref
-over it. The command runs in the sandbox runtime with the arguments the agents' containers get: only the scratch
+with the installation token in git's environment only, checks that the ref is at `sha`, checks out the head, then
+exactly `paths` from that commit over it. Every git step runs within the same 10-minute budget as the command. The command runs in the sandbox runtime with the arguments the agents' containers get: only the scratch
 checkout bound, `HOME` and nothing else in its environment, with a 10-minute limit (run-event's deadline leaves that
 much). Its output goes only to the runner's log, redacted; the scratch checkout is deleted. Nothing is pushed.
 `error` is a harness failure (a missing ref, no sandbox, a command not found, the time limit, a non-zero exit with

@@ -442,7 +442,7 @@ describe('the launcher', () => {
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true });
     const input = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat' };
     // One arm with hidden tests (#224): recorded on its job and handed to its runner alone.
-    const hiddenTests = { ref: 'refs/updraft/hidden/case', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
+    const hiddenTests = { ref: 'refs/updraft/hidden/case', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
     const arms = ['fast', 'deep'].map((agent) => ({ ...input, agent, benchmark: { runId: 'pilot', caseId: 'case', arm: agent }, ...(agent === 'fast' ? { hiddenTests } : {}) }));
     const results = await Promise.all(arms.map(dispatch));
     expect(results).toMatchObject([{ status: 202 }, { status: 202 }]);

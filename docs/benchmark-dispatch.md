@@ -29,7 +29,7 @@ using the stack's execute-api URL. Give the harness role in the stack's AWS acco
 }
 ```
 
-Add `"hiddenTests": { "ref": "refs/updraft/hidden/issue-17", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`
+Add `"hiddenTests": { "ref": "refs/updraft/hidden/issue-17", "sha": "<the commit the ref is at>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`
 to run a test suite the agent never sees against the arm's final pull request head; the Job Finished
 event reports it as `quality.hiddenTests`. See
 [Benchmark hidden tests](../cloud/README.md#benchmark-hidden-tests) for setting up the ref.

@@ -1,7 +1,7 @@
 // A benchmark case's hidden tests (#224): the spec checks, the outcome, the run against a real
 // git repository standing in for GitHub, and runJob's order: nothing of the hidden ref exists
 // while run-event (every agent step) runs.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,7 @@ import { finishDetail, runJob } from '../image/runner/job.mjs';
 const FAKE_UPDRAFT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-updraft.mjs');
 const MARKER = 'HIDDEN-TEST-MARKER-6c1d';
 const TOKEN = 'ghs_hiddenTestsToken0123456789';
-const spec = (extra = {}) => ({ repository: 'o/r', ref: 'refs/updraft/hidden/case-1', paths: ['tests/hidden/'], command: 'sh tests/hidden/run.sh', ...extra });
+const spec = (extra = {}) => ({ repository: 'o/r', ref: 'refs/updraft/hidden/case-1', sha: 'a'.repeat(40), paths: ['tests/hidden/'], command: 'sh tests/hidden/run.sh', ...extra });
 
 let root;
 beforeEach(() => {
@@ -41,6 +41,8 @@ describe('the hidden tests spec', () => {
     ['a ref with ..', { ref: 'refs/updraft/../x' }],
     ['a short ref', { ref: 'hidden' }],
     ['another repository', { repository: 'https://example.com/o/r' }],
+    ['no pinned commit', { sha: undefined }],
+    ['a pinned commit that is not a full SHA', { sha: 'main' }],
     ['a multi-line command', { command: 'npm test\nrm -rf /' }],
   ])('refuses %s', (_, extra) => {
     expect(hiddenTestsSpecOf(spec(extra))).toBeNull();
@@ -99,7 +101,7 @@ function remote({ hiddenPassing = true } = {}) {
   fs.mkdirSync(path.dirname(bare), { recursive: true });
   git(root, 'init', '-q', '--bare', bare);
   git(work, 'push', '-q', bare, `${head}:refs/pull/7/head`, `${hidden}:refs/updraft/hidden/case-1`);
-  return { bare, head, url: `file://${path.join(root, 'github')}` };
+  return { bare, head, hidden, url: `file://${path.join(root, 'github')}` };
 }
 
 /** Runs the command as the sandbox would, and records how it was called. */
@@ -140,10 +142,10 @@ const onLinuxLikeHost = process.platform !== 'win32';
 
 describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
   it('overlays only the given paths onto the pull request head in a scratch checkout and runs the command in the sandbox', async () => {
-    const { bare, head, url } = remote();
+    const { bare, head, hidden, url } = remote();
     const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
     const { deps, calls, logs } = hiddenDeps({ githubUrl: url });
-    const result = await runHiddenTests({ spec: spec(), summary: { prUrl: 'https://github.com/o/r/pull/7' }, stateDir, timeoutMs: 60_000 }, deps);
+    const result = await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prUrl: 'https://github.com/o/r/pull/7' }, stateDir, timeoutMs: 60_000 }, deps);
     expect(result).toEqual({ status: 'passed', passed: 2, failed: 0, total: 2, durationMs: expect.any(Number) });
     const [call] = calls();
     // Only the scratch checkout is bound, and the command gets none of the runner's variables.
@@ -161,20 +163,53 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
   });
 
   it('reports failing tests with their counts', async () => {
-    const { url } = remote({ hiddenPassing: false });
+    const { url, hidden } = remote({ hiddenPassing: false });
     const { deps } = hiddenDeps({ githubUrl: url });
-    const result = await runHiddenTests({ spec: spec(), summary: { prNumber: 7 }, stateDir: fs.mkdtempSync(path.join(root, 'job-')), timeoutMs: 60_000 }, deps);
+    const result = await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir: fs.mkdtempSync(path.join(root, 'job-')), timeoutMs: 60_000 }, deps);
     expect(result).toMatchObject({ status: 'failed', passed: 1, failed: 1, total: 2 });
   });
 
   it('is an error when the hidden ref is missing, the sandbox is not there or no time is left', async () => {
-    const { url } = remote();
+    const { url, hidden } = remote();
     const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
     const { deps, calls } = hiddenDeps({ githubUrl: url });
-    expect(await runHiddenTests({ spec: spec({ ref: 'refs/updraft/hidden/missing' }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
+    expect(await runHiddenTests({ spec: spec({ sha: hidden, ref: 'refs/updraft/hidden/missing' }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
     expect(calls()).toEqual([]);
-    expect(await runHiddenTests({ spec: spec(), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, { ...deps, isolation: undefined })).toMatchObject({ status: 'error' });
+    expect(await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, { ...deps, isolation: undefined })).toMatchObject({ status: 'error' });
     expect(await runHiddenTests({ spec: spec(), summary: { prNumber: 7 }, stateDir, timeoutMs: 1000 }, deps)).toMatchObject({ status: 'error' });
+    expect(fs.readdirSync(stateDir)).toEqual([]);
+  });
+
+  it('is an error when the hidden ref is not at the pinned commit: every arm is graded by the same tests', async () => {
+    const { url } = remote();
+    const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
+    const { deps, calls, logs } = hiddenDeps({ githubUrl: url });
+    expect(await runHiddenTests({ spec: spec({ sha: 'b'.repeat(40) }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
+    expect(calls()).toEqual([]);
+    expect(logs.join('\n')).toContain('not the pinned bbbbbbbbbbbb');
+    expect(fs.readdirSync(stateDir)).toEqual([]);
+  });
+
+  it('keeps git within the one budget: a fetch that takes most of it leaves no step started past it', async () => {
+    const { url, hidden } = remote();
+    const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
+    let clock = 0;
+    const gitCalls = [];
+    const { deps, calls } = hiddenDeps({
+      githubUrl: url,
+      now: () => clock,
+      // The fetch takes 9 min 40 s of the 10 on the fake clock.
+      spawn: (command, args, options) => {
+        gitCalls.push(args.find((a) => ['init', 'fetch', 'rev-parse', 'checkout'].includes(a)));
+        const child = spawn(command, args, options);
+        if (args.includes('fetch')) child.on('close', () => { clock += 580_000; });
+        return child;
+      },
+    });
+    const result = await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 600_000 }, deps);
+    expect(result).toMatchObject({ status: 'error', durationMs: 580_000 });
+    expect(gitCalls).toEqual(['init', 'fetch']);
+    expect(calls()).toEqual([]);
     expect(fs.readdirSync(stateDir)).toEqual([]);
   });
 
@@ -187,7 +222,7 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
 
 describe.runIf(onLinuxLikeHost)('runJob with hidden tests', () => {
   it('fetches the hidden tests only after run-event, and every agent step in it, has exited', async () => {
-    const { url } = remote();
+    const { url, hidden } = remote();
     const stateRoot = path.join(root, 'state');
     const home = path.join(root, 'home');
     const scan = path.join(root, 'scan.json');
@@ -204,7 +239,7 @@ describe.runIf(onLinuxLikeHost)('runJob with hidden tests', () => {
         version: 1, deliveryId: 'd', eventName: 'issues', region: 'eu-test-1', bucket: 'b', eventKey: 'events/d/event.json',
         resultKeyPrefix: 'results/d/', configPrefix: 'config/', secrets: { githubAppPrivateKey: 'key', agentEnv: 'env' },
         maximumDurationSeconds: 7200, watchdogReserveSeconds: 300, launchedAt: new Date().toISOString(), agentIsolation: 'disabled',
-        benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, hiddenTests: spec(),
+        benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, hiddenTests: spec({ sha: hidden }),
       },
     }, {
       ...deps,

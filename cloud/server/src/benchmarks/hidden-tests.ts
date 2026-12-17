@@ -11,6 +11,11 @@
 export interface HiddenTestsSpec {
   /** A ref of the benchmark repository holding the hidden files, e.g. `refs/updraft/hidden/<caseId>`. */
   ref: string;
+  /**
+   * The commit `ref` must point at, 40 hex characters: the grader revision, pinned per benchmark run
+   * by the dispatcher so every arm of a case is graded by the same tests. The runner refuses any other.
+   */
+  sha: string;
   /** Relative paths overlaid from that ref onto the pull request head. */
   paths: string[];
   /** Run in the job's sandbox, in the overlaid checkout. */
@@ -36,6 +41,7 @@ const MAX_PATHS = 50;
 const REF = /^refs\/[A-Za-z0-9._/-]{1,240}$/;
 const VISIBLE_REF = /^refs\/(heads|tags|pull)\//;
 const SEGMENT = /^[A-Za-z0-9_@+=,.-]+$/;
+const SHA = /^[0-9a-f]{40}$/;
 
 function refOk(ref: unknown): ref is string {
   if (typeof ref !== 'string' || !REF.test(ref) || VISIBLE_REF.test(ref)) return false;
@@ -57,13 +63,13 @@ export function hiddenTestsPathOk(raw: unknown): raw is string {
 export function hiddenTestsSpecOf(raw: unknown): HiddenTestsSpec | undefined | null {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const { ref, paths, command, ...rest } = raw as Record<string, unknown>;
+  const { ref, sha, paths, command, ...rest } = raw as Record<string, unknown>;
   if (Object.keys(rest).length) return null;
-  if (!refOk(ref)) return null;
+  if (!refOk(ref) || typeof sha !== 'string' || !SHA.test(sha)) return null;
   if (!Array.isArray(paths) || paths.length < 1 || paths.length > MAX_PATHS || !paths.every(hiddenTestsPathOk)) return null;
   // eslint-disable-next-line no-control-regex
   if (typeof command !== 'string' || command.trim() === '' || command.length > 1000 || /[\u0000-\u001f\u007f]/.test(command)) return null;
-  return { ref, paths: [...paths], command };
+  return { ref, sha, paths: [...paths], command };
 }
 
 const count = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 10_000_000 ? v : undefined);

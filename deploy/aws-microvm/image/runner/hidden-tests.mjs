@@ -10,7 +10,8 @@
 //   2. one fetch from the job's own repository (the broker names it, from the job record) of
 //      the pull request head (refs/pull/<n>/head) and the hidden ref, with the job's installation
 //      token in the environment only (never in argv, a URL or a file); nothing is pushed;
-//   3. a checkout of the head, then of exactly the given paths from the hidden ref over it;
+//   3. a check that the hidden ref is at the pinned commit (`sha`), a checkout of the head, then
+//      of exactly the given paths from that commit over it; every git step within the one budget;
 //   4. the command, in the sandbox runtime with the same arguments the self-test uses for the
 //      agents' and verify commands' containers (probeRunArgs): only the scratch checkout bound,
 //      no variables but HOME, the microVM's network, under a time limit.
@@ -34,6 +35,7 @@ const REF = /^refs\/[A-Za-z0-9._/-]{1,240}$/;
 const VISIBLE_REF = /^refs\/(heads|tags|pull)\//;
 const SEGMENT = /^[A-Za-z0-9_@+=,.-]+$/;
 const REPOSITORY = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
+const SHA = /^[0-9a-f]{40}$/;
 
 function refOk(ref) {
   if (typeof ref !== 'string' || !REF.test(ref) || VISIBLE_REF.test(ref) || ref.includes('..')) return false;
@@ -49,11 +51,11 @@ function pathOk(raw) {
 /** The spec the broker handed over, or null when it is not one this runner will run. */
 export function hiddenTestsSpecOf(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const { repository, ref, paths, command } = raw;
-  if (typeof repository !== 'string' || !REPOSITORY.test(repository) || !refOk(ref)) return null;
+  const { repository, ref, sha, paths, command } = raw;
+  if (typeof repository !== 'string' || !REPOSITORY.test(repository) || !refOk(ref) || typeof sha !== 'string' || !SHA.test(sha)) return null;
   if (!Array.isArray(paths) || paths.length < 1 || paths.length > 50 || !paths.every(pathOk)) return null;
   if (typeof command !== 'string' || command.trim() === '' || command.length > 1000 || /[\u0000-\u001f\u007f]/.test(command)) return null;
-  return { repository, ref, paths: [...paths], command };
+  return { repository, ref, sha, paths: [...paths], command };
 }
 
 /**
@@ -171,13 +173,20 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
     const steps = [
       ['init', '-q', dir],
       ['-C', dir, 'fetch', '--no-tags', '--depth=1', '--quiet', `${base}/${spec.repository}.git`, `+refs/pull/${pr}/head:refs/updraft-hidden/head`, `+${spec.ref}:refs/updraft-hidden/tests`],
+      // The grader revision is pinned: the ref must still point at the commit the dispatcher named.
+      ['-C', dir, 'rev-parse', '--verify', '--quiet', 'refs/updraft-hidden/tests^{commit}'],
       ['-C', dir, 'checkout', '-q', '--detach', 'refs/updraft-hidden/head'],
-      ['-C', dir, 'checkout', '-q', 'refs/updraft-hidden/tests', '--', ...spec.paths],
+      ['-C', dir, 'checkout', '-q', spec.sha, '--', ...spec.paths],
     ];
     for (const args of steps) {
+      const name = args[0] === '-C' ? args[2] : args[0];
       if (stopped) return fail('the microVM is terminating');
-      const done = await runAs(tracked, git, args, { env: gitEnv, cwd: dir, timeoutMs: GIT_TIMEOUT_MS });
-      if (done.code !== 0) return fail(`git ${args[0] === '-C' ? args[2] : args[0]} failed (${done.code === null ? 'no exit code' : `exit ${done.code}`}): ${lastLine(done.stderr)}`);
+      // One budget for the whole step, git included: never more than what is left of it.
+      const remaining = timeoutMs - (now() - started);
+      if (remaining < MIN_RUN_MS) return fail(`the time limit was reached before git ${name}`);
+      const done = await runAs(tracked, git, args, { env: gitEnv, cwd: dir, timeoutMs: Math.min(GIT_TIMEOUT_MS, remaining) });
+      if (done.code !== 0) return fail(`git ${name} failed (${done.code === null ? 'no exit code' : `exit ${done.code}`}): ${lastLine(done.stderr)}`);
+      if (name === 'rev-parse' && done.stdout.trim() !== spec.sha) return fail(`${spec.ref} is at ${done.stdout.trim().slice(0, 12)}, not the pinned ${spec.sha.slice(0, 12)}`);
     }
 
     const left = timeoutMs - (now() - started);
