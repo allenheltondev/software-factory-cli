@@ -300,3 +300,20 @@ describe.runIf(onLinuxLikeHost)('runJob with hidden tests', { timeout: 60_000 },
     expect(finishDetail({ updraftOutcome: 'succeeded', summary: { prUrl: 'https://github.com/o/r/pull/7' } })).not.toHaveProperty('hiddenTests');
   });
 });
+
+describe('finishDetail routing', () => {
+  const routed = { source: 'tier', pool: 'strong', tier: 'hard' };
+
+  it('keeps a benchmark job fixed to the benchmark pool, with or without hidden tests', () => {
+    const plain = finishDetail({ updraftOutcome: 'succeeded', benchmark: { runId: 'r', caseId: 'c', arm: 'a' }, summary: { routing: routed } });
+    expect(plain.routing).toEqual({ source: 'fixed', pool: 'benchmark' });
+    expect(plain).not.toHaveProperty('hiddenTests');
+    const hidden = finishDetail({ updraftOutcome: 'succeeded', benchmark: { runId: 'r', caseId: 'c', arm: 'a' }, summary: { routing: routed }, hiddenTests: { status: 'passed', passed: 1, failed: 0, total: 1 } });
+    expect(hidden.routing).toEqual({ source: 'fixed', pool: 'benchmark' });
+    expect(hidden.hiddenTests).toMatchObject({ status: 'passed' });
+  });
+
+  it('reports the summary routing for an ordinary job', () => {
+    expect(finishDetail({ updraftOutcome: 'succeeded', summary: { routing: routed } }).routing).toEqual(routed);
+  });
+});

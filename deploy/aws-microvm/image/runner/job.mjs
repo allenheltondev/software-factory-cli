@@ -771,8 +771,8 @@ export function finishDetail(result) {
   if (typeof result.summary?.prUrl === 'string') detail.prUrl = result.summary.prUrl;
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
   if (result.benchmark) detail.routing = { source: 'fixed', pool: 'benchmark' };
-  if (result.hiddenTests) detail.hiddenTests = result.hiddenTests;
   else if (result.summary?.routing) detail.routing = result.summary.routing;
+  if (result.hiddenTests) detail.hiddenTests = result.hiddenTests;
   const logs = (result.logs ?? []).map((key) => String(key).split('/').pop());
   if (logs.length) detail.logs = logs;
   // Agent telemetry: the trace, for a link to it, and whether it got there.
