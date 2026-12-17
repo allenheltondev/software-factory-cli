@@ -11,20 +11,27 @@ export interface BenchmarkIdentity {
   runId: string;
   caseId: string;
   arm: string;
+  /** A repeat of the same case and arm (#227), 1 to 20. Part of the job identity only when present. */
+  trial?: number;
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const MAX_TRIAL = 20;
 
 export function benchmarkIdentityOf(raw: unknown): BenchmarkIdentity | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const { runId, caseId, arm } = raw as Record<string, unknown>;
+  const { runId, caseId, arm, trial } = raw as Record<string, unknown>;
   if (typeof runId !== 'string' || !ID.test(runId) || typeof caseId !== 'string' || !ID.test(caseId) ||
       typeof arm !== 'string' || !ID.test(arm)) return undefined;
-  return { runId, caseId, arm };
+  if (trial === undefined) return { runId, caseId, arm };
+  if (typeof trial !== 'number' || !Number.isInteger(trial) || trial < 1 || trial > MAX_TRIAL) return undefined;
+  return { runId, caseId, arm, trial };
 }
 
 export function benchmarkJobIds(installationId: number, benchmark: BenchmarkIdentity) {
-  const hash = createHash('sha256').update(JSON.stringify([installationId, benchmark.runId, benchmark.caseId, benchmark.arm])).digest();
+  // A request without `trial` hashes exactly what it did before trials existed, so its ids do not change.
+  const identity = [installationId, benchmark.runId, benchmark.caseId, benchmark.arm, ...(benchmark.trial === undefined ? [] : [benchmark.trial])];
+  const hash = createHash('sha256').update(JSON.stringify(identity)).digest();
   return { jobId: `job_${hash.subarray(0, 12).toString('base64url')}`, deliveryId: `bench-${hash.toString('hex').slice(0, 40)}` };
 }
 

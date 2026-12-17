@@ -61,6 +61,15 @@ describe('finished job enrichment', () => {
     await expect(enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true))
       .resolves.toMatchObject([{ outcome: 'launch_failed', benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } }]);
   });
+
+  it('carries a benchmark trial when the job has one, and none otherwise (#227)', async () => {
+    const identity = { runId: { S: 'pilot' }, caseId: { S: 'issue-17' }, arm: { S: 'fast' } };
+    const send = (benchmark: object) => enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, benchmark } } }], 'test', async () => true);
+    const [third] = await send({ M: { ...identity, trial: { N: '3' } } });
+    expect(third?.benchmark).toEqual({ runId: 'pilot', caseId: 'issue-17', arm: 'fast', trial: 3 });
+    const [plain] = await send({ M: identity });
+    expect(plain?.benchmark).toEqual({ runId: 'pilot', caseId: 'issue-17', arm: 'fast' });
+  });
 });
 
 describe('quality signals', () => {

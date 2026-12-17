@@ -47,6 +47,7 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
         existing.repository.toLowerCase() !== repository.toLowerCase() || existing.issue !== issue ||
         existing.sender?.toLowerCase() !== actor.toLowerCase() || existing.benchmark?.runId !== benchmark.runId ||
         existing.benchmark.caseId !== benchmark.caseId || existing.benchmark.arm !== benchmark.arm ||
+        existing.benchmark.trial !== benchmark.trial ||
         existing.benchmarkAgent !== agent || existing.benchmarkWorkflow !== workflow ||
         JSON.stringify(existing.benchmarkHiddenTests ?? null) !== JSON.stringify(hiddenTests ?? null) ||
         (configVersion !== undefined && existing.configVersion !== configVersion)) return deny(409, 'benchmark_identity_conflict');
