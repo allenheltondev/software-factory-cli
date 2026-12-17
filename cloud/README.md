@@ -327,7 +327,8 @@ offered in Cloud, so once the new image is active in Staging there is nothing to
 
 1. Open the test installation's **Agent keys** and save a Mistral Studio API key.
 2. Add **Mistral Vibe** to a pool used by a published workflow. Enter an API model ID
-   such as `mistral-large-4-0` if your account has access, or use the default `mistral-medium-latest`.
+   such as `mistral-5-flash` or `mistral-5-nano` (pin `mistral-5-0-flash` or
+   `mistral-5-0-nano` when benchmarking), or use the default `mistral-medium-latest`.
 3. Apply the start label to a fresh issue. Confirm a successful verification and PR, then
    compare the trace's input, output and cache tokens with Mistral Studio's usage.
 
