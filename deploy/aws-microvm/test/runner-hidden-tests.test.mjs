@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { finalPullRequest, hiddenTestsOutcome, hiddenTestsSpecOf, runHiddenTests } from '../image/runner/hidden-tests.mjs';
 import { SANDBOX_IMAGE } from '../image/runner/isolation.mjs';
+import { installRuntime, requireUnlessAllowedToSkip, sandboxAvailability } from './sandbox-host.mjs';
 import { finishDetail, runJob } from '../image/runner/job.mjs';
 
 const FAKE_UPDRAFT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-updraft.mjs');
@@ -145,7 +146,7 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
     const { bare, head, hidden, url } = remote();
     const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
     const { deps, calls, logs } = hiddenDeps({ githubUrl: url });
-    const result = await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prUrl: 'https://github.com/o/r/pull/7' }, stateDir, timeoutMs: 60_000 }, deps);
+    const result = await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden }), summary: { prUrl: 'https://github.com/o/r/pull/7' }, stateDir, timeoutMs: 60_000 }, deps);
     expect(result).toEqual({ status: 'passed', passed: 2, failed: 0, total: 2, durationMs: expect.any(Number) });
     const [call] = calls();
     // Only the scratch checkout is bound, and the command gets none of the runner's variables.
@@ -165,7 +166,7 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
   it('reports failing tests with their counts', async () => {
     const { url, hidden } = remote({ hiddenPassing: false });
     const { deps } = hiddenDeps({ githubUrl: url });
-    const result = await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir: fs.mkdtempSync(path.join(root, 'job-')), timeoutMs: 60_000 }, deps);
+    const result = await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir: fs.mkdtempSync(path.join(root, 'job-')), timeoutMs: 60_000 }, deps);
     expect(result).toMatchObject({ status: 'failed', passed: 1, failed: 1, total: 2 });
   });
 
@@ -173,10 +174,10 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
     const { url, hidden } = remote();
     const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
     const { deps, calls } = hiddenDeps({ githubUrl: url });
-    expect(await runHiddenTests({ spec: spec({ sha: hidden, ref: 'refs/updraft/hidden/missing' }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
+    expect(await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden, ref: 'refs/updraft/hidden/missing' }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
     expect(calls()).toEqual([]);
-    expect(await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, { ...deps, isolation: undefined })).toMatchObject({ status: 'error' });
-    expect(await runHiddenTests({ spec: spec(), summary: { prNumber: 7 }, stateDir, timeoutMs: 1000 }, deps)).toMatchObject({ status: 'error' });
+    expect(await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, { ...deps, isolation: undefined })).toMatchObject({ status: 'error' });
+    expect(await runHiddenTests({ isolationEnforced: true, spec: spec(), summary: { prNumber: 7 }, stateDir, timeoutMs: 1000 }, deps)).toMatchObject({ status: 'error' });
     expect(fs.readdirSync(stateDir)).toEqual([]);
   });
 
@@ -184,7 +185,7 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
     const { url } = remote();
     const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
     const { deps, calls, logs } = hiddenDeps({ githubUrl: url });
-    expect(await runHiddenTests({ spec: spec({ sha: 'b'.repeat(40) }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
+    expect(await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: 'b'.repeat(40) }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
     expect(calls()).toEqual([]);
     expect(logs.join('\n')).toContain('not the pinned bbbbbbbbbbbb');
     expect(fs.readdirSync(stateDir)).toEqual([]);
@@ -206,58 +207,93 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
         return child;
       },
     });
-    const result = await runHiddenTests({ spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 600_000 }, deps);
+    const result = await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 600_000 }, deps);
     expect(result).toMatchObject({ status: 'error', durationMs: 580_000 });
     expect(gitCalls).toEqual(['init', 'fetch']);
     expect(calls()).toEqual([]);
     expect(fs.readdirSync(stateDir)).toEqual([]);
   });
 
+  it('is an error, fetching nothing, when agent isolation was not enforced for the job', async () => {
+    const { url, hidden } = remote();
+    const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
+    const spawned = [];
+    const { deps, calls, logs } = hiddenDeps({ githubUrl: url, spawn: (...args) => { spawned.push(args); return spawn(...args); } });
+    for (const isolationEnforced of [false, undefined]) {
+      expect(await runHiddenTests({ isolationEnforced, spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toEqual({ status: 'error' });
+    }
+    expect(spawned).toEqual([]);
+    expect(calls()).toEqual([]);
+    expect(logs.join('\n')).toContain('agent isolation was not enforced');
+  });
+
   it('is not run when the job reached no pull request head', async () => {
     const { deps, calls } = hiddenDeps();
-    expect(await runHiddenTests({ spec: spec(), summary: { outcome: 'failed' }, stateDir: root, timeoutMs: 60_000 }, deps)).toEqual({ status: 'not-run' });
+    expect(await runHiddenTests({ isolationEnforced: true, spec: spec(), summary: { outcome: 'failed' }, stateDir: root, timeoutMs: 60_000 }, deps)).toEqual({ status: 'not-run' });
     expect(calls()).toEqual([]);
   });
 });
 
-describe.runIf(onLinuxLikeHost)('runJob with hidden tests', () => {
-  it('fetches the hidden tests only after run-event, and every agent step in it, has exited', async () => {
-    const { url, hidden } = remote();
-    const stateRoot = path.join(root, 'state');
-    const home = path.join(root, 'home');
-    const scan = path.join(root, 'scan.json');
-    const { deps, calls } = hiddenDeps({ githubUrl: url });
-    const objects = {
-      'events/d/event.json': '{"action":"labeled","issue":{"number":12}}',
-      'config/config.yaml': 'version: 1\n',
-      'config/prompts/implement-issue.md': '# Implement\n',
-    };
-    const agentEnv = { ANTHROPIC_API_KEY: 'sk-ant-test-value', FAKE_UPDRAFT_MODE: 'success', FAKE_UPDRAFT_SCAN: JSON.stringify({ roots: [stateRoot, home], marker: MARKER, out: scan }) };
-    const result = await runJob({
-      microvmId: 'mvm-1',
-      payload: {
-        version: 1, deliveryId: 'd', eventName: 'issues', region: 'eu-test-1', bucket: 'b', eventKey: 'events/d/event.json',
-        resultKeyPrefix: 'results/d/', configPrefix: 'config/', secrets: { githubAppPrivateKey: 'key', agentEnv: 'env' },
-        maximumDurationSeconds: 7200, watchdogReserveSeconds: 300, launchedAt: new Date().toISOString(), agentIsolation: 'disabled',
-        benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, hiddenTests: spec({ sha: hidden }),
-      },
-    }, {
-      ...deps,
-      s3Get: async (_, key) => Buffer.from(objects[key]),
-      s3List: async (_, prefix) => Object.keys(objects).filter((k) => k.startsWith(prefix)).map((key) => ({ key, size: objects[key].length })),
-      s3Put: async () => {},
-      getSecret: async (id) => (id === 'key' ? '-----BEGIN RSA PRIVATE KEY-----\nMIIfake\n-----END RSA PRIVATE KEY-----' : JSON.stringify(agentEnv)),
-      terminate: async () => {},
-      stateRoot,
-      updraftCommand: [process.execPath, FAKE_UPDRAFT],
-      logStream: { write: () => {} },
-      retryDelayMs: 1,
-    });
+const sandbox = requireUnlessAllowedToSkip(onLinuxLikeHost ? sandboxAvailability() : { usable: false, reason: 'needs Linux' });
+const okFilter = { install: () => ({ ok: true }), check: () => ({ ok: true, problems: [] }), describe: () => 'stand-in' };
+
+/** A benchmark job with hidden tests through runJob; the fake run-event scans for them while it runs. */
+async function benchJob({ enforced }) {
+  const { url, hidden } = remote();
+  const stateRoot = path.join(root, 'state');
+  const home = path.join(root, 'home');
+  const scan = path.join(root, 'scan.json');
+  const { deps, calls, logs } = hiddenDeps({ githubUrl: url });
+  const runtime = enforced ? installRuntime(path.join(root, 'sandbox')).path : undefined;
+  const objects = {
+    'events/d/event.json': '{"action":"labeled","issue":{"number":12}}',
+    'config/config.yaml': 'version: 1\n',
+    'config/prompts/implement-issue.md': '# Implement\n',
+    // What `updraft validate --json` prints: one agent, contained by the sandbox runtime.
+    ...(enforced ? { 'config/fake-validate.json': JSON.stringify({ ok: true, errors: [], warnings: [], config: { agents: { claude: { enabled: true, container: { image: SANDBOX_IMAGE, runtime, env: ['ANTHROPIC_API_KEY'] } } } } }) } : {}),
+  };
+  const agentEnv = { ANTHROPIC_API_KEY: 'sk-ant-test-value', FAKE_UPDRAFT_MODE: 'success', FAKE_UPDRAFT_SCAN: JSON.stringify({ roots: [stateRoot, home], marker: MARKER, out: scan }) };
+  const result = await runJob({
+    microvmId: 'mvm-1',
+    payload: {
+      version: 1, deliveryId: 'd', eventName: 'issues', region: 'eu-test-1', bucket: 'b', eventKey: 'events/d/event.json',
+      resultKeyPrefix: 'results/d/', configPrefix: 'config/', secrets: { githubAppPrivateKey: 'key', agentEnv: 'env' },
+      maximumDurationSeconds: 7200, watchdogReserveSeconds: 300, launchedAt: new Date().toISOString(),
+      ...(enforced ? {} : { agentIsolation: 'disabled' }),
+      benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, hiddenTests: spec({ sha: hidden }),
+    },
+  }, {
+    ...deps,
+    ...(enforced ? { isolation: { runtime, image: SANDBOX_IMAGE, nodePath: process.execPath, endpoints: [], filter: okFilter, connectTimeoutMs: 500, allowRunnerUser: true } } : {}),
+    s3Get: async (_, key) => Buffer.from(objects[key]),
+    s3List: async (_, prefix) => Object.keys(objects).filter((k) => k.startsWith(prefix)).map((key) => ({ key, size: objects[key].length })),
+    s3Put: async () => {},
+    getSecret: async (id) => (id === 'key' ? '-----BEGIN RSA PRIVATE KEY-----\nMIIfake\n-----END RSA PRIVATE KEY-----' : JSON.stringify(agentEnv)),
+    terminate: async () => {},
+    stateRoot,
+    updraftCommand: [process.execPath, FAKE_UPDRAFT],
+    logStream: { write: () => {} },
+    retryDelayMs: 1,
+  });
+  return { result, calls, logs, found: JSON.parse(fs.readFileSync(scan, 'utf8')) };
+}
+
+describe.runIf(onLinuxLikeHost)('runJob with hidden tests', { timeout: 60_000 }, () => {
+  it.runIf(sandbox.usable)('fetches the hidden tests only after run-event, and every agent step in it, has exited, and runs them in the sandbox', async () => {
+    const { result, found } = await benchJob({ enforced: true });
     // While run-event ran: no scratch checkout, and no file anywhere in the job's directories or the job user's home holds the hidden tests.
-    expect(JSON.parse(fs.readFileSync(scan, 'utf8'))).toEqual([]);
-    expect(result).toMatchObject({ outcome: 'succeeded', hiddenTests: { status: 'passed', passed: 2, failed: 0, total: 2 } });
-    expect(calls()).toHaveLength(1);
+    expect(found).toEqual([]);
+    expect(result).toMatchObject({ outcome: 'succeeded', isolation: { enforced: true }, hiddenTests: { status: 'passed', passed: 2, failed: 0, total: 2 } });
     expect(finishDetail(result).hiddenTests).toEqual(result.hiddenTests);
+  });
+
+  it('refuses them, fetching nothing, on a job whose agents ran with AgentIsolation disabled', async () => {
+    const { result, calls, logs, found } = await benchJob({ enforced: false });
+    expect(found).toEqual([]);
+    expect(result).toMatchObject({ outcome: 'succeeded', isolation: { mode: 'disabled', enforced: false }, hiddenTests: { status: 'error' } });
+    expect(calls()).toEqual([]);
+    expect(logs.some((line) => line.includes('agent isolation was not enforced'))).toBe(true);
+    expect(finishDetail(result).hiddenTests).toEqual({ status: 'error' });
   });
 
   it('leaves a job without hidden tests as it was', async () => {

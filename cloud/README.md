@@ -262,10 +262,23 @@ Its result is the event's `quality.hiddenTests`: `{ "status": "passed" | "failed
 counts only (no test names or output), each count present only when the test output had a summary the runner can read
 (vitest, jest, pytest, go, cargo, mocha, rspec, node:test). The rest of `quality` is [#223](https://github.com/allenheltondev/software-factory-cli/issues/223)'s.
 
+**What keeps them hidden is the sandbox boundary, not GitHub permissions.** The hidden ref lives in the benchmark
+repository itself. Agent steps can't read it because they run in the sandbox with no GitHub credential: the job's
+installation token stays in the state directory, which the per-job isolation self-test proves the sandbox cannot read,
+and nothing of the ref is fetched until every agent step has exited. So hidden tests need two things:
+
+- **A private benchmark repository.** An agent's sandbox can reach github.com without credentials, and could fetch
+  any ref of a public repository.
+- **Enforced agent isolation.** On a job whose agents did not run in the proven sandbox (`AgentIsolation=disabled`
+  on the microVM stack), the runner fetches nothing and reports `error`. Cloud always launches jobs with isolation
+  enforced; a job whose isolation check fails never starts.
+
+Anyone or anything with read access to the repository (collaborators, other apps, CI) can see the ref: it is hidden
+from the agents, not from people.
+
 To set one up:
 
-1. Keep the benchmark repository **private**: the hidden files live in it, and an agent's sandbox can reach github.com
-   (without credentials).
+1. Keep the benchmark repository **private** (see above).
 2. Commit the hidden files on a commit of their own and push it to a ref outside branches, tags and pull requests,
    for example `git push origin <sha>:refs/updraft/hidden/<caseId>`. A clone, the base-branch fetch and GitHub's branch
    list never bring such a ref in front of an agent. Dispatch refuses `refs/heads/`, `refs/tags/` and `refs/pull/`.
@@ -283,7 +296,7 @@ with the installation token in git's environment only, checks that the ref is at
 exactly `paths` from that commit over it. Every git step runs within the same 10-minute budget as the command. The command runs in the sandbox runtime with the arguments the agents' containers get: only the scratch
 checkout bound, `HOME` and nothing else in its environment, with a 10-minute limit (run-event's deadline leaves that
 much). Its output goes only to the runner's log, redacted; the scratch checkout is deleted. Nothing is pushed.
-`error` is a harness failure (a missing ref, no sandbox, a command not found, the time limit, a non-zero exit with
+`error` is a harness failure (a missing ref, a ref no longer at `sha`, isolation not enforced, no sandbox, a command not found, the time limit, a non-zero exit with
 every counted test passing); `failed` is a failing test or a non-zero exit without a summary (code that does not build);
 `not-run` is a job that reached no pull request head.
 

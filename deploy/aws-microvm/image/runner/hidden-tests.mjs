@@ -96,12 +96,13 @@ const lastLine = (text) => String(text ?? '').trim().split('\n').filter(Boolean)
  * Runs the hidden tests once; never throws. Returns the result for the Job Finished event:
  * `{ status, passed?, failed?, total?, durationMs? }`.
  *
- * @param {{ spec: unknown, summary: object | null, stateDir?: string, timeoutMs: number, registerStop?: (stop: () => void) => void }} input
+ * @param {{ spec: unknown, summary: object | null, stateDir?: string, timeoutMs: number, registerStop?: (stop: () => void) => void, isolationEnforced?: boolean }} input
+ *   isolationEnforced: the job's agents ran inside the proven sandbox boundary (result.isolation.enforced); anything else is `error`
  *   registerStop: hands over what stops them (the microVM is terminating): every process killed, nothing more started
  * @param {object} deps runJob's: jobUser, baseEnv, isolation (runtime, image, runtimeEnv),
  *   githubToken, log, now, spawn; `git` and `githubUrl` (tests) default to git and https://github.com
  */
-export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, registerStop }, deps) {
+export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, registerStop, isolationEnforced }, deps) {
   const now = deps.now ?? Date.now;
   // Every process started here, so that a terminating microVM can stop them (runAs starts each in its own group).
   const children = new Set();
@@ -129,6 +130,12 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
   const spec = hiddenTestsSpecOf(raw);
   if (!spec) {
     deps.log('hidden tests: error: the spec is not one this runner runs');
+    return { status: 'error' };
+  }
+  // Hidden by the sandbox boundary, not by GitHub permissions: without it the agents could read the
+  // job's installation token and fetch the hidden ref themselves, so the result would mean nothing.
+  if (isolationEnforced !== true) {
+    deps.log('hidden tests: error: agent isolation was not enforced for this job, so the agents could have read the hidden ref; not fetched, not run');
     return { status: 'error' };
   }
   const pr = finalPullRequest(summary);

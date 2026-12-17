@@ -512,7 +512,7 @@ export async function runJob(request, deps) {
   if (payload.hiddenTests) {
     result.hiddenTests = await timed('hidden_tests', {}, async (step) => {
       const ran = await runHiddenTests(
-        { spec: payload.hiddenTests, summary: stopRequested ? null : result.summary, stateDir: stateDirForLogs, timeoutMs: Math.min(HIDDEN_TESTS_TIMEOUT_MS, watchdogBudgetMs(payload, now())),
+        { spec: payload.hiddenTests, summary: stopRequested ? null : result.summary, stateDir: stateDirForLogs, isolationEnforced: result.isolation?.enforced === true, timeoutMs: Math.min(HIDDEN_TESTS_TIMEOUT_MS, watchdogBudgetMs(payload, now())),
           registerStop: (stop) => {
             stopChild = stop;
             if (stopRequested) stop();
