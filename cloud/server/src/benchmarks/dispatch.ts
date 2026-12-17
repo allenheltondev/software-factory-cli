@@ -5,6 +5,7 @@ import type { Launcher, LaunchResult } from '../jobs/launch.js';
 import type { Store } from '../store/store.js';
 import { AGENT_KEY_ENV, type CloudAgent } from '../tenants/agents.js';
 import { BENCHMARK_LABEL, benchmarkIdentityOf, benchmarkJobIds, pinBenchmarkConfig } from './config.js';
+import { hiddenTestsSpecOf } from './hidden-tests.js';
 
 export interface BenchmarkDispatchDeps {
   installationId: number;
@@ -19,9 +20,10 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
   const deny = (status: number, disposition: string): LaunchResult => ({ status, disposition });
   return async (raw: unknown): Promise<LaunchResult> => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return deny(400, 'invalid_benchmark');
-    const { repository, issue, workflow, agent, actor, configVersion, benchmark: identity } = raw as Record<string, unknown>;
+    const { repository, issue, workflow, agent, actor, configVersion, benchmark: identity, hiddenTests: hidden } = raw as Record<string, unknown>;
     const benchmark = benchmarkIdentityOf(identity);
-    if (!benchmark || typeof repository !== 'string' || !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repository) ||
+    const hiddenTests = hiddenTestsSpecOf(hidden);
+    if (!benchmark || hiddenTests === null || typeof repository !== 'string' || !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repository) ||
       typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue < 1 ||
       typeof workflow !== 'string' || workflow.length < 1 || workflow.length > 160 ||
       typeof agent !== 'string' || !/^[\w.-]{1,64}$/.test(agent) ||
@@ -40,6 +42,7 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
         existing.sender?.toLowerCase() !== actor.toLowerCase() || existing.benchmark?.runId !== benchmark.runId ||
         existing.benchmark.caseId !== benchmark.caseId || existing.benchmark.arm !== benchmark.arm ||
         existing.benchmarkAgent !== agent || existing.benchmarkWorkflow !== workflow ||
+        JSON.stringify(existing.benchmarkHiddenTests ?? null) !== JSON.stringify(hiddenTests ?? null) ||
         (configVersion !== undefined && existing.configVersion !== configVersion)) return deny(409, 'benchmark_identity_conflict');
       return { status: 200, disposition: 'duplicate', jobId: ids.jobId };
     };
@@ -69,7 +72,7 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
       label: { name: BENCHMARK_LABEL }, sender: { login: actor } };
     const result = await deps.launch({
       ...ids, installationId: deps.installationId, body: JSON.stringify(payload), payload,
-      benchmark: { identity: benchmark, configVersion: version, configYaml: stringify(pinned), agentKey, agent, workflow },
+      benchmark: { identity: benchmark, configVersion: version, configYaml: stringify(pinned), agentKey, agent, workflow, ...(hiddenTests ? { hiddenTests } : {}) },
     });
     if (result.disposition === 'duplicate') return (await existingResult()) ?? deny(409, 'benchmark_dispatch_in_progress');
     if (result.disposition === 'throttled') return { ...result, status: 429 };

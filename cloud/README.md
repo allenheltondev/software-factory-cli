@@ -255,6 +255,36 @@ Insights uses recorded response models while the source job summaries are retain
 30 days. After a summary expires, historical groups use the configured model from the
 durable run history. Longer views can therefore include both attribution sources.
 
+#### Benchmark hidden tests
+
+A benchmark case can carry a test suite the coding agent never sees ([#224](https://github.com/allenheltondev/software-factory-cli/issues/224)).
+Its result is the event's `quality.hiddenTests`: `{ "status": "passed" | "failed" | "error" | "not-run", "passed", "failed", "total", "durationMs" }`,
+counts only (no test names or output), each count present only when the test output had a summary the runner can read
+(vitest, jest, pytest, go, cargo, mocha, rspec, node:test). The rest of `quality` is [#223](https://github.com/allenheltondev/software-factory-cli/issues/223)'s.
+
+To set one up:
+
+1. Keep the benchmark repository **private**: the hidden files live in it, and an agent's sandbox can reach github.com
+   (without credentials).
+2. Commit the hidden files on a commit of their own and push it to a ref outside branches, tags and pull requests,
+   for example `git push origin <sha>:refs/updraft/hidden/<caseId>`. A clone, the base-branch fetch and GitHub's branch
+   list never bring such a ref in front of an agent. Dispatch refuses `refs/heads/`, `refs/tags/` and `refs/pull/`.
+3. Add `hiddenTests` to the dispatch body (see [docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md)):
+   `{ "ref": "refs/updraft/hidden/<caseId>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`.
+   `paths` are relative, with no `.`, `..` or `.git` segment and no wildcards. The spec is part of the arm's identity:
+   resubmitting an arm with a different one is a `409`.
+
+How it runs: the runner (`deploy/aws-microvm/image/runner/hidden-tests.mjs`) starts only after `updraft run-event`,
+and so every agent step of the job, has exited. As the job user, it makes an empty scratch repository in the job's state
+directory, fetches the job's final pull request head (`refs/pull/<n>/head`) and the hidden ref from the job's own repository
+with the installation token in git's environment only, checks out the head, then exactly `paths` from the hidden ref
+over it. The command runs in the sandbox runtime with the arguments the agents' containers get: only the scratch
+checkout bound, `HOME` and nothing else in its environment, with a 10-minute limit (run-event's deadline leaves that
+much). Its output goes only to the runner's log, redacted; the scratch checkout is deleted. Nothing is pushed.
+`error` is a harness failure (a missing ref, no sandbox, a command not found, the time limit, a non-zero exit with
+every counted test passing); `failed` is a failing test or a non-zero exit without a summary (code that does not build);
+`not-run` is a job that reached no pull request head.
+
 #### Replaying Job Finished events (backfill)
 
 Only a summary's first move to `finished` publishes an event, so jobs that finished before the

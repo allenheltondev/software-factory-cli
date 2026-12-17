@@ -91,4 +91,43 @@ describe('benchmark dispatch preparation', () => {
     expect(await dispatch({ ...fast, benchmark: { ...fast.benchmark, arm: 'no-marker' } })).toMatchObject({ disposition: 'issue_needs_benchmark_label' });
     expect(launch).toHaveBeenCalledTimes(2);
   });
+
+  it('takes hidden tests with the dispatch, refuses unsafe ones and counts them in the identity (#224)', async () => {
+    const jobs = new Map<string, Job>();
+    const launch = vi.fn<Launcher>(async ({ jobId, deliveryId, benchmark, payload }) => {
+      jobs.set(jobId!, {
+        jobId, deliveryId, installationId: 42, repositoryId: 1, repository: 'owner/sandbox', issue: 17,
+        sender: payload.sender?.login, configVersion: benchmark!.configVersion, benchmark: benchmark!.identity,
+        benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
+        ...(benchmark!.hiddenTests ? { benchmarkHiddenTests: benchmark!.hiddenTests } : {}),
+      } as Job);
+      return { status: 202, disposition: 'launched', jobId: jobId! };
+    });
+    const store = {
+      getTenant: vi.fn(async () => ({ status: 'active', activeConfigVersion: 7 }) as Tenant),
+      getConfigVersion: vi.fn(async () => ({ version: 7 }) as ConfigVersion),
+      getJob: async (jobId: string) => jobs.get(jobId) ?? null,
+    };
+    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
+      issueOpenWithMarker: async () => true, launch });
+    const hiddenTests = { ref: 'refs/updraft/hidden/issue-17', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
+    const arm = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
+      benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' }, hiddenTests };
+    for (const bad of [
+      { ...hiddenTests, paths: ['../src'] }, { ...hiddenTests, paths: ['/tmp/x'] }, { ...hiddenTests, paths: [] },
+      { ...hiddenTests, ref: 'refs/heads/main' }, { ...hiddenTests, ref: 'other/repo:refs/x' }, { ...hiddenTests, command: '' },
+      { ...hiddenTests, repository: 'other/repo' }, 'npm test',
+    ]) expect(await dispatch({ ...arm, hiddenTests: bad })).toMatchObject({ status: 400, disposition: 'invalid_benchmark' });
+    expect(launch).not.toHaveBeenCalled();
+    const first = await dispatch(arm);
+    expect(first).toMatchObject({ status: 202 });
+    expect(launch.mock.calls[0]![0].benchmark!.hiddenTests).toEqual(hiddenTests);
+    expect(await dispatch(arm)).toMatchObject({ disposition: 'duplicate', jobId: first.jobId });
+    expect(await dispatch({ ...arm, hiddenTests: { ...hiddenTests, command: 'npm test' } })).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
+    const { hiddenTests: _, ...without } = arm;
+    expect(await dispatch(without)).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
+    // An arm dispatched without hidden tests launches as before.
+    expect(await dispatch({ ...without, benchmark: { ...arm.benchmark, arm: 'plain' } })).toMatchObject({ status: 202 });
+    expect(launch.mock.calls[1]![0].benchmark).not.toHaveProperty('hiddenTests');
+  });
 });

@@ -1,0 +1,203 @@
+// A benchmark case's hidden tests (#224; cloud/README.md, "Benchmark hidden tests"): a test suite
+// the coding agent never sees, run against the job's final pull request head.
+//
+// runJob (job.mjs) calls runHiddenTests only after `updraft run-event` has exited, so after every
+// agent step of the job (its own run, and any review or revision in the same run-event). Nothing
+// of the hidden ref exists in the microVM before that: not in the clone or worktree the agents
+// worked in, not in the state directory, not in any log. Then, as the job user:
+//
+//   1. a new, empty scratch repository in the state directory (never the agent's worktree);
+//   2. one fetch from the job's own repository (the broker names it, from the job record) of
+//      the pull request head (refs/pull/<n>/head) and the hidden ref, with the job's installation
+//      token in the environment only (never in argv, a URL or a file); nothing is pushed;
+//   3. a checkout of the head, then of exactly the given paths from the hidden ref over it;
+//   4. the command, in the sandbox runtime with the same arguments the self-test uses for the
+//      agents' and verify commands' containers (probeRunArgs): only the scratch checkout bound,
+//      no variables but HOME, the microVM's network, under a time limit.
+//
+// Output goes to the runner's log (redacted there); only a status and counts leave the job.
+import { spawn as nodeSpawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { plainEnv, probeRunArgs, runAs } from './isolation.mjs';
+import { parseTestOutput } from './telemetry-detail.mjs';
+
+/** The most the hidden tests may take, fetch included; run-event's deadline leaves this much. */
+export const HIDDEN_TESTS_TIMEOUT_MS = 10 * 60 * 1000;
+const GIT_TIMEOUT_MS = 3 * 60 * 1000;
+const MIN_RUN_MS = 30 * 1000;
+const LOG_TAIL_CHARS = 4000;
+
+// The same rules as cloud/server/src/benchmarks/hidden-tests.ts, checked again here.
+const REF = /^refs\/[A-Za-z0-9._/-]{1,240}$/;
+const VISIBLE_REF = /^refs\/(heads|tags|pull)\//;
+const SEGMENT = /^[A-Za-z0-9_@+=,.-]+$/;
+const REPOSITORY = /^[\w.-]{1,100}\/[\w.-]{1,100}$/;
+
+function refOk(ref) {
+  if (typeof ref !== 'string' || !REF.test(ref) || VISIBLE_REF.test(ref) || ref.includes('..')) return false;
+  return ref.split('/').every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+function pathOk(raw) {
+  if (typeof raw !== 'string' || raw.length < 1 || raw.length > 256) return false;
+  const parts = raw.endsWith('/') ? raw.slice(0, -1).split('/') : raw.split('/');
+  return parts.every((part) => SEGMENT.test(part) && part !== '.' && part !== '..' && part.toLowerCase() !== '.git' && !part.startsWith('-'));
+}
+
+/** The spec the broker handed over, or null when it is not one this runner will run. */
+export function hiddenTestsSpecOf(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const { repository, ref, paths, command } = raw;
+  if (typeof repository !== 'string' || !REPOSITORY.test(repository) || !refOk(ref)) return null;
+  if (!Array.isArray(paths) || paths.length < 1 || paths.length > 50 || !paths.every(pathOk)) return null;
+  if (typeof command !== 'string' || command.trim() === '' || command.length > 1000 || /[\u0000-\u001f\u007f]/.test(command)) return null;
+  return { repository, ref, paths: [...paths], command };
+}
+
+/**
+ * The pull request whose head is the job's final head: where the review loop left it, else the
+ * last job of the run that has one. Undefined when the job opened or updated none.
+ */
+export function finalPullRequest(summary) {
+  if (!summary || typeof summary !== 'object') return undefined;
+  const number = (n) => (Number.isSafeInteger(n) && n > 0 ? n : undefined);
+  const fromUrl = (url) => (typeof url === 'string' ? number(Number(/\/pull\/([1-9][0-9]{0,9})$/.exec(url)?.[1])) : undefined);
+  const loop = number(summary.loop?.pullRequest);
+  if (loop) return loop;
+  const jobs = [summary, ...(Array.isArray(summary.jobs) ? summary.jobs : []), ...(Array.isArray(summary.followOnJobs) ? summary.followOnJobs : [])];
+  for (const job of jobs.reverse()) {
+    const found = number(job?.prNumber) ?? fromUrl(job?.prUrl);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * How a run of the command reads: `error` when it never ran as a test (killed at the time limit,
+ * the sandbox could not start it, not found), or it exited non-zero with every counted test
+ * passing; `failed` when it exited non-zero otherwise (a failing test, or code that does not
+ * build), or printed a failing count; `passed` otherwise. Counts only when the output had a summary.
+ */
+export function hiddenTestsOutcome({ code, output }) {
+  const parsed = parseTestOutput(output);
+  const counts = parsed ? { passed: parsed.passed, failed: parsed.failed, total: parsed.total } : {};
+  if (code === null || code === undefined || code === 125 || code === 126 || code === 127) return { status: 'error', ...counts };
+  if (code === 0) return { status: parsed?.failed > 0 ? 'failed' : 'passed', ...counts };
+  return { status: parsed && parsed.failed === 0 ? 'error' : 'failed', ...counts };
+}
+
+const lastLine = (text) => String(text ?? '').trim().split('\n').filter(Boolean).pop() ?? '';
+
+/**
+ * Runs the hidden tests once; never throws. Returns the result for the Job Finished event:
+ * `{ status, passed?, failed?, total?, durationMs? }`.
+ *
+ * @param {{ spec: unknown, summary: object | null, stateDir?: string, timeoutMs: number, registerStop?: (stop: () => void) => void }} input
+ *   registerStop: hands over what stops them (the microVM is terminating): every process killed, nothing more started
+ * @param {object} deps runJob's: jobUser, baseEnv, isolation (runtime, image, runtimeEnv),
+ *   githubToken, log, now, spawn; `git` and `githubUrl` (tests) default to git and https://github.com
+ */
+export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, registerStop }, deps) {
+  const now = deps.now ?? Date.now;
+  // Every process started here, so that a terminating microVM can stop them (runAs starts each in its own group).
+  const children = new Set();
+  let stopped = false;
+  registerStop?.(() => {
+    stopped = true;
+    for (const child of children) {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        // gone
+      }
+    }
+  });
+  const tracked = {
+    ...deps,
+    spawn: (...args) => {
+      const child = (deps.spawn ?? nodeSpawn)(...args);
+      children.add(child);
+      child.on('close', () => children.delete(child));
+      return child;
+    },
+  };
+  const started = now();
+  const spec = hiddenTestsSpecOf(raw);
+  if (!spec) {
+    deps.log('hidden tests: error: the spec is not one this runner runs');
+    return { status: 'error' };
+  }
+  const pr = finalPullRequest(summary);
+  if (!pr || !stateDir) {
+    deps.log('hidden tests: not run, the job reached no pull request head');
+    return { status: 'not-run' };
+  }
+  let token;
+  const scrub = (text) => (token ? String(text).split(token).join('[redacted]') : String(text));
+  const fail = (why) => {
+    deps.log(`hidden tests: error: ${scrub(why)}`);
+    return { status: 'error', durationMs: Math.max(0, now() - started) };
+  };
+  const iso = deps.isolation;
+  if (!iso?.runtime || !iso.image) return fail('there is no sandbox runtime to run them in');
+  if (!(timeoutMs >= MIN_RUN_MS)) return fail('not enough time is left before the watchdog');
+  try {
+    token = (await deps.githubToken?.())?.token;
+  } catch (error) {
+    return fail(`no GitHub token: ${error?.message ?? error}`);
+  }
+  if (typeof token !== 'string' || token === '') return fail('no GitHub token for the job\'s repository');
+
+  const git = deps.git ?? 'git';
+  const base = deps.githubUrl ?? 'https://github.com';
+  const tag = randomBytes(6).toString('hex');
+  const dir = path.join(stateDir, `hidden-tests-${tag}`);
+  // The token reaches git only through these variables, scoped to GitHub; none of git's other config is read.
+  const gitEnv = plainEnv(deps, {
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_LITERAL_PATHSPECS: '1',
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: `http.${base}/.extraheader`,
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`,
+  });
+  try {
+    await fs.mkdir(dir, { mode: 0o700 });
+    const { uid, gid } = deps.jobUser;
+    if (uid !== undefined && gid !== undefined) await fs.chown(dir, uid, gid);
+    const steps = [
+      ['init', '-q', dir],
+      ['-C', dir, 'fetch', '--no-tags', '--depth=1', '--quiet', `${base}/${spec.repository}.git`, `+refs/pull/${pr}/head:refs/updraft-hidden/head`, `+${spec.ref}:refs/updraft-hidden/tests`],
+      ['-C', dir, 'checkout', '-q', '--detach', 'refs/updraft-hidden/head'],
+      ['-C', dir, 'checkout', '-q', 'refs/updraft-hidden/tests', '--', ...spec.paths],
+    ];
+    for (const args of steps) {
+      if (stopped) return fail('the microVM is terminating');
+      const done = await runAs(tracked, git, args, { env: gitEnv, cwd: dir, timeoutMs: GIT_TIMEOUT_MS });
+      if (done.code !== 0) return fail(`git ${args[0] === '-C' ? args[2] : args[0]} failed (${done.code === null ? 'no exit code' : `exit ${done.code}`}): ${lastLine(done.stderr)}`);
+    }
+
+    const left = timeoutMs - (now() - started);
+    if (stopped) return fail('the microVM is terminating');
+    if (left < MIN_RUN_MS) return fail('not enough time is left before the watchdog');
+    const user = deps.jobUser.uid !== undefined && deps.jobUser.gid !== undefined ? `${deps.jobUser.uid}:${deps.jobUser.gid}` : undefined;
+    const args = probeRunArgs({ name: `updraft-hidden-tests-${tag}`, image: iso.image, user, workdir: dir, command: ['/bin/sh', '-c', spec.command] });
+    const ranAt = now();
+    const ran = await runAs(tracked, iso.runtime, args, { env: plainEnv(deps, { ...iso.runtimeEnv }), cwd: dir, timeoutMs: left });
+    const durationMs = Math.max(0, now() - ranAt);
+    const output = `${ran.stdout}\n${ran.stderr}`;
+    const result = { ...hiddenTestsOutcome({ code: ran.code, output }), durationMs };
+    const counts = result.total !== undefined ? `, ${result.passed} passed, ${result.failed} failed of ${result.total}` : '';
+    deps.log(`hidden tests: ${result.status} (${ran.code === null ? 'no exit code: stopped at the time limit or could not start' : `exit ${ran.code}`}${counts}) in ${Math.round(durationMs / 1000)} s`);
+    if (stopped) return fail('stopped: the microVM is terminating');
+    if (result.status !== 'passed') deps.log(`hidden tests output (tail):\n${scrub(output.slice(-LOG_TAIL_CHARS))}`);
+    return result;
+  } catch (error) {
+    return fail(error?.message ?? String(error));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}

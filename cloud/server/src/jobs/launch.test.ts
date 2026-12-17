@@ -441,7 +441,9 @@ describe('the launcher', () => {
     const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, store, launch,
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true });
     const input = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat' };
-    const arms = ['fast', 'deep'].map((agent) => ({ ...input, agent, benchmark: { runId: 'pilot', caseId: 'case', arm: agent } }));
+    // One arm with hidden tests (#224): recorded on its job and handed to its runner alone.
+    const hiddenTests = { ref: 'refs/updraft/hidden/case', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
+    const arms = ['fast', 'deep'].map((agent) => ({ ...input, agent, benchmark: { runId: 'pilot', caseId: 'case', arm: agent }, ...(agent === 'fast' ? { hiddenTests } : {}) }));
     const results = await Promise.all(arms.map(dispatch));
     expect(results).toMatchObject([{ status: 202 }, { status: 202 }]);
     expect(await dispatch(arms[0])).toMatchObject({ disposition: 'duplicate', jobId: results[0]?.jobId });
@@ -471,6 +473,7 @@ describe('the launcher', () => {
       expect(config.repositories['acme/web']).toMatchObject({ publish: 'draft-pr', review: false });
       expect(config.repositories['acme/web']).not.toHaveProperty('autoMerge');
       expect(Object.keys(descriptor.agentKeySecrets)).toEqual([arm === 'fast' ? 'ANTHROPIC_API_KEY' : 'CODEX_API_KEY']);
+      expect(descriptor.hiddenTests).toEqual(arm === 'fast' ? { ...hiddenTests, repository: 'acme/web' } : undefined);
     }
     expect(stateKeys.size).toBe(2);
     expect(branches.size).toBe(2);

@@ -150,6 +150,8 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
     stateKey: d.stateKey,
     ...(typeof d.benchmarkConfigKey === 'string' ? { benchmarkConfigKey: d.benchmarkConfigKey } : {}),
     ...(d.benchmark && typeof d.benchmark === 'object' ? { benchmark: d.benchmark } : {}),
+    // A benchmark case's hidden tests (#224), checked again where they are run (hidden-tests.mjs).
+    ...(d.benchmark && d.hiddenTests && typeof d.hiddenTests === 'object' ? { hiddenTests: d.hiddenTests } : {}),
     agentKeySecrets: d.agentKeySecrets ?? {},
     // The tenant's agent telemetry (telemetry.mjs), when it is on: where to, and the key's secret.
     ...(d.telemetry && typeof d.telemetry === 'object' ? { telemetry: d.telemetry } : {}),

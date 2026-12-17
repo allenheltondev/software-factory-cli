@@ -1,5 +1,6 @@
 import { loopOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
 import { benchmarkIdentityOf } from '../benchmarks/config.js';
+import { qualityOf } from '../benchmarks/hidden-tests.js';
 
 /**
  * Job Finished events (v1, cloud/README.md): what a finished tenant job summary is sent as.
@@ -72,6 +73,8 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
       inputTokens: telemetry.inputTokens, outputTokens: telemetry.outputTokens, costUsd: telemetry.costUsd,
       toolCalls: telemetry.toolCalls, toolErrors: telemetry.toolErrors, durationMs: telemetry.durationMs,
     },
+    // #224: only `hiddenTests` so far; #223 adds the rest of `quality` (see qualityOf).
+    quality: qualityOf(value(detail.hiddenTests)),
     retriedAs: row.retriedAs?.S ?? null,
     benchmark: benchmarkIdentityOf(value(row.benchmark)) ?? null,
   };

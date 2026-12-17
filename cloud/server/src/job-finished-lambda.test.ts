@@ -42,6 +42,16 @@ describe('finished job enrichment', () => {
     expect(optedIn).not.toHaveBeenCalled();
   });
 
+  it('carries a benchmark job\'s hidden tests as quality.hiddenTests, and no quality without them (#224)', async () => {
+    const hiddenTests = { M: { status: { S: 'passed' }, passed: { N: '10' }, failed: { N: '0' }, total: { N: '10' }, durationMs: { N: '41000' }, output: { S: 'never sent' } } };
+    const image = { ...row, detail: { M: { ...row.detail.M, hiddenTests } } };
+    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true);
+    expect(event?.quality).toEqual({ hiddenTests: { status: 'passed', passed: 10, failed: 0, total: 10, durationMs: 41000 } });
+    expect(JSON.stringify(event)).not.toContain('never sent');
+    const [plain] = await enrichFinishedJobs([record], 'test', async () => true);
+    expect(JSON.parse(JSON.stringify(plain))).not.toHaveProperty('quality');
+  });
+
   it('includes the benchmark arm from the stored summary even when no runner detail exists', async () => {
     const { detail: _detail, ...summary } = row;
     const benchmark = { M: { runId: { S: 'pilot' }, caseId: { S: 'issue-17' }, arm: { S: 'fast' } } };
