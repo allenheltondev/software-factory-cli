@@ -139,6 +139,59 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
   return out.length ? out : undefined;
 }
 
+/**
+ * How good the job's result was, as counts only (the Job Finished event's `quality`): never a
+ * criterion, a finding or a test name. Each part is there only when the job produced it.
+ */
+export interface JobQuality {
+  /** The final review's mandatory criteria by status, and its optional ones (not-applicable in none). */
+  acceptance?: { total: number; met: number; unmet: number; unverified: number; needsClarification: number; optionalTotal: number; optionalMet: number };
+  /** The final review's structured findings, by severity. */
+  findings?: { blocker: number; suggestion: number };
+  /** The last verification's test counts, added up over its commands. */
+  tests?: { passed: number; failed: number; skipped: number; total: number };
+  /** The last verification's type checker and linter counts (tsc, eslint, mypy, ruff). */
+  checks?: { errors: number; warnings: number };
+}
+
+const QUALITY_MAX = 1_000_000;
+/** Every key of `keys` as a count, or undefined when any is missing or not one. */
+function countsOf<K extends string>(raw: unknown, keys: readonly K[]): Record<K, number> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const out = {} as Record<K, number>;
+  for (const key of keys) {
+    const n = count(r[key], QUALITY_MAX);
+    if (n === undefined) return undefined;
+    out[key] = n;
+  }
+  return out;
+}
+
+/** One builder per part of what the runner reports under `detail.quality`. */
+const QUALITY_PARTS = {
+  acceptance: (raw: unknown) => countsOf(raw, ['total', 'met', 'unmet', 'unverified', 'needsClarification', 'optionalTotal', 'optionalMet']),
+  findings: (raw: unknown) => countsOf(raw, ['blocker', 'suggestion']),
+  tests: (raw: unknown) => countsOf(raw, ['passed', 'failed', 'skipped', 'total']),
+  checks: (raw: unknown) => countsOf(raw, ['errors', 'warnings']),
+} satisfies { [K in keyof JobQuality]-?: (raw: unknown) => JobQuality[K] | undefined };
+
+/**
+ * The job's `quality`: the parts under `detail.quality` that check out, and `extra` parts recorded
+ * elsewhere on the job and already checked by their own reader (a benchmark's hiddenTests, #224),
+ * each only when it is defined. Undefined when there is no part at all.
+ */
+export function qualityOf<E extends Record<string, object | undefined>>(raw: unknown, extra?: E): (JobQuality & Partial<E>) | undefined {
+  const r = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const out: Record<string, unknown> = {};
+  for (const [key, part] of Object.entries(QUALITY_PARTS)) {
+    const value = part(r[key]);
+    if (value) out[key] = value;
+  }
+  for (const [key, value] of Object.entries(extra ?? {})) if (value !== undefined) out[key] = value;
+  return Object.keys(out).length ? (out as JobQuality & Partial<E>) : undefined;
+}
+
 /** What a job's runner sent to the tenant's telemetry: the trace, for a link, and how many spans got there. */
 export interface JobTelemetryReport {
   traceId: string;

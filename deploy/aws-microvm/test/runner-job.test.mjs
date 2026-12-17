@@ -919,6 +919,18 @@ describe('finishDetail (#71)', () => {
     expect(finishDetail({ updraftOutcome: 'succeeded', summary: { verification: { passed: true }, jobs: [{ verification: { passed: true } }] }, logs: [] })).toEqual({ updraftOutcome: 'succeeded', verificationPassed: true });
   });
 
+  it("reports quality counts: the final review's from run-event, the last verification's from the tracer", async () => {
+    const { finishDetail } = await import('../image/runner/job.mjs');
+    const acceptance = { total: 2, met: 1, unmet: 0, unverified: 1, needsClarification: 0, optionalTotal: 1, optionalMet: 1 };
+    const detail = finishDetail({
+      summary: { loop: { rounds: 1, reviews: 2, finalReview: { acceptance, findings: { blocker: 0, suggestion: 3 } } } },
+      telemetry: { traceId: 't', spans: 1, exported: 1, failed: 0, runs: [{ runId: 'run_a', verify: { tests: { passed: 1, failed: 1, skipped: 0, total: 2 } } }, { runId: 'run_b', verify: { checks: { errors: 0, warnings: 1 } } }] },
+    });
+    expect(detail.quality).toEqual({ acceptance, findings: { blocker: 0, suggestion: 3 }, checks: { errors: 0, warnings: 1 } });
+    // Nothing of either: no quality at all.
+    expect(finishDetail({ summary: { loop: { rounds: 0, reviews: 0 } }, telemetry: { traceId: 't', spans: 0, exported: 0, failed: 0, runs: [{ runId: 'run_a' }] } })).not.toHaveProperty('quality');
+  });
+
   it('reports the lifecycle: where the review loop ended and each step in order', async () => {
     const { finishDetail } = await import('../image/runner/job.mjs');
     const summary = {

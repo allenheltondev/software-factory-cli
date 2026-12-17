@@ -591,6 +591,23 @@ describe('status and diagnostics (#71)', () => {
       expect(finishDetail({ repository: 'acme/web' }, { loop: { rounds: -1, reviews: 1 }, steps: [] })).toBeUndefined();
       expect(finishDetail({ repository: 'acme/web' }, { loop: { rounds: 0, reviews: 0, stage: 'launching-rockets' } })).toEqual({ loop: { rounds: 0, reviews: 0 } });
     });
+
+    it('keeps the quality signals as counts only, each part that checks out', () => {
+      const quality = {
+        acceptance: { total: 3, met: 2, unmet: 1, unverified: 0, needsClarification: 0, optionalTotal: 0, optionalMet: 0, text: 'criterion text' },
+        findings: { blocker: 1, suggestion: 2 },
+        tests: { passed: 10, failed: 'many', skipped: 0, total: 10 },
+        checks: { errors: 0, warnings: 3 },
+      };
+      expect(finishDetail({ repository: 'acme/web' }, { quality })).toEqual({
+        quality: {
+          acceptance: { total: 3, met: 2, unmet: 1, unverified: 0, needsClarification: 0, optionalTotal: 0, optionalMet: 0 },
+          findings: { blocker: 1, suggestion: 2 },
+          checks: { errors: 0, warnings: 3 },
+        },
+      });
+      expect(finishDetail({ repository: 'acme/web' }, { quality: { tests: { passed: 1 } } })).toBeUndefined();
+    });
   });
 
   describe('logs', () => {

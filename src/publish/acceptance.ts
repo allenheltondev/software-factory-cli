@@ -6,14 +6,17 @@
 // closing keywords). Nothing here is read back to decide anything.
 import {
   acceptanceChanges,
+  acceptanceCounts,
   assessAcceptance,
   gateReason,
   type AcceptanceAssessment,
+  type AcceptanceCounts,
   type AcceptanceGate,
   type CriterionAssessment,
   type CriterionStatus,
   type EvidenceRef,
 } from '../agents/acceptance.js';
+import { readStructuredFindings, type FindingSeverity } from '../agents/findings.js';
 import type { Db } from '../db/database.js';
 import { getRun } from '../db/queue.js';
 import { code } from './failure-comment.js';
@@ -166,3 +169,31 @@ export function previousAssessment(db: Db, o: { repoId: number; prNumber: number
   return result?.acceptance ? assessAcceptance(result.acceptance, result.findings) : null;
 }
 
+/** What the newest review of a pull request left, as counts only: never a criterion or a finding's text. */
+export interface FinalReviewCounts {
+  /** Its acceptance criteria (acceptanceCounts); absent when it was given none, or acceptance is off. */
+  acceptance?: AcceptanceCounts;
+  /** Its structured findings by severity; absent for a review without a findings block that reads. */
+  findings?: Record<FindingSeverity, number>;
+}
+
+/**
+ * The counts of the newest reviewer verdict recorded for a pull request (its final review so far),
+ * from its run's recorded result; null when there is none, or it left neither part.
+ */
+export function finalReviewCounts(db: Db, repoId: number, prNumber: number): FinalReviewCounts | null {
+  const last = db
+    .prepare('SELECT run_id FROM pr_reviews WHERE repo_id = ? AND pr_number = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    .get(repoId, prNumber) as { run_id: string } | undefined;
+  const review = last ? getRun(db, last.run_id)?.summary?.review : undefined;
+  if (!review) return null;
+  const out: FinalReviewCounts = {};
+  const acceptance = review.acceptance ? acceptanceCounts(assessAcceptance(review.acceptance, review.findings)) : null;
+  if (acceptance) out.acceptance = acceptance;
+  const structured = readStructuredFindings(review.findings).structured;
+  if (structured) {
+    const n = (severity: FindingSeverity) => structured.findings.filter((f) => f.severity === severity).length;
+    out.findings = { blocker: n('blocker'), suggestion: n('suggestion') };
+  }
+  return Object.keys(out).length ? out : null;
+}

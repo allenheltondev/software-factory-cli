@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   acceptanceChanges,
+  acceptanceCounts,
   acceptanceGate,
   assessAcceptance,
   extractCriteria,
@@ -316,6 +317,8 @@ describe('assessAcceptance and acceptanceGate', () => {
       }),
     );
     expect(acceptanceGate(r).passed).toBe(true);
+    // Counts only, and a criterion that does not apply is in none of them.
+    expect(acceptanceCounts(r)).toEqual({ total: 3, met: 3, unmet: 0, unverified: 0, needsClarification: 0, optionalTotal: 0, optionalMet: 0 });
   });
 
   it('fails closed: no block, no assessment, verified without evidence, n/a without a reason, an unknown status', () => {
@@ -387,12 +390,15 @@ describe('assessAcceptance and acceptanceGate', () => {
     expect(g.unmet).toEqual([]);
     expect(g.pending.map((x) => x.id)).toEqual(['I1']);
     expect(gateReason(g)).toBe('1 mandatory acceptance criterion needs clarification (I1)');
+    expect(acceptanceCounts(r)).toEqual({ total: 2, met: 1, unmet: 0, unverified: 0, needsClarification: 1, optionalTotal: 1, optionalMet: 0 });
   });
 
   it('an issue without criteria and a review that assesses none: nothing to hold back, and no problem', () => {
     const r = assessAcceptance(extractCriteria(issue('Make it faster.')), 'Fine.');
     expect(r).toMatchObject({ rows: [], problem: null });
     expect(acceptanceGate(r).passed).toBe(true);
+    // Nothing was assessed: no counts, rather than zeros.
+    expect(acceptanceCounts(r)).toBeNull();
   });
 
   it('an unavailable issue body holds the head back for a person', () => {

@@ -1,4 +1,4 @@
-import { loopOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
+import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
 import { benchmarkIdentityOf } from '../benchmarks/config.js';
 
 /**
@@ -47,6 +47,8 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
   const detail = row.detail?.M ?? {};
   const steps = stepsOf(value(detail.steps));
   const telemetry = telemetryOf(value(detail.telemetry))?.totals;
+  // #224 (benchmark hidden tests) adds its part here: qualityOf(value(detail.quality), { hiddenTests: hiddenTestsResultOf(value(detail.hiddenTests)) }).
+  const quality = qualityOf(value(detail.quality));
   return {
     schemaVersion: 1,
     stack,
@@ -74,6 +76,8 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
     },
     retriedAs: row.retriedAs?.S ?? null,
     benchmark: benchmarkIdentityOf(value(row.benchmark)) ?? null,
+    // Counts only; a job with none of them (an older one) has no `quality` key at all.
+    ...(quality ? { quality } : {}),
   };
 }
 

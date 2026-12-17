@@ -40,6 +40,7 @@ import { decideWebhook, type WebhookDeps, type WebhookEventInfo } from '../polle
 import { consoleContextFromEnv, createAssignmentCommenter, type AssignmentCommenter } from '../publish/assignment-comment.js';
 import { createFailureCommenter, failureCommentsEnabled } from '../publish/failure-comment.js';
 import { createPublisher, publicationEnabled, type PublishDeps } from '../publish/publish.js';
+import { finalReviewCounts, type FinalReviewCounts } from '../publish/acceptance.js';
 import { evaluateCiAll, postCiNotices } from '../publish/ci.js';
 import { evaluateAutoMerges } from '../publish/merge.js';
 import { evaluateSuggestionsAll } from '../publish/suggestions.js';
@@ -197,6 +198,12 @@ export interface RunEventLoopSummary {
    * head, when, and which checks; null when that head was not re-run.
    */
   ciRerun: { sha: string; at: string | null; checks: string[] } | null;
+  /**
+   * Counts from the newest reviewer verdict recorded for the pull request (its final review so
+   * far), never any text: its acceptance criteria (`acceptanceCounts`) and its structured findings
+   * by severity. Each is left out when that review did not produce it; absent before any review.
+   */
+  finalReview?: FinalReviewCounts;
 }
 
 /**
@@ -519,6 +526,7 @@ function summarizeLoop(db: Db, config: UpdraftConfig, repoId: number, prNumber: 
   const maxRevisions = cfg.maxRevisions ?? DEFAULT_MAX_REVISIONS;
   const stage = prStage(db, pr, maxRevisions, { ci: ciSettings(config, cfg) !== null, suggestions: suggestionsActive(config, cfg) });
   const merged = pr.mergeState === 'merged';
+  const finalReview = finalReviewCounts(db, repoId, prNumber);
   let notMergedReason: string | null = null;
   if (!merged) {
     if (!autoMergeMethod(config, cfg)) notMergedReason = 'autoMerge is off for the repository';
@@ -541,6 +549,7 @@ function summarizeLoop(db: Db, config: UpdraftConfig, repoId: number, prNumber: 
     mergeCommitSha: pr.mergeCommitSha,
     notMergedReason,
     ciRerun: pr.ciRerunSha && pr.ciRerunSha === pr.headSha ? { sha: pr.ciRerunSha, at: pr.ciRerunAt, checks: pr.ciRerunChecks } : null,
+    ...(finalReview ? { finalReview } : {}),
   };
 }
 
