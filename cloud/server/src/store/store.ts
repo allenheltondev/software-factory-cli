@@ -376,6 +376,8 @@ export interface Job {
   benchmarkWorkflow?: string;
   /** The benchmark case's hidden tests (#224): run by the runner after the job's last agent step. */
   benchmarkHiddenTests?: import('../benchmarks/hidden-tests.js').HiddenTestsSpec;
+  /** The agent profile that judges the benchmark arm (#228): its one reviewer. */
+  benchmarkJudge?: string;
   /** Opt-in persistent subscription worker; never dispatched to RunMicrovm. */
   native?: {
     workerId: string; generation?: string; routingVersion?: number; notBefore?: number; retry?: boolean;

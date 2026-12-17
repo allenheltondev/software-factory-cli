@@ -62,6 +62,35 @@ describe('finished job enrichment', () => {
       .resolves.toMatchObject([{ outcome: 'launch_failed', benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } }]);
   });
 
+  it('reports a judged benchmark arm: the judge\'s review step and the counts of its review (#228)', async () => {
+    const S = (v: string) => ({ S: v });
+    const N = (v: number) => ({ N: String(v) });
+    const counts = (o: Record<string, number>) => ({ M: Object.fromEntries(Object.entries(o).map(([k, v]) => [k, N(v)])) });
+    const acceptance = { total: 4, met: 3, unmet: 1, unverified: 0, needsClarification: 0, optionalTotal: 0, optionalMet: 0 };
+    const detail: Attribute = { M: {
+      steps: { L: [
+        { M: { kind: S('implement'), agent: S('fast'), adapter: S('claude'), model: S('fast-1'), modelSource: S('configured'), outcome: S('succeeded') } },
+        { M: { kind: S('review'), agent: S('deep'), adapter: S('codex'), model: S('deep-2'), modelSource: S('configured'), effort: S('high'), outcome: S('succeeded'), usage: { M: { inputTokens: N(9) } } } },
+      ] },
+      loop: { M: { rounds: N(0), reviews: N(1), verdict: S('changes-requested'), merged: { BOOL: false } } },
+      quality: { M: { acceptance: counts(acceptance), findings: counts({ blocker: 2, suggestion: 1 }) } },
+      routing: { M: { source: S('fixed'), pool: S('benchmark') } },
+    } };
+    const benchmark = { M: { runId: S('pilot'), caseId: S('issue-17'), arm: S('fast'), trial: N(2) } };
+    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, detail, benchmark } } }], 'test', async () => true);
+    expect(event).toMatchObject({
+      kind: 'implement',
+      benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast', trial: 2 },
+      loop: { rounds: 0, reviews: 1, verdict: 'changes-requested', merged: false },
+      routing: { source: 'fixed', pool: 'benchmark' },
+    });
+    expect(event?.steps).toEqual([
+      { kind: 'implement', agent: 'fast', adapter: 'claude', model: 'fast-1', modelSource: 'configured', outcome: 'succeeded' },
+      { kind: 'review', agent: 'deep', adapter: 'codex', model: 'deep-2', modelSource: 'configured', effort: 'high', outcome: 'succeeded', usage: { inputTokens: 9 } },
+    ]);
+    expect(event?.quality).toEqual({ acceptance, findings: { blocker: 2, suggestion: 1 } });
+  });
+
   it('carries a benchmark trial when the job has one, and none otherwise (#227)', async () => {
     const identity = { runId: { S: 'pilot' }, caseId: { S: 'issue-17' }, arm: { S: 'fast' } };
     const send = (benchmark: object) => enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, benchmark } } }], 'test', async () => true);

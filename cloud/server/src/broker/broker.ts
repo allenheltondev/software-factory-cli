@@ -109,6 +109,8 @@ export interface PolicyContext {
  * subscription logins' CLIs, so never those providers' keys (a job on Claude no ANTHROPIC_API_KEY,
  * on Codex no CODEX_API_KEY, #125: its `native.logins`, or its worker's provider); a native job with none
  * recorded gets none.
+ * A benchmark job is recorded with its arm's key and, with a judge (#228), its judge's: handed to the
+ * job as a reviewer's key is to any job, and kept to each agent's own step by its sandbox.
  * null: an ordinary job recorded without them (launched before keys were recorded, or a pull
  * request job whose workflow is not known here), handed every key the tenant may have set.
  */

@@ -304,7 +304,9 @@ const loginsOfRoute = (route: string): NativeProvider[] => (route === 'standard'
 export interface LaunchRequest {
   /** Server-owned workflow provenance, used by durable recovery after job retention expires. */
   workflowIssue?: number;
-  benchmark?: { identity: BenchmarkIdentity; configVersion: number; configYaml: string; agentKey: string; agent: string; workflow: string; hiddenTests?: HiddenTestsSpec };
+  benchmark?: { identity: BenchmarkIdentity; configVersion: number; configYaml: string; agentKey: string; agent: string; workflow: string; hiddenTests?: HiddenTestsSpec;
+    /** The fixed judge of the arm (#228): its agent profile and the key its review step needs. */
+    judge?: { agent: string; agentKey: string } };
   installationId: number;
   deliveryId: string;
   /** The X-GitHub-Event header. Absent: `issues`. */
@@ -463,7 +465,7 @@ export function createLauncher(deps: LaunchDeps) {
         log({ delivery: req.deliveryId, installationId: req.installationId, ignored: d.reason });
         return skip('not_dispatched', { reason: d.code, message: d.reason });
       }
-      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: benchmark ? [benchmark.agentKey] : d.keys, label: d.label, issue: req.payload.issue!.number as number };
+      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: benchmark ? [...new Set([benchmark.agentKey, ...(benchmark.judge ? [benchmark.judge.agentKey] : [])])] : d.keys, label: d.label, issue: req.payload.issue!.number as number };
     } else {
       const subject = pullRequestOfPayload(eventName, req.payload);
       const event = {
@@ -882,7 +884,7 @@ export function createLauncher(deps: LaunchDeps) {
       repository: decision.repository,
       repositoryId: decision.repositoryId,
       configVersion,
-      ...(benchmark ? { benchmark: benchmark.identity, benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow, ...(benchmark.hiddenTests ? { benchmarkHiddenTests: benchmark.hiddenTests } : {}) } : {}),
+      ...(benchmark ? { benchmark: benchmark.identity, benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow, ...(benchmark.hiddenTests ? { benchmarkHiddenTests: benchmark.hiddenTests } : {}), ...(benchmark.judge ? { benchmarkJudge: benchmark.judge.agent } : {}) } : {}),
       deliveryId: req.deliveryId,
       eventName,
       ...(native ? { native: { workerId: native.route.workerId, ...(native.route.generation ? { generation: native.route.generation } : {}), ...(workerMode?.routingVersion !== undefined ? { routingVersion: workerMode.routingVersion } : {}),
