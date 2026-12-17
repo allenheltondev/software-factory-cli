@@ -16,6 +16,7 @@ import { safeMessage } from '../tenants/redact.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
 import { dayOf, monthOf, tenantQuotas, type ThrottleNotice } from './quotas.js';
 import { BENCHMARK_LABEL, isBenchmarkLabel, type BenchmarkIdentity } from '../benchmarks/config.js';
+import type { HiddenTestsSpec } from '../benchmarks/hidden-tests.js';
 
 export type { ThrottleNotice } from './quotas.js';
 
@@ -303,7 +304,7 @@ const loginsOfRoute = (route: string): NativeProvider[] => (route === 'standard'
 export interface LaunchRequest {
   /** Server-owned workflow provenance, used by durable recovery after job retention expires. */
   workflowIssue?: number;
-  benchmark?: { identity: BenchmarkIdentity; configVersion: number; configYaml: string; agentKey: string; agent: string; workflow: string };
+  benchmark?: { identity: BenchmarkIdentity; configVersion: number; configYaml: string; agentKey: string; agent: string; workflow: string; hiddenTests?: HiddenTestsSpec };
   installationId: number;
   deliveryId: string;
   /** The X-GitHub-Event header. Absent: `issues`. */
@@ -881,7 +882,7 @@ export function createLauncher(deps: LaunchDeps) {
       repository: decision.repository,
       repositoryId: decision.repositoryId,
       configVersion,
-      ...(benchmark ? { benchmark: benchmark.identity, benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow } : {}),
+      ...(benchmark ? { benchmark: benchmark.identity, benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow, ...(benchmark.hiddenTests ? { benchmarkHiddenTests: benchmark.hiddenTests } : {}) } : {}),
       deliveryId: req.deliveryId,
       eventName,
       ...(native ? { native: { workerId: native.route.workerId, ...(native.route.generation ? { generation: native.route.generation } : {}), ...(workerMode?.routingVersion !== undefined ? { routingVersion: workerMode.routingVersion } : {}),

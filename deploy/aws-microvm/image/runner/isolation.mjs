@@ -470,7 +470,7 @@ export function probeRunArgs({ name, image, user, workdir, command }) {
 }
 
 /** Run a command to its end as the job user, with a time limit. Never rejects. */
-function runAs(deps, command, args, { env, cwd, timeoutMs = 60_000, extraFds = [] } = {}) {
+export function runAs(deps, command, args, { env, cwd, timeoutMs = 60_000, extraFds = [] } = {}) {
   const spawn = deps.spawn ?? nodeSpawn;
   return new Promise((resolve) => {
     const options = { env, cwd, stdio: ['ignore', 'pipe', 'pipe', ...extraFds], detached: true };
@@ -520,7 +520,7 @@ function lastJsonLine(text) {
 const lastLine = (text) => String(text).trim().split('\n').filter(Boolean).pop() ?? '';
 
 /** The environment of a process the runner starts as the job user for its own checks: built from nothing. */
-function plainEnv(deps, extra = {}) {
+export function plainEnv(deps, extra = {}) {
   return { PATH: deps.baseEnv?.PATH ?? '/usr/local/bin:/usr/bin:/bin', HOME: deps.jobUser.home, USER: deps.jobUser.name, LOGNAME: deps.jobUser.name, LANG: deps.baseEnv?.LANG ?? 'C.UTF-8', ...extra };
 }
 

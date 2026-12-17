@@ -305,6 +305,14 @@ const dispatchBenchmark = benchmarkEnabled && launch ? createBenchmarkDispatch({
       throw error;
     }
   },
+  async repositoryIsPrivate(installationId, repository, repositoryId) {
+    const settings = await loadSettings();
+    if (!settings || !github.repositoryVisibility) return false;
+    const { token } = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), installationId,
+      { repositoryIds: [repositoryId], permissions: { metadata: 'read' } });
+    const repo = await github.repositoryVisibility(token, repository);
+    return repo.id === repositoryId && repo.visibility === 'private';
+  },
 }) : undefined;
 const handleWebhook = createWebhookHandler({
   store,

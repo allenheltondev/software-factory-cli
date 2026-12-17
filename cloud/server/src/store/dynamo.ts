@@ -1,5 +1,6 @@
 import { destinationOf, jobTelemetrySnapshotOf, loopOf, routingOf, stepsOf, telemetryOf } from '../jobs/lifecycle.js';
 import { benchmarkIdentityOf } from '../benchmarks/config.js';
+import { hiddenTestsSpecOf } from '../benchmarks/hidden-tests.js';
 import { nativePartition } from '../native/store.js';
 import { NATIVE_SLOT_HOLD_UNTIL } from '../native/route.js';
 import { jobLogins, managedWorkerId } from '../native/provider.js';
@@ -779,6 +780,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(benchmarkIdentityOf(i.benchmark) ? { benchmark: benchmarkIdentityOf(i.benchmark) } : {}),
         ...(typeof i.benchmarkAgent === 'string' ? { benchmarkAgent: i.benchmarkAgent } : {}),
         ...(typeof i.benchmarkWorkflow === 'string' ? { benchmarkWorkflow: i.benchmarkWorkflow } : {}),
+        ...(hiddenTestsSpecOf(i.benchmarkHiddenTests) ? { benchmarkHiddenTests: hiddenTestsSpecOf(i.benchmarkHiddenTests)! } : {}),
         tokenHash: String(i.tokenHash),
         ...(i.native ? { native: i.native as Job['native'] } : {}),
         installationId: Number(i.installationId),

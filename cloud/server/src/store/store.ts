@@ -183,6 +183,8 @@ export interface JobFinishDetail {
   telemetry?: JobTelemetryReport;
   /** The agent adapters that ran (claude, codex, kiro): whose keys the job used. Absent: not known. */
   adapters?: string[];
+  /** A benchmark job's hidden tests (#224): status and counts only. */
+  hiddenTests?: import('../benchmarks/hidden-tests.js').HiddenTestsResult;
 }
 
 /**
@@ -372,6 +374,8 @@ export interface Job {
   benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
   benchmarkAgent?: string;
   benchmarkWorkflow?: string;
+  /** The benchmark case's hidden tests (#224): run by the runner after the job's last agent step. */
+  benchmarkHiddenTests?: import('../benchmarks/hidden-tests.js').HiddenTestsSpec;
   /** Opt-in persistent subscription worker; never dispatched to RunMicrovm. */
   native?: {
     workerId: string; generation?: string; routingVersion?: number; notBefore?: number; retry?: boolean;

@@ -13,6 +13,7 @@ import { AGENT_KEY_NAMES, UNCHECKED_AGENT_KEYS, agentKeyMetaSecretName, agentKey
 import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 // Not from publish.ts, which pulls in the CLI's validator.
 import { configPrefix } from '../tenants/paths.js';
+import { hiddenTestsResultOf, type HiddenTestsSpec } from '../benchmarks/hidden-tests.js';
 // Not the whole telemetry service: only the secret's name.
 import { linkDestinationFor, linkDestinationOf, sentToMatches, telemetrySecretName, TELEMETRY_KEY_NAME } from '../tenants/telemetry-service.js';
 
@@ -213,7 +214,7 @@ export interface BrokerDeps {
 }
 
 export type BrokerResponse =
-  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; benchmark?: Job['benchmark'] }; credentials: ScopedCredentials }
+  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; benchmark?: Job['benchmark']; hiddenTests?: HiddenTestsSpec & { repository: string } }; credentials: ScopedCredentials }
   | { ok: true; tokenFile: Record<string, unknown> }
   | { ok: true; finished: true }
   | { ok: true; terminated: true }
@@ -460,7 +461,7 @@ export function createBroker(deps: BrokerDeps) {
         policy: JSON.stringify(jobSessionPolicy(job, deps.policy, { telemetry: Boolean(telemetry), agentKeySecrets })),
         durationSeconds: SESSION_SECONDS,
       });
-            return { ok: true, descriptor: { ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets, ...(job.benchmark ? { benchmark: job.benchmark } : {}), ...(telemetry ? { telemetry } : {}) }, credentials };
+            return { ok: true, descriptor: { ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets, ...(job.benchmark ? { benchmark: job.benchmark } : {}), ...(job.benchmark && job.benchmarkHiddenTests ? { hiddenTests: { ...job.benchmarkHiddenTests, repository: job.repository } } : {}), ...(telemetry ? { telemetry } : {}) }, credentials };
     }
 
     // github-token: a token for this job's repository only, as the CLI reads it (token-file-auth.ts).
@@ -551,6 +552,8 @@ export function finishDetail(job: Pick<Job, 'repository'>, raw: unknown): JobFin
   if (quality) out.quality = quality;
   const routing = routingOf(d.routing);
   if (routing) out.routing = routing;
+  const hiddenTests = hiddenTestsResultOf(d.hiddenTests);
+  if (hiddenTests) out.hiddenTests = hiddenTests;
   if (Array.isArray(d.adapters) && d.adapters.length <= 16) out.adapters = [...new Set(d.adapters.filter((a): a is string => typeof a === 'string' && Object.hasOwn(SUPPORTED_AGENT_KEY_ENV, a)))].sort();
   return Object.keys(out).length ? out : undefined;
 }

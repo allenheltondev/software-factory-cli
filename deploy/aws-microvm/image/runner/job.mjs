@@ -26,6 +26,7 @@ import {
 import { claudeTelemetryEnv, createOtlpRelay } from './otlp-relay.mjs';
 import { HONEYCOMB_ENDPOINTS, createAgentTracer, createExporter, createLocalExporter } from './telemetry.mjs';
 import { headerNameOk, parseOtlpEndpoint, publicOnlyFetch, resolvesPublic } from './otlp-endpoint.mjs';
+import { HIDDEN_TESTS_TIMEOUT_MS, runHiddenTests } from './hidden-tests.mjs';
 
 /** File names the runner writes into the state directory. Config objects may not use them. */
 const KEY_FILE = 'github-app.pem';
@@ -383,7 +384,9 @@ export async function runJob(request, deps) {
     }
     if (stopRequested) throw new Error('the microVM was terminated before the job started');
     const budgetMs = watchdogBudgetMs(payload, now());
-    const deadline = deps.deadlineMinutes ?? deadlineMinutes(budgetMs);
+    // A benchmark case's hidden tests run after run-event, within the same watchdog budget.
+    const hiddenTestsReserveMs = payload.hiddenTests ? HIDDEN_TESTS_TIMEOUT_MS : 0;
+    const deadline = deps.deadlineMinutes ?? deadlineMinutes(budgetMs - hiddenTestsReserveMs);
     if (budgetMs <= 0 || deadline < 1) throw new Error('no time left before the microVM reaches its maximum duration');
     log(`running updraft run-event for delivery ${payload.deliveryId}; its deadline is ${deadline} min, the watchdog fires in ${Math.round(budgetMs / 1000)} s`);
 
@@ -458,7 +461,7 @@ export async function runJob(request, deps) {
       pending.waitedMs += Math.max(0, now() - waitStarted);
       if (!changed || stopRequested) break;
       budget = watchdogBudgetMs(payload, now());
-      deadlineNow = deps.deadlineMinutes ?? deadlineMinutes(budget);
+      deadlineNow = deps.deadlineMinutes ?? deadlineMinutes(budget - hiddenTestsReserveMs);
       if (budget <= 0 || deadlineNow < 1) break;
       // The database of the try that found nothing is replaced by the newer snapshot.
       stateToSync = undefined;
@@ -503,6 +506,22 @@ export async function runJob(request, deps) {
       log(`ISOLATION NOT ENFORCED: the job was NOT started. ${error.step}: ${error.problems.join('; ')}`);
     }
     log(`job could not run: ${result.error}`);
+  }
+  // A benchmark case's hidden tests (#224, hidden-tests.mjs): only now that run-event, and every
+  // agent step in it, has exited. A job that never got to a pull request head reports not-run.
+  if (payload.hiddenTests) {
+    result.hiddenTests = await timed('hidden_tests', {}, async (step) => {
+      const ran = await runHiddenTests(
+        { spec: payload.hiddenTests, summary: stopRequested ? null : result.summary, stateDir: stateDirForLogs, isolationEnforced: result.isolation?.enforced === true, timeoutMs: Math.min(HIDDEN_TESTS_TIMEOUT_MS, watchdogBudgetMs(payload, now())),
+          registerStop: (stop) => {
+            stopChild = stop;
+            if (stopRequested) stop();
+          } },
+        { ...deps, log, now },
+      );
+      step.attributes = { 'updraft.hidden_tests.status': ran.status };
+      return ran;
+    });
   }
   stopTokenRefresh();
   // The job process has exited: nothing more for the relay to hear before the last spans go.
@@ -753,6 +772,7 @@ export function finishDetail(result) {
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
   if (result.benchmark) detail.routing = { source: 'fixed', pool: 'benchmark' };
   else if (result.summary?.routing) detail.routing = result.summary.routing;
+  if (result.hiddenTests) detail.hiddenTests = result.hiddenTests;
   const logs = (result.logs ?? []).map((key) => String(key).split('/').pop());
   if (logs.length) detail.logs = logs;
   // Agent telemetry: the trace, for a link to it, and whether it got there.

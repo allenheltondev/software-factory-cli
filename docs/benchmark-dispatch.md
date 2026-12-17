@@ -29,6 +29,11 @@ using the stack's execute-api URL. Give the harness role in the stack's AWS acco
 }
 ```
 
+Add `"hiddenTests": { "ref": "refs/updraft/hidden/issue-17", "sha": "<the commit the ref is at>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`
+to run a test suite the agent never sees against the arm's final pull request head; the Job Finished
+event reports it as `quality.hiddenTests`. See
+[Benchmark hidden tests](../cloud/README.md#benchmark-hidden-tests) for setting up the ref.
+
 Use the same published `configVersion` and issue for all arms of a case. Keep the
 base branch at the same commit until the arms have finished. If `configVersion`
 is omitted, dispatch uses the sandbox tenant's active version at launch.

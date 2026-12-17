@@ -120,6 +120,11 @@ export interface GitHubApi {
   /** `truncated`: GitHub had more than the pages read, so a repository missing here may still be reachable. */
   listInstallationRepositories(installationToken: string): Promise<GitHubRepository[] & { truncated?: true }>;
   issueState?(installationToken: string, repository: string, issue: number): Promise<{ open: boolean; labels: string[]; pullRequest?: true }>;
+  /**
+   * A repository's id and visibility as GitHub has it (GET /repos/{owner}/{repo}): `visibility`, or
+   * from `private` when GitHub sends no `visibility`; undefined when it says neither.
+   */
+  repositoryVisibility?(installationToken: string, repository: string): Promise<{ id: number; visibility?: 'private' | 'public' | 'internal' | string }>;
   /** A pull request's state and head (GET /repos/{owner}/{repo}/pulls/{n}). For the workflow reconciler. */
   pullRequestHead?(installationToken: string, repository: string, pullRequest: number): Promise<PullRequestHead>;
   /**
@@ -270,6 +275,13 @@ export function createGitHubApi(fetchImpl: typeof fetch = (...a) => fetch(...a))
       const labels = Array.isArray(out.labels) ? out.labels.flatMap((label: unknown) =>
         label && typeof label === 'object' && 'name' in label && typeof label.name === 'string' ? [label.name] : []) : [];
       return { open: out.state === 'open', labels, ...(out.pull_request ? { pullRequest: true as const } : {}) };
+    },
+
+    async repositoryVisibility(token, repository) {
+      const [owner = '', repo = ''] = repository.split('/');
+      const out = await json<Json>(await call(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, token), 'GET /repos');
+      const visibility = typeof out.visibility === 'string' ? out.visibility : typeof out.private === 'boolean' ? (out.private ? 'private' : 'public') : undefined;
+      return { id: Number(out.id), ...(visibility ? { visibility } : {}) };
     },
 
     async repositoryPermission(token, repository, login) {

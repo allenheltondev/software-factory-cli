@@ -268,6 +268,55 @@ Insights uses recorded response models while the source job summaries are retain
 30 days. After a summary expires, historical groups use the configured model from the
 durable run history. Longer views can therefore include both attribution sources.
 
+#### Benchmark hidden tests
+
+A benchmark case can carry a test suite the coding agent never sees ([#224](https://github.com/allenheltondev/software-factory-cli/issues/224)).
+Its result is the event's `quality.hiddenTests`: `{ "status": "passed" | "failed" | "error" | "not-run", "passed", "failed", "total", "durationMs" }`,
+counts only (no test names or output), each count present only when the test output had a summary the runner can read
+(vitest, jest, pytest, go, cargo, mocha, rspec, node:test). The rest of `quality` is [#223](https://github.com/allenheltondev/software-factory-cli/issues/223)'s.
+
+**What keeps them hidden is the sandbox boundary, not GitHub permissions.** The hidden ref lives in the benchmark
+repository itself. Agent steps can't read it because they run in the sandbox with no GitHub credential: the job's
+installation token stays in the state directory, which the per-job isolation self-test proves the sandbox cannot read,
+and nothing of the ref is fetched until every agent step has exited. So hidden tests need two things:
+
+- **A private benchmark repository.** An agent's sandbox can reach github.com without credentials, and could fetch
+  any ref of a public repository. Dispatch enforces this: a dispatch with `hiddenTests` asks GitHub for the
+  repository's visibility (`GET /repos/{owner}/{repo}`, with the installation's token) and launches only when it is
+  `private`. Public, internal, unknown visibility or a failed lookup answers `409 hidden_tests_need_private_repo` and
+  launches nothing. A resubmitted arm that already launched still answers `duplicate`; a dispatch without
+  `hiddenTests` makes no visibility lookup.
+- **Enforced agent isolation.** On a job whose agents did not run in the proven sandbox (`AgentIsolation=disabled`
+  on the microVM stack), the runner fetches nothing and reports `error`. Cloud always launches jobs with isolation
+  enforced; a job whose isolation check fails never starts.
+
+Anyone or anything with read access to the repository (collaborators, other apps, CI) can see the ref: it is hidden
+from the agents, not from people.
+
+To set one up:
+
+1. Keep the benchmark repository **private** (see above; dispatch refuses hidden tests otherwise).
+2. Commit the hidden files on a commit of their own and push it to a ref outside branches, tags and pull requests,
+   for example `git push origin <sha>:refs/updraft/hidden/<caseId>`. A clone, the base-branch fetch and GitHub's branch
+   list never bring such a ref in front of an agent. Dispatch refuses `refs/heads/`, `refs/tags/` and `refs/pull/`.
+3. Add `hiddenTests` to the dispatch body (see [docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md)):
+   `{ "ref": "refs/updraft/hidden/<caseId>", "sha": "<40-hex commit>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`.
+   `sha` pins the grader revision for the run: send the same one for every arm of a case (resolve the ref once, for
+   example with `git ls-remote`). The runner refuses to grade when the ref no longer points at it (`error`).
+   `paths` are relative, with no `.`, `..` or `.git` segment and no wildcards. The spec is part of the arm's identity:
+   resubmitting an arm with a different one is a `409`.
+
+How it runs: the runner (`deploy/aws-microvm/image/runner/hidden-tests.mjs`) starts only after `updraft run-event`,
+and so every agent step of the job, has exited. As the job user, it makes an empty scratch repository in the job's state
+directory, fetches the job's final pull request head (`refs/pull/<n>/head`) and the hidden ref from the job's own repository
+with the installation token in git's environment only, checks that the ref is at `sha`, checks out the head, then
+exactly `paths` from that commit over it. Every git step runs within the same 10-minute budget as the command. The command runs in the sandbox runtime with the arguments the agents' containers get: only the scratch
+checkout bound, `HOME` and nothing else in its environment, with a 10-minute limit (run-event's deadline leaves that
+much). Its output goes only to the runner's log, redacted; the scratch checkout is deleted. Nothing is pushed.
+`error` is a harness failure (a missing ref, a ref no longer at `sha`, isolation not enforced, no sandbox, a command not found, the time limit, a non-zero exit with
+every counted test passing); `failed` is a failing test or a non-zero exit without a summary (code that does not build);
+`not-run` is a job that reached no pull request head.
+
 #### Replaying Job Finished events (backfill)
 
 Only a summary's first move to `finished` publishes an event, so jobs that finished before the
