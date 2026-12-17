@@ -200,7 +200,7 @@ export interface RunEventLoopSummary {
   ciRerun: { sha: string; at: string | null; checks: string[] } | null;
   /**
    * Counts from the newest reviewer verdict recorded for the pull request (its final review so
-   * far), never any text: its acceptance criteria (`acceptanceCounts`) and its structured findings
+   * far), only when it is of `headSha` (no stale counts after an unreviewed revision), never any text: its acceptance criteria (`acceptanceCounts`) and its structured findings
    * by severity. Each is left out when that review did not produce it; absent before any review.
    */
   finalReview?: FinalReviewCounts;
@@ -526,7 +526,7 @@ function summarizeLoop(db: Db, config: UpdraftConfig, repoId: number, prNumber: 
   const maxRevisions = cfg.maxRevisions ?? DEFAULT_MAX_REVISIONS;
   const stage = prStage(db, pr, maxRevisions, { ci: ciSettings(config, cfg) !== null, suggestions: suggestionsActive(config, cfg) });
   const merged = pr.mergeState === 'merged';
-  const finalReview = finalReviewCounts(db, repoId, prNumber);
+  const finalReview = finalReviewCounts(db, repoId, prNumber, pr.headSha);
   let notMergedReason: string | null = null;
   if (!merged) {
     if (!autoMergeMethod(config, cfg)) notMergedReason = 'autoMerge is off for the repository';

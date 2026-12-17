@@ -179,12 +179,16 @@ export interface FinalReviewCounts {
 
 /**
  * The counts of the newest reviewer verdict recorded for a pull request (its final review so far),
- * from its run's recorded result; null when there is none, or it left neither part.
+ * from its run's recorded result; null when there is none, it left neither part, or it is not of
+ * `headSha` (the pull request's head now): a revision pushed after it, and no review has seen the
+ * code the pull request holds, so its counts would be the previous version's.
  */
-export function finalReviewCounts(db: Db, repoId: number, prNumber: number): FinalReviewCounts | null {
+export function finalReviewCounts(db: Db, repoId: number, prNumber: number, headSha: string | null): FinalReviewCounts | null {
+  if (!headSha) return null;
   const last = db
-    .prepare('SELECT run_id FROM pr_reviews WHERE repo_id = ? AND pr_number = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
-    .get(repoId, prNumber) as { run_id: string } | undefined;
+    .prepare('SELECT run_id, head_sha FROM pr_reviews WHERE repo_id = ? AND pr_number = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    .get(repoId, prNumber) as { run_id: string; head_sha: string } | undefined;
+  if (!last || last.head_sha !== headSha) return null;
   const review = last ? getRun(db, last.run_id)?.summary?.review : undefined;
   if (!review) return null;
   const out: FinalReviewCounts = {};

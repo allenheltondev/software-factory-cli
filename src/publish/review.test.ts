@@ -1958,12 +1958,17 @@ describe('acceptance criteria', () => {
     expect(revision.findings).toHaveLength(3);
     expect(revision.acceptance!.map((x) => [x.id, x.status])).toEqual(snap.criteria.map((x) => [x.id, x.id === a ? 'unmet' : 'unverified']));
     // The final review as counts (run-event's loop.finalReview, the Job Finished event's quality): no text.
-    const counts = finalReviewCounts(s.db, REPO_ID, PR);
+    const counts = finalReviewCounts(s.db, REPO_ID, PR, H1);
     expect(counts).toEqual({
       acceptance: { total: 4, met: 0, unmet: 1, unverified: 3, needsClarification: 0, optionalTotal: 0, optionalMet: 0 },
       findings: { blocker: 2, suggestion: 1 },
     });
     expect(JSON.stringify(counts)).not.toContain('not compared');
+    // A revision pushes a new head and the job ends before any review of it: no stale counts.
+    nextHead(s, H2);
+    expect(getLoopPr(s.db, REPO_ID, PR)!.headSha).toBe(H2);
+    expect(finalReviewCounts(s.db, REPO_ID, PR, getLoopPr(s.db, REPO_ID, PR)!.headSha)).toBeNull();
+    expect(finalReviewCounts(s.db, REPO_ID, PR, null)).toBeNull();
   });
 
   it('holds back an issue whose body the review did not have, and says why', async () => {
@@ -2011,7 +2016,7 @@ describe('acceptance criteria', () => {
     expect(result).toMatchObject({ review: { verdict: 'ready-to-merge', outcome: 'ready' } });
     expect(s.gh.reviews[0]!.body).not.toContain('Acceptance criteria');
     // Neither criteria nor a findings block: no counts at all, rather than zeros.
-    expect(finalReviewCounts(s.db, REPO_ID, PR)).toBeNull();
+    expect(finalReviewCounts(s.db, REPO_ID, PR, H1)).toBeNull();
   });
 });
 

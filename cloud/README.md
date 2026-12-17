@@ -251,7 +251,7 @@ finding or a test name. Each part is present only when the job produced it, neve
 
 | Part | Counts | From |
 | --- | --- | --- |
-| `acceptance` | `total`, `met`, `unmet`, `unverified`, `needsClarification` (mandatory criteria), `optionalTotal`, `optionalMet`; `not-applicable` is in no count | The final review: the newest reviewer verdict recorded for the job's pull request when the job finished (`updraft run-event`'s `loop.finalReview`, [acceptance.md](../docs/acceptance.md)) |
+| `acceptance` | `total`, `met`, `unmet`, `unverified`, `needsClarification` (mandatory criteria), `optionalTotal`, `optionalMet`; `not-applicable` is in no count | The final review: the newest reviewer verdict recorded for the job's pull request when the job finished, only when it reviewed the pull request's head then (absent after a revision no review has seen) (`updraft run-event`'s `loop.finalReview`, [acceptance.md](../docs/acceptance.md)) |
 | `findings` | `blocker`, `suggestion` | The final review's structured findings, by severity. Absent for a review without a findings block |
 | `tests` | `passed`, `failed`, `skipped`, `total` | The last verification any run of the job did (the worker's verify commands of the last run that had one), added up over its commands; absent when none of them printed a test summary the runner reads ([agent-telemetry.md](../docs/agent-telemetry.md)). Go's per-package counts are left out |
 | `checks` | `errors`, `warnings` | The same verification's tsc, eslint, mypy and ruff output, added up |
