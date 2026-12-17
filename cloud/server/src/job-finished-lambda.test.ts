@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { EVENT_DETAIL_TYPE, EVENT_SOURCE, enrichFinishedJobs, publishFinishedJobs } from './job-finished-lambda.js';
-import { stepsOf } from './jobs/lifecycle.js';
+import { jobFinishedDetail, type Attribute, type SummaryItem } from './jobs/job-finished-event.js';
+import { qualityOf, stepsOf } from './jobs/lifecycle.js';
 
 const time = '2026-11-24T00:00:00Z';
 const row = {
@@ -58,6 +59,60 @@ describe('finished job enrichment', () => {
     const image = { ...summary, outcome: { S: 'launch_failed' }, benchmark };
     await expect(enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true))
       .resolves.toMatchObject([{ outcome: 'launch_failed', benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } }]);
+  });
+});
+
+describe('quality signals', () => {
+  const n = (v: number) => ({ N: String(v) });
+  const counts = (o: Record<string, number>): Attribute => ({ M: Object.fromEntries(Object.entries(o).map(([k, v]) => [k, n(v)])) });
+  const acceptance = { total: 5, met: 4, unmet: 0, unverified: 1, needsClarification: 0, optionalTotal: 2, optionalMet: 1 };
+  const findings = { blocker: 0, suggestion: 2 };
+  const tests = { passed: 120, failed: 0, skipped: 3, total: 123 };
+  const checks = { errors: 0, warnings: 4 };
+  const withQuality = (quality: Record<string, Attribute>): SummaryItem => ({ ...row, detail: { M: { ...row.detail.M, quality: { M: quality } } } });
+
+  it('publishes an old job with no quality data exactly as before', () => {
+    expect(JSON.stringify(jobFinishedDetail(row, 'test'))).toBe(
+      '{"schemaVersion":1,"stack":"test","tenantId":"42","jobId":"job_example","kind":"implement","repository":"example/repo","issue":17,'
+      + `"createdAt":"${time}","finishedAt":"${time}","status":"finished","outcome":"succeeded",`
+      + '"steps":[{"kind":"implement","model":"model-1","modelSource":"response","usage":{"inputTokens":123}}],"retriedAs":null,"benchmark":null}',
+    );
+    expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('quality');
+  });
+
+  it('emits every part the job produced, as counts', () => {
+    const detail = jobFinishedDetail(withQuality({ acceptance: counts(acceptance), findings: counts(findings), tests: counts(tests), checks: counts(checks) }), 'test');
+    expect(detail?.schemaVersion).toBe(1);
+    expect(detail?.quality).toEqual({ acceptance, findings, tests, checks });
+  });
+
+  it.each([
+    ['acceptance', { acceptance: counts(acceptance) }, { acceptance }],
+    ['findings', { findings: counts(findings) }, { findings }],
+    ['tests', { tests: counts(tests) }, { tests }],
+    ['checks', { checks: counts(checks) }, { checks }],
+  ])('emits %s alone and leaves out the parts the job did not produce', (_name, stored, expected) => {
+    expect(jobFinishedDetail(withQuality(stored), 'test')?.quality).toEqual(expected);
+  });
+
+  it('drops a part that is not all counts, and anything that is not a count', () => {
+    const detail = jobFinishedDetail(withQuality({
+      tests: counts({ passed: 1, failed: -1, skipped: 0, total: 0 }),
+      checks: { M: { errors: n(1) } },
+      findings: { M: { blocker: n(1), suggestion: n(0), title: { S: 'secret finding text' } } },
+      hidden: counts({ passed: 1 }),
+    }), 'test');
+    expect(detail?.quality).toEqual({ findings: { blocker: 1, suggestion: 0 } });
+    expect(JSON.stringify(detail)).not.toContain('secret finding text');
+    expect(jobFinishedDetail(withQuality({ tests: counts({ passed: 1.5, failed: 0, skipped: 0, total: 1 }) }), 'test')).not.toHaveProperty('quality');
+  });
+
+  it('takes a part recorded elsewhere on the job (a benchmark\'s hiddenTests) only when it is defined', () => {
+    const hiddenTests = { status: 'passed', passed: 3, total: 3 };
+    expect(qualityOf(undefined, { hiddenTests })).toEqual({ hiddenTests });
+    expect(qualityOf({ tests }, { hiddenTests })).toEqual({ tests, hiddenTests });
+    expect(qualityOf({ tests }, { hiddenTests: undefined })).toEqual({ tests });
+    expect(qualityOf(undefined, { hiddenTests: undefined })).toBeUndefined();
   });
 });
 

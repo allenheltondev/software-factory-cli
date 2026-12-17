@@ -802,6 +802,8 @@ export function finishDetail(result) {
   if (loop && typeof loop === 'object') {
     detail.loop = { rounds: loop.rounds, maxRevisions: loop.maxRevisions, reviews: loop.reviews, verdict: loop.verdict, stage: loop.stage, merged: loop.merged };
   }
+  const quality = qualityOf(result);
+  if (quality) detail.quality = quality;
   if (result.summary && typeof result.summary === 'object') {
     const event = result.summary.event?.name;
     const ownKind = event === 'issues' ? 'implement' : null;
@@ -826,6 +828,23 @@ export function finishDetail(result) {
     if (steps.length) detail.steps = steps;
   }
   return detail;
+}
+
+/**
+ * The job's quality signals, counts only (the Job Finished event's `quality`): the final review's
+ * acceptance criteria and findings (run-event's `loop.finalReview`), and the tests and checks of
+ * the last verification any run of the job did (the tracer's `verify` of each run). A part the
+ * job did not produce is left out; undefined when there is none.
+ */
+export function qualityOf(result) {
+  const quality = {};
+  const review = result.summary?.loop?.finalReview;
+  if (review?.acceptance && typeof review.acceptance === 'object') quality.acceptance = review.acceptance;
+  if (review?.findings && typeof review.findings === 'object') quality.findings = review.findings;
+  const verify = (result.telemetry?.runs ?? []).map((run) => run?.verify).filter((v) => v && typeof v === 'object').pop();
+  if (verify?.tests) quality.tests = verify.tests;
+  if (verify?.checks) quality.checks = verify.checks;
+  return Object.keys(quality).length ? quality : undefined;
 }
 
 /**

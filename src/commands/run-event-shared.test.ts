@@ -269,6 +269,8 @@ describe('updraft run-event: the whole review loop in one run', { timeout: 180_0
       },
     });
     expect(r.summary.message).toContain(`pull request #${PR} is merged after 1 revision round(s)`);
+    // A review with no findings block and no acceptance criteria produced no counts.
+    expect(r.summary.loop).not.toHaveProperty('finalReview');
 
     // Four jobs in one drain, the reviews by the other agent.
     expect(jobsOf(v.state)).toEqual([

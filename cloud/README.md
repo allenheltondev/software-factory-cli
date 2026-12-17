@@ -244,6 +244,19 @@ turns it on with `PUT /api/v1/admin/tenants/<installation-id>/job-finished-event
 Payloads include `schemaVersion: 1`, the stack, tenant and job IDs, repository,
 timestamps, status and outcome, and available verification, PR, step, routing and usage
 metadata. They exclude log contents and trace payloads. Changes within v1 are additive.
+
+An optional `quality` object carries counts of how good the result was, never a criterion, a
+finding or a test name. Each part is present only when the job produced it, never as zeros for
+"unknown", and a job without any (an older one) has no `quality` key at all:
+
+| Part | Counts | From |
+| --- | --- | --- |
+| `acceptance` | `total`, `met`, `unmet`, `unverified`, `needsClarification` (mandatory criteria), `optionalTotal`, `optionalMet`; `not-applicable` is in no count | The final review: the newest reviewer verdict recorded for the job's pull request when the job finished, only when it reviewed the pull request's head then (absent after a revision no review has seen) (`updraft run-event`'s `loop.finalReview`, [acceptance.md](../docs/acceptance.md)) |
+| `findings` | `blocker`, `suggestion` | The final review's structured findings, by severity. Absent for a review without a findings block |
+| `tests` | `passed`, `failed`, `skipped`, `total` | The last verification any run of the job did (the worker's verify commands of the last run that had one), added up over its commands; absent when none of them printed a test summary the runner reads ([agent-telemetry.md](../docs/agent-telemetry.md)). Go's per-package counts are left out |
+| `checks` | `errors`, `warnings` | The same verification's tsc, eslint, mypy and ruff output, added up |
+
+`quality.hiddenTests` is reserved for benchmark hidden tests.
 Consumers should deduplicate delivery attempts using `stack`, `tenantId` and `jobId`. A batch
 retry can deliver an event twice, and several Updraft stacks in one account share the default
 bus, told apart by `stack`. A later metadata update to an already finished job does not create
@@ -376,7 +389,8 @@ offered in Cloud, so once the new image is active in Staging there is nothing to
 
 1. Open the test installation's **Agent keys** and save a Mistral Studio API key.
 2. Add **Mistral Vibe** to a pool used by a published workflow. Enter an API model ID
-   such as `mistral-large-4-0` if your account has access, or use the default `mistral-medium-latest`.
+   such as `mistral-5-flash` or `mistral-5-nano` (pin `mistral-5-0-flash` or
+   `mistral-5-0-nano` when benchmarking), or use the default `mistral-medium-latest`.
 3. Apply the start label to a fresh issue. Confirm a successful verification and PR, then
    compare the trace's input, output and cache tokens with Mistral Studio's usage.
 

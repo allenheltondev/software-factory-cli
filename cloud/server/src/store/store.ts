@@ -20,7 +20,7 @@
  * uninstalled, so DynamoDB deletes the tenant and its members once the retention has passed.
  */
 
-import type { JobLoop, JobRouting, JobStep, JobTelemetryReport, JobTelemetrySnapshot, LinkDestination } from '../jobs/lifecycle.js';
+import type { JobLoop, JobQuality, JobRouting, JobStep, JobTelemetryReport, JobTelemetrySnapshot, LinkDestination } from '../jobs/lifecycle.js';
 import { workflowSubjects, WorkflowPausedError } from '../jobs/workflow-gate.js';
 
 /** The native enqueue transaction was definitively rolled back because its mode was disabled. */
@@ -177,6 +177,8 @@ export interface JobFinishDetail {
   loop?: JobLoop;
   /** Each step the run took, in order: its own job, then reviewer runs and revisions. */
   steps?: JobStep[];
+  /** Counts of how good the result was: acceptance, findings, tests, checks (jobs/lifecycle.ts). */
+  quality?: JobQuality;
   /** The trace its agents' telemetry was sent as. */
   telemetry?: JobTelemetryReport;
   /** The agent adapters that ran (claude, codex, kiro): whose keys the job used. Absent: not known. */

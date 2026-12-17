@@ -7,7 +7,7 @@ import type { LoadSettings } from '../github/settings.js';
 import { OFF_SWITCH, type KillSwitch } from '../jobs/kill-switch.js';
 import { workflowIsPaused } from '../jobs/stop.js';
 import { dayOf, isTerminated, unusedTime, type ThrottleNotice } from '../jobs/quotas.js';
-import { loopOf, routingOf, stepsOf, telemetryOf, type JobTelemetryDescriptor, type JobTelemetrySnapshot } from '../jobs/lifecycle.js';
+import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf, type JobTelemetryDescriptor, type JobTelemetrySnapshot } from '../jobs/lifecycle.js';
 import { isFailure, type Job, type JobFinishDetail, type Store, type TelemetrySettings } from '../store/store.js';
 import { AGENT_KEY_NAMES, UNCHECKED_AGENT_KEYS, agentKeyMetaSecretName, agentKeySecretName, agentKeySecretPrefix } from '../tenants/agent-keys.js';
 import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
@@ -548,6 +548,8 @@ export function finishDetail(job: Pick<Job, 'repository'>, raw: unknown): JobFin
   }
   const steps = stepsOf(d.steps);
   if (steps) out.steps = steps;
+  const quality = qualityOf(d.quality);
+  if (quality) out.quality = quality;
   const routing = routingOf(d.routing);
   if (routing) out.routing = routing;
   const hiddenTests = hiddenTestsResultOf(d.hiddenTests);
