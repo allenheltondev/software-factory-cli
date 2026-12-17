@@ -88,13 +88,3 @@ export function hiddenTestsResultOf(raw: unknown): HiddenTestsResult | undefined
   if (duration !== undefined && duration <= 24 * 3600 * 1000) out.durationMs = duration;
   return out;
 }
-
-/**
- * The Job Finished event's `quality` object, as far as #224 fills it: only `hiddenTests`. #223
- * defines the rest of `quality` (acceptance, findings, tests, checks); when it lands, this helper
- * is where the two are put together. Undefined when there is nothing to report.
- */
-export function qualityOf(hiddenTests: unknown): { hiddenTests: HiddenTestsResult } | undefined {
-  const result = hiddenTestsResultOf(hiddenTests);
-  return result ? { hiddenTests: result } : undefined;
-}

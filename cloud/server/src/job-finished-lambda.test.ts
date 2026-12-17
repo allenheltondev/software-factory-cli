@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { EVENT_DETAIL_TYPE, EVENT_SOURCE, enrichFinishedJobs, publishFinishedJobs } from './job-finished-lambda.js';
 import { jobFinishedDetail, type Attribute, type SummaryItem } from './jobs/job-finished-event.js';
 import { qualityOf, stepsOf } from './jobs/lifecycle.js';
+import { finishDetail as brokerFinishDetail } from './broker/broker.js';
 
 const time = '2026-11-24T00:00:00Z';
 const row = {
@@ -105,6 +106,32 @@ describe('quality signals', () => {
     expect(detail?.quality).toEqual({ findings: { blocker: 1, suggestion: 0 } });
     expect(JSON.stringify(detail)).not.toContain('secret finding text');
     expect(jobFinishedDetail(withQuality({ tests: counts({ passed: 1.5, failed: 0, skipped: 0, total: 1 }) }), 'test')).not.toHaveProperty('quality');
+  });
+
+  describe('the runner\'s finish through the broker to the event: #226\'s parts and #225\'s hidden tests together', () => {
+    /** A finish detail as DynamoDB holds it on the summary (and the stream image carries it). */
+    const toAttribute = (v: unknown): Attribute => typeof v === 'string' ? { S: v } : typeof v === 'number' ? { N: String(v) } : typeof v === 'boolean' ? { BOOL: v }
+      : Array.isArray(v) ? { L: v.map(toAttribute) } : { M: Object.fromEntries(Object.entries(v as object).map(([k, x]) => [k, toAttribute(x)])) };
+    const hiddenTests = { status: 'failed', passed: 8, failed: 2, total: 10, durationMs: 41000 };
+    const published = (reported: Record<string, unknown>) => {
+      const kept = brokerFinishDetail({ repository: 'example/repo' }, { updraftOutcome: 'succeeded', ...reported });
+      return jobFinishedDetail({ ...row, detail: toAttribute(kept) }, 'test');
+    };
+
+    it('carries all five parts', () => {
+      expect(published({ quality: { acceptance, findings, tests, checks }, hiddenTests: { ...hiddenTests, output: 'never kept' } })?.quality)
+        .toEqual({ acceptance, findings, tests, checks, hiddenTests });
+    });
+
+    it('carries the hidden tests alone', () => {
+      expect(published({ hiddenTests })?.quality).toEqual({ hiddenTests });
+    });
+
+    it('carries #226\'s parts alone, with no hiddenTests key', () => {
+      const quality = published({ quality: { acceptance, findings, tests, checks } })?.quality;
+      expect(quality).toEqual({ acceptance, findings, tests, checks });
+      expect(quality).not.toHaveProperty('hiddenTests');
+    });
   });
 
   it('takes a part recorded elsewhere on the job (a benchmark\'s hiddenTests) only when it is defined', () => {

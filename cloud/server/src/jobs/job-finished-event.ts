@@ -1,6 +1,6 @@
 import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
 import { benchmarkIdentityOf } from '../benchmarks/config.js';
-import { qualityOf } from '../benchmarks/hidden-tests.js';
+import { hiddenTestsResultOf } from '../benchmarks/hidden-tests.js';
 
 /**
  * Job Finished events (v1, cloud/README.md): what a finished tenant job summary is sent as.
@@ -48,8 +48,8 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
   const detail = row.detail?.M ?? {};
   const steps = stepsOf(value(detail.steps));
   const telemetry = telemetryOf(value(detail.telemetry))?.totals;
-  // #224 (benchmark hidden tests) adds its part here: qualityOf(value(detail.quality), { hiddenTests: hiddenTestsResultOf(value(detail.hiddenTests)) }).
-  const quality = qualityOf(value(detail.quality));
+  // #224's benchmark hidden tests are kept beside the rest (detail.hiddenTests) and reported in `quality`.
+  const quality = qualityOf(value(detail.quality), { hiddenTests: hiddenTestsResultOf(value(detail.hiddenTests)) });
   return {
     schemaVersion: 1,
     stack,
@@ -75,8 +75,6 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
       inputTokens: telemetry.inputTokens, outputTokens: telemetry.outputTokens, costUsd: telemetry.costUsd,
       toolCalls: telemetry.toolCalls, toolErrors: telemetry.toolErrors, durationMs: telemetry.durationMs,
     },
-    // #224: only `hiddenTests` so far; #223 adds the rest of `quality` (see qualityOf).
-    quality: qualityOf(value(detail.hiddenTests)),
     retriedAs: row.retriedAs?.S ?? null,
     benchmark: benchmarkIdentityOf(value(row.benchmark)) ?? null,
     // Counts only; a job with none of them (an older one) has no `quality` key at all.
