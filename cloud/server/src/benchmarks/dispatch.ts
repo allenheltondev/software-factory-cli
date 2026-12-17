@@ -13,6 +13,12 @@ export interface BenchmarkDispatchDeps {
   store: Pick<Store, 'getTenant' | 'getJob' | 'getConfigVersion'>;
   readConfig: (installationId: number, version: number) => Promise<string | null>;
   issueOpenWithMarker: (installationId: number, repository: string, repositoryId: number, issue: number) => Promise<boolean>;
+  /**
+   * Whether GitHub says the repository (by id) is private. Asked only for a dispatch with hidden tests,
+   * which are hidden by the sandbox boundary and so need a repository no agent can read anonymously
+   * (#224). Absent, false or a failure: the dispatch is refused.
+   */
+  repositoryIsPrivate?: (installationId: number, repository: string, repositoryId: number) => Promise<boolean>;
   launch: Launcher;
 }
 
@@ -68,6 +74,11 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
     const agentKey = Object.hasOwn(AGENT_KEY_ENV, adapter) ? AGENT_KEY_ENV[adapter as CloudAgent] : undefined;
     if (!agentKey) return deny(400, 'invalid_benchmark_agent');
     if (!(await deps.issueOpenWithMarker(deps.installationId, name, repo.id, issue))) return deny(409, 'issue_needs_benchmark_label');
+    if (hiddenTests) {
+      // Fail closed: public, internal, unknown visibility or a failed lookup all refuse; nothing launches.
+      const isPrivate = await deps.repositoryIsPrivate?.(deps.installationId, name, repo.id).catch(() => false);
+      if (isPrivate !== true) return deny(409, 'hidden_tests_need_private_repo');
+    }
     const payload = { action: 'labeled', repository: { id: repo.id, full_name: name }, issue: { number: issue },
       label: { name: BENCHMARK_LABEL }, sender: { login: actor } };
     const result = await deps.launch({

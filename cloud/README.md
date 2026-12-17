@@ -268,7 +268,11 @@ installation token stays in the state directory, which the per-job isolation sel
 and nothing of the ref is fetched until every agent step has exited. So hidden tests need two things:
 
 - **A private benchmark repository.** An agent's sandbox can reach github.com without credentials, and could fetch
-  any ref of a public repository.
+  any ref of a public repository. Dispatch enforces this: a dispatch with `hiddenTests` asks GitHub for the
+  repository's visibility (`GET /repos/{owner}/{repo}`, with the installation's token) and launches only when it is
+  `private`. Public, internal, unknown visibility or a failed lookup answers `409 hidden_tests_need_private_repo` and
+  launches nothing. A resubmitted arm that already launched still answers `duplicate`; a dispatch without
+  `hiddenTests` makes no visibility lookup.
 - **Enforced agent isolation.** On a job whose agents did not run in the proven sandbox (`AgentIsolation=disabled`
   on the microVM stack), the runner fetches nothing and reports `error`. Cloud always launches jobs with isolation
   enforced; a job whose isolation check fails never starts.
@@ -278,7 +282,7 @@ from the agents, not from people.
 
 To set one up:
 
-1. Keep the benchmark repository **private** (see above).
+1. Keep the benchmark repository **private** (see above; dispatch refuses hidden tests otherwise).
 2. Commit the hidden files on a commit of their own and push it to a ref outside branches, tags and pull requests,
    for example `git push origin <sha>:refs/updraft/hidden/<caseId>`. A clone, the base-branch fetch and GitHub's branch
    list never bring such a ref in front of an agent. Dispatch refuses `refs/heads/`, `refs/tags/` and `refs/pull/`.

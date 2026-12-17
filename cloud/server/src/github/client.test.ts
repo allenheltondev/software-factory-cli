@@ -26,6 +26,17 @@ describe('the GitHub client', () => {
     expect(await refusing(404)).toMatchObject({ status: 404, rateLimited: false });
   });
 
+  it("reads a repository's visibility, failing closed when GitHub says nothing", async () => {
+    const reading = (body: object) => createGitHubApi(async (url) => {
+      expect(String(url)).toBe('https://api.github.com/repos/acme/web');
+      return new Response(JSON.stringify(body), { status: 200 });
+    }).repositoryVisibility!('ghs_x', 'acme/web');
+    expect(await reading({ id: 9, private: true, visibility: 'private' })).toEqual({ id: 9, visibility: 'private' });
+    expect(await reading({ id: 9, private: true, visibility: 'internal' })).toEqual({ id: 9, visibility: 'internal' });
+    expect(await reading({ id: 9, private: false })).toEqual({ id: 9, visibility: 'public' });
+    expect(await reading({ id: 9 })).toEqual({ id: 9 });
+  });
+
   it('reads an installation with its permissions and the events it is subscribed to', async () => {
     const api = createGitHubApi(async () => new Response(JSON.stringify({ id: 7, account: { id: 1, login: 'acme', type: 'Organization' }, suspended_at: null,
       permissions: { contents: 'write', bogus: 3 }, events: ['issues', 'check_suite', 4] }), { status: 200 }));

@@ -439,7 +439,7 @@ describe('the launcher', () => {
     const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
     expect(await launch(request())).toMatchObject({ disposition: 'not_dispatched' });
     const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, store, launch,
-      readConfig: async () => stringify(published), issueOpenWithMarker: async () => true });
+      readConfig: async () => stringify(published), issueOpenWithMarker: async () => true, repositoryIsPrivate: async () => true });
     const input = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat' };
     // One arm with hidden tests (#224): recorded on its job and handed to its runner alone.
     const hiddenTests = { ref: 'refs/updraft/hidden/case', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };

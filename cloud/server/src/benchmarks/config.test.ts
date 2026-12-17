@@ -108,8 +108,14 @@ describe('benchmark dispatch preparation', () => {
       getConfigVersion: vi.fn(async () => ({ version: 7 }) as ConfigVersion),
       getJob: async (jobId: string) => jobs.get(jobId) ?? null,
     };
+    const visibility = { private: true as boolean | Error };
+    const repositoryIsPrivate = vi.fn(async (installationId: number, repository: string, repositoryId: number) => {
+      expect([installationId, repository, repositoryId]).toEqual([42, 'owner/sandbox', 1]);
+      if (visibility.private instanceof Error) throw visibility.private;
+      return visibility.private;
+    });
     const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
-      issueOpenWithMarker: async () => true, launch });
+      issueOpenWithMarker: async () => true, repositoryIsPrivate, launch });
     const hiddenTests = { ref: 'refs/updraft/hidden/issue-17', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
     const arm = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
       benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' }, hiddenTests };
@@ -120,17 +126,33 @@ describe('benchmark dispatch preparation', () => {
       { ...hiddenTests, repository: 'other/repo' }, 'npm test',
     ]) expect(await dispatch({ ...arm, hiddenTests: bad })).toMatchObject({ status: 400, disposition: 'invalid_benchmark' });
     expect(launch).not.toHaveBeenCalled();
+    // Hidden by the sandbox boundary, not GitHub permissions: a public repository, or one whose
+    // visibility cannot be read, launches nothing (fail closed).
+    visibility.private = false;
+    expect(await dispatch(arm)).toMatchObject({ status: 409, disposition: 'hidden_tests_need_private_repo' });
+    visibility.private = new Error('GitHub 502');
+    expect(await dispatch(arm)).toMatchObject({ status: 409, disposition: 'hidden_tests_need_private_repo' });
+    const { repositoryIsPrivate: _omitted, ...noLookup } = { installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
+      issueOpenWithMarker: async () => true, repositoryIsPrivate, launch };
+    expect(await createBenchmarkDispatch(noLookup)(arm)).toMatchObject({ status: 409, disposition: 'hidden_tests_need_private_repo' });
+    expect(launch).not.toHaveBeenCalled();
+    visibility.private = true;
     const first = await dispatch(arm);
     expect(first).toMatchObject({ status: 202 });
     expect(launch.mock.calls[0]![0].benchmark!.hiddenTests).toEqual(hiddenTests);
+    // A duplicate of the launched arm answers from the job record, without asking GitHub again.
+    repositoryIsPrivate.mockClear();
+    visibility.private = false;
     expect(await dispatch(arm)).toMatchObject({ disposition: 'duplicate', jobId: first.jobId });
+    expect(repositoryIsPrivate).not.toHaveBeenCalled();
     expect(await dispatch({ ...arm, hiddenTests: { ...hiddenTests, command: 'npm test' } })).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
     // Another grader revision is another identity: paired arms are graded by the same tests.
     expect(await dispatch({ ...arm, hiddenTests: { ...hiddenTests, sha: 'f'.repeat(40) } })).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
     const { hiddenTests: _, ...without } = arm;
     expect(await dispatch(without)).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
-    // An arm dispatched without hidden tests launches as before.
+    // An arm dispatched without hidden tests launches as before, public repository or not, with no visibility lookup.
     expect(await dispatch({ ...without, benchmark: { ...arm.benchmark, arm: 'plain' } })).toMatchObject({ status: 202 });
+    expect(repositoryIsPrivate).not.toHaveBeenCalled();
     expect(launch.mock.calls[1]![0].benchmark).not.toHaveProperty('hiddenTests');
   });
 });
