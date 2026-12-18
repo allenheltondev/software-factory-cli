@@ -96,19 +96,30 @@ alias = "updraft-mistral"
 `);
   });
 
-  it.each(['low', 'medium', 'high', 'xhigh', 'max'])('writes the reasoning level %s', (effort) => {
-    expect(generatedModel('mistral-5-0-flash', effort)).toEqual({
-      name: 'mistral-5-0-flash',
-      provider: 'updraft-mistral-api',
-      alias: 'updraft-mistral',
-      ...FLASH,
-      thinking: effort,
-    });
+  it.each(['low', 'medium', 'high', 'xhigh', 'max'])('writes the reasoning level %s for a model whose levels are not known', (effort) => {
     expect(generatedModel('mistral-medium-latest', effort)).toEqual({
       name: 'mistral-medium-latest',
       provider: 'updraft-mistral-api',
       alias: 'updraft-mistral',
       thinking: effort,
+    });
+  });
+
+  describe.each([
+    ['mistral-5-flash', FLASH],
+    ['mistral-5-0-flash', FLASH],
+    ['mistral-5-nano', NANO],
+    ['mistral-5-0-nano', NANO],
+  ])('%s', (model, prices) => {
+    it.each(['low', 'high', 'max'])('writes the reasoning level %s', (effort) => {
+      expect(generatedModel(model, effort)).toEqual({ name: model, provider: 'updraft-mistral-api', alias: 'updraft-mistral', ...prices, thinking: effort });
+    });
+
+    it.each(['medium', 'xhigh'])('refuses the reasoning level %s, which its API does not take', (effort) => {
+      const result = run(model, effort);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe('');
+      expect(result.stderr.replace(/\r\n/g, '\n')).toBe(`${model} takes a reasoning effort of low, high, max\n`);
     });
   });
 

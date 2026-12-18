@@ -391,8 +391,9 @@ offered in Cloud, so once the new image is active in Staging there is nothing to
 2. Add **Mistral Vibe** to a pool used by a published workflow. Enter an API model ID
    such as `mistral-5-flash` or `mistral-5-nano` (pin `mistral-5-0-flash` or
    `mistral-5-0-nano` when benchmarking), or use the default `mistral-medium-latest`.
-   Optionally set a reasoning effort: `low`, `medium`, `high`, `xhigh` or `max` (Mistral 5
-   takes `low`, `high` and `max`). Empty sends none, so the API default applies (`high` on
+   Optionally set a reasoning effort: `low`, `high` or `max` for the four Mistral 5 IDs above
+   (publishing refuses any other level for them), or `low`, `medium`, `high`, `xhigh` or `max`
+   for any other model, whose API decides. Empty sends none, so the API default applies (`high` on
    Mistral 5). Agents that differ only in effort are separate entries, and each step of the
    `Job Finished` event reports the `effort` it ran with.
 3. Apply the start label to a fresh issue. Confirm a successful verification and PR, then
