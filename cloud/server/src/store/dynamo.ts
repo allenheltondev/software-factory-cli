@@ -148,6 +148,7 @@ function toJobSummary(i: Record<string, unknown>): JobSummary {
   return {
     jobId: String(i.jobId),
     ...(i.stop && typeof i.stop === 'object' ? { stop: i.stop as JobStop } : {}),
+    ...(typeof i.benchmarkBaseSha === 'string' ? { benchmarkBaseSha: i.benchmarkBaseSha } : {}),
     ...(benchmarkIdentityOf(i.benchmark) ? { benchmark: benchmarkIdentityOf(i.benchmark) } : {}),
     ...(i.benchmarkValidation === true ? { benchmarkValidation: true as const } : {}),
     ...(i.executionMode === 'subscription' || i.executionMode === 'standard' ? { executionMode: i.executionMode } : {}),
@@ -660,6 +661,16 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       throw new Error(`markUninstalled: tenant ${id} kept changing; retry the delivery`);
     },
 
+    async pinBenchmarkCase(installation, run, caseId, pin) {
+      return tryUpdate({
+        TableName: T,
+        Key: { pk: `BENCHMARK#${installation}#${run}`, sk: `CASE#${caseId}` },
+        ConditionExpression: 'attribute_not_exists(pk) OR casePin = :pin',
+        UpdateExpression: 'SET casePin = :pin, #ttl = :ttl',
+        ExpressionAttributeNames: { '#ttl': 'ttl' },
+        ExpressionAttributeValues: { ':pin': pin, ':ttl': usageTtl(30) },
+      });
+    },
     async putJob(job) {
       // A week after the job may last, the record goes; nothing is served for it by then anyway.
       // Its summary in the tenant's partition (the admin view) stays 30 days.
@@ -682,6 +693,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                     executionMode: job.native ? 'subscription' : 'standard',
                     jobId: job.jobId,
                     ...(job.benchmark ? { benchmark: job.benchmark } : {}),
+                    ...(job.benchmarkBaseSha ? { benchmarkBaseSha: job.benchmarkBaseSha } : {}),
                     ...(job.benchmarkValidation ? { benchmarkValidation: true } : {}),
                     repository: job.repository,
                     ...(job.issue !== undefined ? { issue: job.issue } : {}),
@@ -782,7 +794,9 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(i.stop && typeof i.stop === 'object' ? { stop: i.stop as JobStop } : {}),
         ...(typeof i.resumeOf === 'string' ? { resumeOf: i.resumeOf } : {}),
         ...(typeof i.workflowIssue === 'number' ? { workflowIssue: i.workflowIssue } : {}),
+        ...(typeof i.benchmarkBaseSha === 'string' ? { benchmarkBaseSha: i.benchmarkBaseSha } : {}),
         ...(benchmarkIdentityOf(i.benchmark) ? { benchmark: benchmarkIdentityOf(i.benchmark) } : {}),
+        ...(typeof i.benchmarkValidationId === 'string' ? { benchmarkValidationId: i.benchmarkValidationId } : {}),
         ...(typeof i.benchmarkAgent === 'string' ? { benchmarkAgent: i.benchmarkAgent } : {}),
         ...(typeof i.benchmarkWorkflow === 'string' ? { benchmarkWorkflow: i.benchmarkWorkflow } : {}),
         ...(hiddenTestsSpecOf(i.benchmarkHiddenTests) ? { benchmarkHiddenTests: hiddenTestsSpecOf(i.benchmarkHiddenTests)! } : {}),

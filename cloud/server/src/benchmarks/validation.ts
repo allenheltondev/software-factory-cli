@@ -93,8 +93,8 @@ export function validationJobIds(installationId: number, spec: object, target: V
 /** How many times one spec and pair of commits may be run again after an error. */
 export const MAX_VALIDATION_ATTEMPTS = 10;
 
-const JOB_OF_VALIDATION = (validationId: string) => `job_${validationId.slice('val_'.length)}`;
-const VALIDATION_ID = /^val_[A-Za-z0-9_-]{16}$/;
+export const JOB_OF_VALIDATION = (validationId: string) => `job_${validationId.slice('val_'.length)}`;
+export const VALIDATION_ID = /^val_[A-Za-z0-9_-]{16}$/;
 
 export interface BenchmarkValidationDeps {
   installationId: number;

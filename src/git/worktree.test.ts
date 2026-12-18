@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createGitFixture, type GitFixture } from '../../test/git-fixtures.js';
@@ -156,6 +158,36 @@ describe('job naming', () => {
 
 // Real git is slow to spawn on Windows runners.
 describe('prepareJobWorktree', { timeout: 60_000 }, () => {
+  it('keeps both arms and a retry on one benchmark tree as main advances', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'benchmark '));
+    const remote = join(root, 'octo', 'widgets.git');
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.org', ...args],
+      { cwd: root, encoding: 'utf8' }).trim();
+    try {
+      mkdirSync(join(root, 'octo'));
+      git('init', '-q', '-b', 'main');
+      git('remote', 'add', 'origin', remote);
+      git('commit', '--allow-empty', '-qm', 'base');
+      const benchmarkBaseSha = git('rev-parse', 'HEAD');
+      const req = { checkoutPath: root, repoFullName: 'octo/widgets', remote: 'origin', baseBranch: 'main', benchmarkBaseSha };
+      for (const branch of ['fast', 'deep', 'retry']) {
+        writeFileSync(join(root, 'later'), branch);
+        git('add', 'later');
+        git('commit', '-qm', branch);
+        git('bundle', 'create', remote, 'main');
+        const worktreePath = join(root, branch);
+        await prepareJobWorktree({ ...req, branch, worktreePath });
+        expect(git('-C', worktreePath, 'rev-parse', 'HEAD')).toBe(benchmarkBaseSha);
+        expect(existsSync(join(worktreePath, 'later'))).toBe(false);
+      }
+      await expect(prepareJobWorktree({ ...req, branch: 'missing', worktreePath: join(root, 'missing'),
+        benchmarkBaseSha: 'f'.repeat(40) })).rejects.toThrow();
+      expect(existsSync(join(root, 'missing'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('fetches the default branch and branches the worktree from the fetched commit', async () => {
     const f = fixture();
     // The remote moves on after the clone; the job must start from the new commit.

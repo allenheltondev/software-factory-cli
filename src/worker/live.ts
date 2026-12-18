@@ -810,6 +810,7 @@ export class LiveExecutor implements Executor {
     const branch = jobBranchName(job, run.attempt);
     const worktreePath = jobWorktreePath(ctx.paths, job, run.attempt);
     let prepared: PreparedWorktree;
+    const benchmarkBaseSha = (this.opts.env ?? process.env).UPDRAFT_BENCHMARK_BASE_SHA;
     let checkout: string | null = null;
     let networkGit: Awaited<ReturnType<NonNullable<LiveExecutorOptions['networkGit']>>> = null;
     if (this.opts.networkGit) {
@@ -828,7 +829,8 @@ export class LiveExecutor implements Executor {
         // a person pushed to it; its own branch and worktree are new, like any attempt's.
         // A reviewer run gets exactly the commit it was queued for, on a branch nobody keeps.
         baseBranch: review ? review.request.pullRequest.branch : revision ? revision.pullRequest.branch : found.repo.baseBranch,
-        ...(review ? { atSha: review.request.headSha } : {}),
+        ...(review ? { atSha: review.request.headSha } : !revision && benchmarkBaseSha !== undefined
+          ? { benchmarkBaseSha } : {}),
         branch,
         worktreePath,
         git: this.opts.git,

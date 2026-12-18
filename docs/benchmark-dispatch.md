@@ -80,6 +80,7 @@ a Job Finished event. Refusals: `400 invalid_validation`, `404 benchmark_workflo
   "agent": "claude-sonnet",
   "actor": "octocat",
   "configVersion": 7,
+  "baseSha": "0123456789abcdef0123456789abcdef01234567",
   "benchmark": { "runId": "pilot", "caseId": "issue-17", "arm": "sonnet" }
 }
 ```
@@ -109,6 +110,7 @@ agent review every arm:
   "agent": "claude-sonnet",
   "actor": "octocat",
   "configVersion": 7,
+  "baseSha": "0123456789abcdef0123456789abcdef01234567",
   "benchmark": { "runId": "pilot", "caseId": "issue-17", "arm": "sonnet", "trial": 1 },
   "judge": { "agent": "codex-judge" }
 }
@@ -146,9 +148,36 @@ agent review every arm:
 
 Use the same judge for every arm and trial of a run.
 
-Use the same published `configVersion` and issue for all arms of a case. Keep the
-base branch at the same commit until the arms have finished. If `configVersion`
-is omitted, dispatch uses the sandbox tenant's active version at launch.
+### Starting commit and Nimbus rollout
+
+For each new case, Nimbus must resolve the commit once and send the same top-level
+`baseSha` (40 lowercase hex digits) on every arm, trial and retry. When using
+validation, copy the returned `base` and send the optional top-level `validationId`
+with the identical `hiddenTests`. Dispatch checks that the validation succeeded
+for this installation, repository, issue, suite and commit. Without a validation
+ID, dispatch verifies commit availability only. Use the same published
+`configVersion` throughout. Omitting it selects the active version at launch.
+
+A missing or malformed pin returns 400 `invalid_base_sha`. A repository or commit
+lookup failure returns 409 `base_unavailable`. An incompatible validation returns
+409 `validation_mismatch`. The first accepted pin reserves the installation,
+run and case for that repository, issue and SHA before launch, even if launch
+is throttled. Conflicts return 409 `benchmark_base_conflict` or, for an existing
+job, `benchmark_identity_conflict`. Reservations expire after 30 days of inactivity.
+Use fresh run IDs. The builder branches at the pin and verifies HEAD before work.
+The configured branch remains the draft PR target and can advance independently.
+If checkout fails, the arm cannot fall back to the target's current tip.
+
+Pause Nimbus dispatch while upgrading the broker and dispatch service, then
+deploy the runner image with its matching CLI and enable the new Nimbus request.
+Pinned jobs require broker protocol 2. Protocol 1 can still run legacy jobs and
+validations. Existing unpinned job IDs still answer identical duplicate requests.
+Start a new run after upgrading. On Job Finished, compare only arms with
+`benchmarkBase.status` equal to `verified`, matching `benchmarkBase.sha` and
+`quality.startingSha`, and identical nonempty `quality.caseFingerprint` values.
+The v2 digest uses the shared workflow ID and observed starting SHA. Exclude
+`legacy_unpinned`, missing status, and `incomparable` (missing or different actual
+SHA). The event omits the fingerprint for incomparable jobs.
 
 A successful launch returns HTTP 202 and a `jobId`. Resubmitting the same
 request while the backend job record is retained returns the same ID with

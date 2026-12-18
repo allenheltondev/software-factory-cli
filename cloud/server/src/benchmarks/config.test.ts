@@ -6,7 +6,7 @@ import { configSchema } from '../../../../src/config/schema.js';
 import { BENCHMARK_LABEL, BenchmarkJudgeError, benchmarkIdentityOf, benchmarkJobIds, pinBenchmarkConfig } from './config.js';
 import { createBenchmarkDispatch } from './dispatch.js';
 import type { Launcher } from '../jobs/launch.js';
-import type { ConfigVersion, Job, Tenant } from '../store/store.js';
+import type { ConfigVersion, Job, JobSummary, Tenant } from '../store/store.js';
 import { jobPaths, jobSessionPolicy } from '../broker/broker.js';
 
 const published = () => configSchema.parse({
@@ -55,21 +55,24 @@ describe('benchmark dispatch preparation', () => {
       jobs.set(jobId!, {
         jobId, deliveryId, installationId: 42, repositoryId: 1, repository: 'owner/sandbox', issue: 17,
         sender: payload.sender?.login, configVersion: benchmark!.configVersion, benchmark: benchmark!.identity,
-        benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow, agentKeys: [benchmark!.agentKey],
+        benchmarkBaseSha: benchmark!.baseSha, benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow, agentKeys: [benchmark!.agentKey],
       } as Job);
       return { status: 202, disposition: 'launched', jobId: jobId! };
     });
     const store = {
       getTenant: vi.fn(async () => ({ status: 'active', activeConfigVersion: 8 }) as Tenant),
       getConfigVersion: vi.fn(async () => ({ version: 7 }) as ConfigVersion),
+      pinBenchmarkCase: async () => true, getJobSummary: async () => null,
       getJob: async (jobId: string) => jobs.get(jobId) ?? null,
     };
     const readConfig = vi.fn(async () => stringify(published()));
     const issueOpenWithMarker = vi.fn(async () => true);
-    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig, issueOpenWithMarker, launch });
-    const fast = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice', configVersion: 7,
+    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, commitAvailable: async () => true, store, readConfig, issueOpenWithMarker, launch });
+    const fast = { baseSha: 'a'.repeat(40), repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice', configVersion: 7,
       benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } };
     const deep = { ...fast, agent: 'deep', benchmark: { ...fast.benchmark, arm: 'deep' } };
+    expect(await dispatch({ ...fast, baseSha: undefined })).toMatchObject({ disposition: 'invalid_base_sha' });
+    expect(await dispatch({ ...fast, baseSha: 'main' })).toMatchObject({ disposition: 'invalid_base_sha' });
     const results = await Promise.all([dispatch(fast), dispatch(deep)]);
     expect(readConfig.mock.calls).toEqual([[42, 7], [42, 7]]);
     expect(results).toMatchObject([{ status: 202 }, { status: 202 }]);
@@ -100,18 +103,19 @@ describe('benchmark dispatch preparation', () => {
       jobs.set(jobId!, {
         jobId, deliveryId, installationId: 42, repositoryId: 1, repository: 'owner/sandbox', issue: 17,
         sender: payload.sender?.login, configVersion: benchmark!.configVersion, benchmark: benchmark!.identity,
-        benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
+        benchmarkBaseSha: benchmark!.baseSha, benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
       } as Job);
       return { status: 202, disposition: 'launched', jobId: jobId! };
     });
     const store = {
       getTenant: vi.fn(async () => ({ status: 'active', activeConfigVersion: 7 }) as Tenant),
       getConfigVersion: vi.fn(async () => ({ version: 7 }) as ConfigVersion),
+      pinBenchmarkCase: async () => true, getJobSummary: async () => null,
       getJob: async (jobId: string) => jobs.get(jobId) ?? null,
     };
-    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
+    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, commitAvailable: async () => true, store, readConfig: async () => stringify(published()),
       issueOpenWithMarker: async () => true, launch });
-    const plain = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
+    const plain = { baseSha: 'a'.repeat(40), repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
       benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } };
     const trial = (n: unknown) => ({ ...plain, benchmark: { ...plain.benchmark, trial: n } });
 
@@ -156,7 +160,7 @@ describe('benchmark dispatch preparation', () => {
       jobs.set(jobId!, {
         jobId, deliveryId, installationId: 42, repositoryId: 1, repository: 'owner/sandbox', issue: 17,
         sender: payload.sender?.login, configVersion: benchmark!.configVersion, benchmark: benchmark!.identity,
-        benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
+        benchmarkBaseSha: benchmark!.baseSha, benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
         ...(benchmark!.hiddenTests ? { benchmarkHiddenTests: benchmark!.hiddenTests } : {}),
       } as Job);
       return { status: 202, disposition: 'launched', jobId: jobId! };
@@ -164,6 +168,7 @@ describe('benchmark dispatch preparation', () => {
     const store = {
       getTenant: vi.fn(async () => ({ status: 'active', activeConfigVersion: 7 }) as Tenant),
       getConfigVersion: vi.fn(async () => ({ version: 7 }) as ConfigVersion),
+      pinBenchmarkCase: async () => true, getJobSummary: async () => null,
       getJob: async (jobId: string) => jobs.get(jobId) ?? null,
     };
     const visibility = { private: true as boolean | Error };
@@ -172,10 +177,10 @@ describe('benchmark dispatch preparation', () => {
       if (visibility.private instanceof Error) throw visibility.private;
       return visibility.private;
     });
-    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
+    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, commitAvailable: async () => true, store, readConfig: async () => stringify(published()),
       issueOpenWithMarker: async () => true, repositoryIsPrivate, launch });
     const hiddenTests = { ref: 'refs/updraft/hidden/issue-17', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
-    const arm = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
+    const arm = { baseSha: 'a'.repeat(40), repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
       benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' }, hiddenTests };
     for (const bad of [
       { ...hiddenTests, expectedTotal: 0 }, { ...hiddenTests, paths: ['../src'] }, { ...hiddenTests, paths: ['/tmp/x'] }, { ...hiddenTests, paths: [] },
@@ -190,11 +195,21 @@ describe('benchmark dispatch preparation', () => {
     expect(await dispatch(arm)).toMatchObject({ status: 409, disposition: 'hidden_tests_need_private_repo' });
     visibility.private = new Error('GitHub 502');
     expect(await dispatch(arm)).toMatchObject({ status: 409, disposition: 'hidden_tests_need_private_repo' });
-    const { repositoryIsPrivate: _omitted, ...noLookup } = { installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
+    const { repositoryIsPrivate: _omitted, ...noLookup } = { installationId: 42, repositoryId: 1, commitAvailable: async () => true, store, readConfig: async () => stringify(published()),
       issueOpenWithMarker: async () => true, repositoryIsPrivate, launch };
     expect(await createBenchmarkDispatch(noLookup)(arm)).toMatchObject({ status: 409, disposition: 'hidden_tests_need_private_repo' });
     expect(launch).not.toHaveBeenCalled();
     visibility.private = true;
+    const validationId = 'val_AAAAAAAAAAAAAAAA';
+    jobs.set('job_AAAAAAAAAAAAAAAA', { installationId: 42, repositoryId: 1, repository: arm.repository, issue: arm.issue,
+      benchmarkHiddenTests: hiddenTests, benchmarkValidation: { base: 'b'.repeat(40) } } as Job);
+    const checked = createBenchmarkDispatch({ ...noLookup, repositoryIsPrivate, store: {
+      ...store, getJobSummary: async () => ({ detail: { validation: { status: 'valid' } } } as JobSummary),
+    } });
+    expect(await checked({ ...arm, validationId, baseSha: 'a'.repeat(40) })).toMatchObject({ disposition: 'validation_mismatch' });
+    expect(await checked({ ...arm, validationId, baseSha: 'b'.repeat(40) })).toMatchObject({ status: 202 });
+    jobs.clear();
+    launch.mockClear();
     const first = await dispatch(arm);
     expect(first).toMatchObject({ status: 202 });
     expect(launch.mock.calls[0]![0].benchmark!.hiddenTests).toEqual(hiddenTests);
@@ -302,7 +317,7 @@ describe('a benchmark judge (#228)', () => {
       jobs.set(jobId!, {
         jobId, deliveryId, installationId: 42, repositoryId: 1, repository: 'owner/sandbox', issue: 17,
         sender: payload.sender?.login, configVersion: benchmark!.configVersion, benchmark: benchmark!.identity,
-        benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
+        benchmarkBaseSha: benchmark!.baseSha, benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
         ...(benchmark!.judge ? { benchmarkJudge: benchmark!.judge.agent } : {}),
       } as Job);
       return { status: 202, disposition: 'launched', jobId: jobId! };
@@ -310,13 +325,14 @@ describe('a benchmark judge (#228)', () => {
     const store = {
       getTenant: vi.fn(async () => ({ status: 'active', activeConfigVersion: 7 }) as Tenant),
       getConfigVersion: vi.fn(async () => ({ version: 7 }) as ConfigVersion),
+      pinBenchmarkCase: async () => true, getJobSummary: async () => null,
       getJob: async (jobId: string) => jobs.get(jobId) ?? null,
     };
-    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(config),
+    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, commitAvailable: async () => true, store, readConfig: async () => stringify(config),
       issueOpenWithMarker: async () => true, launch });
     return { dispatch, launch, jobs };
   };
-  const arm = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
+  const arm = { baseSha: 'a'.repeat(40), repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
     benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } };
 
   it('dispatches the arm with its judge and the judge\'s key, and counts the judge in the identity', async () => {

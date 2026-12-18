@@ -5,12 +5,14 @@ import type { Launcher, LaunchResult } from '../jobs/launch.js';
 import type { Store } from '../store/store.js';
 import { AGENT_KEY_ENV, type CloudAgent } from '../tenants/agents.js';
 import { BENCHMARK_LABEL, BenchmarkJudgeError, benchmarkIdentityOf, benchmarkJobIds, benchmarkJudgeOf, pinBenchmarkConfig } from './config.js';
+import { JOB_OF_VALIDATION, VALIDATION_ID } from './validation.js';
 import { hiddenTestsSpecOf } from './hidden-tests.js';
 
 export interface BenchmarkDispatchDeps {
   installationId: number;
   repositoryId: number;
-  store: Pick<Store, 'getTenant' | 'getJob' | 'getConfigVersion'>;
+  store: Pick<Store, 'getTenant' | 'getJob' | 'getConfigVersion' | 'pinBenchmarkCase' | 'getJobSummary'>;
+  commitAvailable: (installation: number, repository: string, id: number, sha: string) => Promise<boolean>;
   readConfig: (installationId: number, version: number) => Promise<string | null>;
   issueOpenWithMarker: (installationId: number, repository: string, repositoryId: number, issue: number) => Promise<boolean>;
   /**
@@ -26,7 +28,7 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
   const deny = (status: number, disposition: string): LaunchResult => ({ status, disposition });
   return async (raw: unknown): Promise<LaunchResult> => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return deny(400, 'invalid_benchmark');
-    const { repository, issue, workflow, agent, actor, configVersion, benchmark: identity, hiddenTests: hidden, judge: judged } = raw as Record<string, unknown>;
+    const { baseSha, validationId, repository, issue, workflow, agent, actor, configVersion, benchmark: identity, hiddenTests: hidden, judge: judged } = raw as Record<string, unknown>;
     const benchmark = benchmarkIdentityOf(identity);
     const hiddenTests = hiddenTestsSpecOf(hidden);
     const judge = benchmarkJudgeOf(judged);
@@ -37,6 +39,10 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
       typeof actor !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(actor) ||
       (configVersion !== undefined && (typeof configVersion !== 'number' || !Number.isSafeInteger(configVersion) || configVersion < 1))) {
       return deny(400, 'invalid_benchmark');
+    }
+    if (baseSha !== undefined && (typeof baseSha !== 'string' || !/^[a-f0-9]{40}$/.test(baseSha))) return deny(400, 'invalid_base_sha');
+    if (validationId !== undefined && (!baseSha || !hiddenTests || typeof validationId !== 'string' || !VALIDATION_ID.test(validationId))) {
+      return deny(400, 'invalid_validation');
     }
     const ids = benchmarkJobIds(deps.installationId, benchmark);
     const tenant = await deps.store.getTenant(deps.installationId, { consistent: true });
@@ -49,6 +55,7 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
         existing.sender?.toLowerCase() !== actor.toLowerCase() || existing.benchmark?.runId !== benchmark.runId ||
         existing.benchmark.caseId !== benchmark.caseId || existing.benchmark.arm !== benchmark.arm ||
         existing.benchmark.trial !== benchmark.trial ||
+        existing.benchmarkBaseSha !== baseSha || existing.benchmarkValidationId !== validationId ||
         existing.benchmarkAgent !== agent || existing.benchmarkWorkflow !== workflow ||
         JSON.stringify(existing.benchmarkHiddenTests ?? null) !== JSON.stringify(hiddenTests ?? null) ||
         existing.benchmarkJudge !== judge?.agent ||
@@ -57,6 +64,8 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
     };
     const existing = await existingResult();
     if (existing) return existing;
+    // Legacy jobs can still be looked up idempotently, but never launch a floating arm.
+    if (!baseSha) return deny(400, 'invalid_base_sha');
     const version = configVersion ?? tenant.activeConfigVersion;
     if (!version || !(await deps.store.getConfigVersion(deps.installationId, version, { consistent: true }))) return deny(404, 'no_config');
     const yaml = await deps.readConfig(deps.installationId, version);
@@ -101,11 +110,27 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
       const isPrivate = await deps.repositoryIsPrivate?.(deps.installationId, name, repo.id).catch(() => false);
       if (isPrivate !== true) return deny(409, 'hidden_tests_need_private_repo');
     }
+    if (!(await deps.commitAvailable(deps.installationId, name, repo.id, baseSha).catch(() => false))) {
+      return deny(409, 'base_unavailable');
+    }
+    if (validationId) {
+      const job = await deps.store.getJob(JOB_OF_VALIDATION(validationId));
+      if (!job || job.installationId !== deps.installationId || job.repositoryId !== repo.id ||
+          job.repository.toLowerCase() !== name.toLowerCase() || job.issue !== issue || job.benchmarkValidation?.base !== baseSha ||
+          JSON.stringify(job.benchmarkHiddenTests) !== JSON.stringify(hiddenTests) ||
+          (await deps.store.getJobSummary(deps.installationId, job.jobId))?.detail?.validation?.status !== 'valid') {
+        return deny(409, 'validation_mismatch');
+      }
+    }
+    const pin = JSON.stringify([repo.id, issue, baseSha]);
+    if (!(await deps.store.pinBenchmarkCase(deps.installationId, benchmark.runId, benchmark.caseId, pin))) {
+      return deny(409, 'benchmark_base_conflict');
+    }
     const payload = { action: 'labeled', repository: { id: repo.id, full_name: name }, issue: { number: issue },
       label: { name: BENCHMARK_LABEL }, sender: { login: actor } };
     const result = await deps.launch({
       ...ids, installationId: deps.installationId, body: JSON.stringify(payload), payload,
-      benchmark: { identity: benchmark, configVersion: version, configYaml: stringify(pinned), agentKey, agent, workflow, ...(hiddenTests ? { hiddenTests } : {}),
+      benchmark: { baseSha, ...(validationId ? { validationId } : {}), identity: benchmark, configVersion: version, configYaml: stringify(pinned), agentKey, agent, workflow, ...(hiddenTests ? { hiddenTests } : {}),
         ...(judge && judgeKey ? { judge: { agent: judge.agent, agentKey: judgeKey } } : {}) },
     });
     if (result.disposition === 'duplicate') return (await existingResult()) ?? deny(409, 'benchmark_dispatch_in_progress');
