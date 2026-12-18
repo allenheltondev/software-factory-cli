@@ -177,6 +177,26 @@ export interface RoutineRule {
 }
 export interface RoutinesView { rules: RoutineRule[]; }
 
+/** A benchmark API key (#241), as listed: never the key itself, which is shown once, when it is created. */
+export type BenchmarkScope = 'benchmark:read' | 'benchmark:dispatch' | 'benchmark:validate';
+export interface BenchmarkKey {
+  keyId: string;
+  name: string;
+  scopes: BenchmarkScope[];
+  /** `updraft_bk_<installation>_<keyId>`: not secret. */
+  prefix: string;
+  createdAt: string;
+  createdBy: string;
+  lastUsedAt?: string;
+}
+export interface BenchmarkKeysView {
+  keys: BenchmarkKey[];
+  /** This installation is the stack's benchmark installation: only its keys are accepted. */
+  enabled: boolean;
+  max: number;
+  scopes: BenchmarkScope[];
+}
+
 export interface AgentKeysView {
   keys: AgentKeyView[];
   refusals: { at: string; deliveryId: string; repository: string; issue: number; reason: string }[];
@@ -1017,6 +1037,12 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
       request<RoutinesView>(`/installations/${installationId}/routines`, { method: 'PUT', body: JSON.stringify(input) }),
     removeRoutine: (installationId: number, ruleId: string) =>
       request<RoutinesView>(`/installations/${installationId}/routines/${encodeURIComponent(ruleId)}`, { method: 'DELETE' }),
+    benchmarkKeys: (installationId: number) => request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys`),
+    /** The answer's `plaintext` is the only time the key is ever shown. */
+    createBenchmarkKey: (installationId: number, input: { name: string; scopes: BenchmarkScope[] }) =>
+      request<BenchmarkKeysView & { key: BenchmarkKey; plaintext: string }>(`/installations/${installationId}/benchmark-keys`, { method: 'POST', body: JSON.stringify(input) }),
+    revokeBenchmarkKey: (installationId: number, keyId: string) =>
+      request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
     nativeClaudeWaiting: (installationId: number, id: string, signal?: AbortSignal) =>
       request<ClaudeWaitingRequest>(`/installations/${installationId}/claude-subscription/requests/${encodeURIComponent(id)}`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) }),
     nativeClaudeStart: (installationId: number, id?: string) =>

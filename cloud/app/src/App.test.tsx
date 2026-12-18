@@ -59,6 +59,7 @@ describe('navItems', () => {
     expect(navItems('/installations/55', '?tab=repositories', tenant).filter((item) => item.active).map((item) => item.id)).toEqual(['repositories']);
     expect(navItems('/installations/55/subscriptions', '?request=job_example', tenant).filter((item) => item.active).map((item) => item.id)).toEqual(['subscriptions']);
     expect(navItems('/installations/55/routines', '', tenant).filter((item) => item.active).map((item) => item.id)).toEqual(['subscriptions']);
+    expect(navItems('/installations/55/benchmark-keys', '', tenant).filter((item) => item.active).map((item) => item.id)).toEqual(['benchmark-keys']);
     expect(navItems('/installations/55', '', tenant).filter((item) => item.label === 'Subscriptions')).toHaveLength(1);
     expect(navItems('/installations/55/jobs/job_123', '', tenant).filter((item) => item.active).map((item) => item.id)).toEqual(['activity']);
     expect(navItems('/installations', '')[0]).toMatchObject({ id: 'installations', active: true });

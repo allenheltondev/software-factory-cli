@@ -10,6 +10,7 @@ import { InstallationsPage } from './pages/InstallationsPage';
 import { GitHubCallbackPage } from './pages/GitHubCallbackPage';
 import { AgentKeysPage } from './pages/AgentKeysPage';
 import { RoutinesPage } from './pages/RoutinesPage';
+import { BenchmarkKeysPage } from './pages/BenchmarkKeysPage';
 import { SubscriptionsPage } from './pages/NativeClaudePage';
 import { WorkflowPage } from './pages/WorkflowPage';
 import { JobPage } from './pages/JobPage';
@@ -62,6 +63,7 @@ export function App({ api }: { api?: ApiClient }) {
           <Route path="installations/:id/workflows/:workflowId" element={<WorkflowPage api={api} />} />
           <Route path="installations/:id/keys" element={<AgentKeysPage api={api} />} />
           <Route path="installations/:id/routines" element={<RoutinesPage api={api} />} />
+          <Route path="installations/:id/benchmark-keys" element={<BenchmarkKeysPage api={api} />} />
           <Route path="installations/:id/subscriptions" element={<SubscriptionsPage api={api} />} />
           <Route path="installations/:id/claude" element={<SubscriptionsRedirect />} />
           <Route path="installations/:id/codex" element={<SubscriptionsRedirect />} />

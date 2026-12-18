@@ -1,12 +1,60 @@
 # Cloud benchmark dispatch
 
-The benchmark harness sends a SigV4-signed POST to `<ApiUrl>/api/benchmark/jobs`
-using the stack's execute-api URL. Give the harness role in the stack's AWS account
-`execute-api:Invoke` on `<api-id>/<stage>/POST/api/benchmark/jobs`.
+The benchmark harness calls Updraft's well-known URL, `https://updraft.<domain>/api/benchmark/...`
+(CloudFront forwards `/api/*` to the API), with a **benchmark API key** in the `x-api-key` header
+([#241](https://github.com/allenheltondev/software-factory-cli/issues/241)). No AWS credentials, no
+SigV4 and no execute-api URL: the harness can run in any account.
+
+## Benchmark API keys
+
+A member of the benchmark installation (the stack's `BenchmarkInstallationId`) creates a key in the
+console under **Benchmark API keys** (`/installations/<id>/benchmark-keys`), with a name and one or
+more scopes. The key (`updraft_bk_<installationId>_<keyId>_<secret>`) is shown once; Updraft keeps
+only a SHA-256 of its secret. The page lists each key's name, scopes, prefix
+(`updraft_bk_<installationId>_<keyId>`), creator, creation time and last use (recorded at most once a
+minute), and **Revoke** refuses it at once. Up to 10 keys per installation. Another installation
+cannot create keys (`409 benchmark_unavailable`).
+
+| Route | Scope |
+| --- | --- |
+| `GET /api/benchmark/catalog` | `benchmark:read` |
+| `POST /api/benchmark/jobs` | `benchmark:dispatch` |
+| `POST /api/benchmark/validations` | `benchmark:validate` |
+| `GET /api/benchmark/validations/{validationId}` | `benchmark:validate` |
+
+```http
+POST /api/benchmark/jobs HTTP/1.1
+Host: updraft.readysetcloud.io
+x-api-key: updraft_bk_123_0123456789abcdef_<secret>
+content-type: application/json
+```
+
+Refusals, before anything is read or started:
+- `401 {"disposition":"unauthorized"}`: no key, a malformed, unknown or revoked key, a wrong secret,
+  or a key whose installation was uninstalled;
+- `403 {"disposition":"installation_not_enabled"}`: a valid key of an installation that is not the
+  benchmark installation;
+- `403 {"disposition":"scope_missing","scope":"benchmark:dispatch"}`: the key lacks the route's scope
+  (`scope` names the one it needs).
+
+A key reaches only its installation: the benchmark installation and its one benchmark repository
+(`BenchmarkRepositoryId`), which is all any benchmark route can read or start. With benchmarks off,
+every route answers `404 benchmark_unavailable`. The key is never logged; the API's redaction removes
+anything shaped like one (`server/src/tenants/redact.ts`). Keys are managed only through the console's
+API (`GET`/`POST /api/v1/installations/:id/benchmark-keys`, `DELETE .../benchmark-keys/:keyId`),
+members only, with a Ready, Set, Cloud sign-in.
+
+**Cutover from IAM.** Until #241 these routes used `AWS_IAM`. API Gateway allows one authorizer per
+route, so the same routes cannot take both, and the IAM routes are gone from the release that adds
+keys: a SigV4 request without a key is `401`. To switch a harness over: deploy this release, create a
+key in the console, and move the harness to `https://updraft.<domain>/api/benchmark/...` with the key.
+Calls made between the deploy and the harness's switch are refused (nothing is started), so deploy
+when no benchmark run is in flight. The harness's `execute-api:Invoke` policy can be removed.
+
+## The catalog
 
 A tool that builds benchmarks can first ask what there is to build from:
-`GET <ApiUrl>/api/benchmark/catalog`, signed the same way (`execute-api:Invoke` on
-`<api-id>/<stage>/GET/api/benchmark/catalog`). It answers with:
+`GET /api/benchmark/catalog`, with a key that has `benchmark:read`. It answers with:
 - the benchmark repository and whether GitHub reports it `private`;
 - the active `configVersion`, which is the one to pin;
 - each workflow the `updraft:benchmark` label triggers. For each workflow:
@@ -21,9 +69,8 @@ starts nothing. It uses a token scoped to the benchmark repository that can only
 
 ## Validating a case
 
-Before agents are spent on a case, check its hidden tests: `POST <ApiUrl>/api/benchmark/validations`,
-signed the same way (`execute-api:Invoke` on `<api-id>/<stage>/POST/api/benchmark/validations` and
-`<api-id>/<stage>/GET/api/benchmark/validations/*`).
+Before agents are spent on a case, check its hidden tests: `POST /api/benchmark/validations`,
+with a key that has `benchmark:validate` (which also reads the result).
 
 ```json
 {
@@ -46,7 +93,7 @@ The job runs the hidden tests in the same sandbox and with the same rules as gra
 It answers `202` with a `validationId`. Asking again for the same repository and issue
 with the same tests and commits answers the same validation (`200`), pending or finished.
 The one exception is a validation that finished with `error` (it could not run). Add `"retry": true` and it runs again as a new attempt with
-its own `validationId`, up to 10 attempts (`409 validation_retries_exhausted` after that). Read it with `GET <ApiUrl>/api/benchmark/validations/<validationId>`:
+its own `validationId`, up to 10 attempts (`409 validation_retries_exhausted` after that). Read it with `GET /api/benchmark/validations/<validationId>`:
 `state` is `pending`, then `finished` with a `result`:
 - `status`: `valid`, `passes_on_base`, `fails_on_reference`, `count_mismatch` (a clean pass of
   another number of tests), or `error` (it could not run, with a `reason` when the job reported nothing).
