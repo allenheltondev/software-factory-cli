@@ -35,7 +35,8 @@ export function benchmarkJobIds(installationId: number, benchmark: BenchmarkIden
   return { jobId: `job_${hash.subarray(0, 12).toString('base64url')}`, deliveryId: `bench-${hash.toString('hex').slice(0, 40)}` };
 }
 
-function builderPools(workflow: WorkflowConfig): string[] {
+/** The pools a workflow can take its builder from: its default and rule pools, and its tier pools. */
+export function builderPools(workflow: WorkflowConfig): string[] {
   const normal = typeof workflow.pool === 'string' ? [workflow.pool] :
     [workflow.pool.default, ...workflow.pool.rules.map((rule) => rule.use)];
   const tiers = workflow.tiers;

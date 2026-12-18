@@ -37,6 +37,46 @@ describe('the GitHub client', () => {
     expect(await reading({ id: 9 })).toEqual({ id: 9 });
   });
 
+  it('lists the open issues with a label, leaving out pull requests and stopping at the limit', async () => {
+    const urls: string[] = [];
+    const page = (from: number, count: number) =>
+      Array.from({ length: count }, (_, i) => ({ number: from + i, title: `Issue ${from + i}`, ...(i === 0 ? { pull_request: {} } : {}) }));
+    const api = createGitHubApi(async (url) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify(urls.length === 1 ? page(1, 100) : page(101, 3)), { status: 200 });
+    });
+    const all = await api.openIssuesWithLabel!('ghs_x', 'acme/web', 'updraft:benchmark', 300);
+    expect(urls[0]).toBe('https://api.github.com/repos/acme/web/issues?state=open&labels=updraft%3Abenchmark&sort=created&direction=desc&per_page=100&page=1');
+    expect(urls[1]).toContain('&page=2');
+    expect(all.issues).toHaveLength(99 + 2);
+    expect(all.issues[0]).toEqual({ number: 2, title: 'Issue 2' });
+    expect(all.truncated).toBe(false);
+
+    urls.length = 0;
+    const capped = await api.openIssuesWithLabel!('ghs_x', 'acme/web', 'updraft:benchmark', 5);
+    expect(capped.issues.map((issue) => issue.number)).toEqual([2, 3, 4, 5, 6]);
+    expect(capped.truncated).toBe(true);
+  });
+
+  it('lists the refs under a prefix with the commit each points at', async () => {
+    const api = createGitHubApi(async (url) => {
+      expect(String(url)).toBe('https://api.github.com/repos/acme/web/git/matching-refs/updraft/hidden/');
+      return new Response(JSON.stringify([
+        { ref: 'refs/updraft/hidden/a', object: { sha: 'a'.repeat(40), type: 'commit' } },
+        { ref: 'refs/updraft/hidden/b', object: { sha: 'b'.repeat(40), type: 'commit' } },
+        { ref: 'refs/updraft/hidden/broken' },
+      ]), { status: 200 });
+    });
+    expect(await api.matchingRefs!('ghs_x', 'acme/web', 'updraft/hidden/', 10)).toEqual({
+      refs: [{ ref: 'refs/updraft/hidden/a', sha: 'a'.repeat(40) }, { ref: 'refs/updraft/hidden/b', sha: 'b'.repeat(40) }],
+      truncated: false,
+    });
+    expect(await api.matchingRefs!('ghs_x', 'acme/web', 'updraft/hidden/', 1)).toEqual({
+      refs: [{ ref: 'refs/updraft/hidden/a', sha: 'a'.repeat(40) }],
+      truncated: true,
+    });
+  });
+
   it('reads an installation with its permissions and the events it is subscribed to', async () => {
     const api = createGitHubApi(async () => new Response(JSON.stringify({ id: 7, account: { id: 1, login: 'acme', type: 'Organization' }, suspended_at: null,
       permissions: { contents: 'write', bogus: 3 }, events: ['issues', 'check_suite', 4] }), { status: 200 }));

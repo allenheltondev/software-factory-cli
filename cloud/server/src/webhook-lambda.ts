@@ -31,6 +31,7 @@ import { nativeAws } from './native/aws.js';
 import { providerKeys, type NativeProvider } from './native/provider.js';
 import { awsJobStopper } from './jobs/stop-aws.js';
 import { BENCHMARK_LABEL } from './benchmarks/config.js';
+import { createBenchmarkCatalog } from './benchmarks/catalog.js';
 import { createBenchmarkDispatch } from './benchmarks/dispatch.js';
 
 /**
@@ -314,6 +315,48 @@ const dispatchBenchmark = benchmarkEnabled && launch ? createBenchmarkDispatch({
     return repo.id === repositoryId && repo.visibility === 'private';
   },
 }) : undefined;
+/**
+ * What the benchmark installation can run, for building benchmarks elsewhere (#235). GitHub is
+ * read with a token that reaches only the benchmark repository and can only read it.
+ */
+const benchmarkCatalog = benchmarkEnabled ? createBenchmarkCatalog({
+  installationId: benchmarkInstallationId,
+  repositoryId: benchmarkRepositoryId,
+  store,
+  async readConfig(installationId, version) {
+    try {
+      const result = await s3.send(new GetObjectCommand({ Bucket: env.TENANT_BUCKET, Key: `${configPrefix(installationId, version)}config.yaml` }));
+      return (await result.Body?.transformToString('utf8')) ?? null;
+    } catch (error) {
+      if ((error as Error)?.name === 'NoSuchKey') return null;
+      throw error;
+    }
+  },
+  github: (() => {
+    let cached: { token: string; expiresAt: number } | undefined;
+    const token = async () => {
+      // An installation token lasts an hour: reuse one with a few minutes to spare.
+      if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
+      const settings = await loadSettings();
+      if (!settings) throw new Error('GitHub App settings are not configured');
+      cached = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), benchmarkInstallationId,
+        { repositoryIds: [benchmarkRepositoryId], permissions: { metadata: 'read', issues: 'read', contents: 'read' } });
+      return cached.token;
+    };
+    return {
+      async repositoryIsPrivate(repository: string) {
+        const repo = await github.repositoryVisibility!(await token(), repository);
+        return repo.id === benchmarkRepositoryId && repo.visibility === 'private';
+      },
+      async openIssuesWithLabel(repository: string, label: string, limit: number) {
+        return github.openIssuesWithLabel!(await token(), repository, label, limit);
+      },
+      async matchingRefs(repository: string, prefix: string, limit: number) {
+        return github.matchingRefs!(await token(), repository, prefix, limit);
+      },
+    };
+  })(),
+}) : undefined;
 const handleWebhook = createWebhookHandler({
   store,
   github,
@@ -514,6 +557,14 @@ export async function handler(
     return retryJob ? retryJob(event) : { ok: false, status: 503, code: 'jobs_off', message: 'Jobs are not configured' };
   }
   const body = event.isBase64Encoded && event.body ? Buffer.from(event.body, 'base64').toString('utf8') : (event.body ?? '');
+  if (event.resource === '/api/benchmark/catalog' && event.httpMethod === 'GET') {
+    const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+    if (!benchmarkCatalog) return reply(404, { disposition: 'benchmark_unavailable' });
+    const identity = event.requestContext?.identity;
+    if (!identity?.userArn || identity.accountId !== env.BENCHMARK_ACCOUNT_ID) return reply(403, { disposition: 'forbidden' });
+    const result = await benchmarkCatalog();
+    return reply(result.status, result);
+  }
   if (event.resource === '/api/benchmark/jobs' && event.httpMethod === 'POST') {
     const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (!dispatchBenchmark) return reply(404, { disposition: 'benchmark_unavailable' });
