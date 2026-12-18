@@ -17,7 +17,8 @@ export interface BenchmarkKeysView {
  */
 export function createBenchmarkKeyService({ keys, github, benchmarkInstallationId, now = Date.now }: {
   keys: BenchmarkKeyStore;
-  github: Pick<GitHubFlows, 'member' | 'configContext'>;
+  /** Only the local membership check: creating and revoking (a compromised key) never wait on GitHub. */
+  github: Pick<GitHubFlows, 'member'>;
   /** The stack's benchmark installation; absent when benchmarks are off. */
   benchmarkInstallationId?: number;
   now?: () => number;
@@ -34,7 +35,7 @@ export function createBenchmarkKeyService({ keys, github, benchmarkInstallationI
       return view(installationId);
     },
     async create(caller: Caller, installationId: number, raw: unknown): Promise<BenchmarkKeysView & { key: PublicBenchmarkKey; plaintext: string }> {
-      const ctx = await github.configContext(caller, installationId);
+      const ctx = await github.member(caller, installationId);
       if (ctx.tenant.disabledReason === 'uninstalled') throw new FlowError('tenant_disabled', 409, 'The installation has been uninstalled');
       if (installationId !== benchmarkInstallationId) throw new FlowError('benchmark_unavailable', 409, 'Benchmarks are not enabled for this installation');
       const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
@@ -44,19 +45,22 @@ export function createBenchmarkKeyService({ keys, github, benchmarkInstallationI
       const scopes = Array.isArray(body.scopes) ? [...new Set(body.scopes)] : [];
       if (scopes.length === 0 || !scopes.every((s) => (BENCHMARK_SCOPES as readonly unknown[]).includes(s)))
         throw new FlowError('invalid_benchmark_key', 400, `Choose one or more scopes: ${BENCHMARK_SCOPES.join(', ')}`);
-      if ((await keys.list(installationId)).length >= MAX_BENCHMARK_KEYS)
-        throw new FlowError('invalid_benchmark_key', 400, `An installation can have at most ${MAX_BENCHMARK_KEYS} benchmark API keys; revoke one first`);
+      const full = () => new FlowError('invalid_benchmark_key', 400, `An installation can have at most ${MAX_BENCHMARK_KEYS} benchmark API keys; revoke one first`);
+      if ((await keys.list(installationId)).length >= MAX_BENCHMARK_KEYS) throw full();
       const minted = mintBenchmarkKey(installationId);
       const row: BenchmarkKey = { keyId: minted.keyId, name, scopes: scopes as BenchmarkScope[], prefix: minted.prefix, hash: minted.hash,
-        createdAt: new Date(now()).toISOString(), createdBy: ctx.githubLogin };
-      const stored = await keys.put(installationId, row);
+        createdAt: new Date(now()).toISOString(), createdBy: ctx.githubLogin ?? caller.email ?? caller.sub };
+      // The cap is enforced again in the write itself (a counter in the same transaction), so two
+      // creates racing at MAX - 1 cannot both get in.
+      const stored = await keys.put(installationId, row, MAX_BENCHMARK_KEYS);
+      if (stored === 'full') throw full();
       if (stored === 'uninstalled') throw new FlowError('tenant_disabled', 409, 'The installation has been uninstalled');
       // A 64-bit id taken already: nothing was written, and the member can simply try again.
       if (stored === 'conflict') throw new FlowError('key_changed', 409, 'The key could not be created; try again');
       return { ...(await view(installationId)), key: publicBenchmarkKey(row), plaintext: minted.plaintext };
     },
     async revoke(caller: Caller, installationId: number, keyId: string) {
-      await github.configContext(caller, installationId);
+      await github.member(caller, installationId);
       if (!/^[0-9a-f]{16}$/.test(keyId) || !(await keys.remove(installationId, keyId))) throw new FlowError('not_found', 404, 'No such benchmark API key');
       return view(installationId);
     },

@@ -19,8 +19,10 @@ function memoryKeys(): BenchmarkKeyStore & { rows: Map<string, BenchmarkKey> } {
     rows,
     list: async (id) => [...rows].filter(([k]) => k.startsWith(`${id}/`)).map(([, v]) => v),
     get: async (id, keyId) => rows.get(key(id, keyId)) ?? null,
-    put: async (id, row) => {
+    // Checked and written with no await between: one atomic step, as the Dynamo transaction is.
+    put: async (id, row, max) => {
       if (rows.has(key(id, row.keyId))) return 'conflict';
+      if ([...rows.keys()].filter((k) => k.startsWith(`${id}/`)).length >= max) return 'full';
       rows.set(key(id, row.keyId), row);
       return 'stored';
     },
@@ -44,9 +46,10 @@ async function setup() {
   const member = (id: number) => {
     if (id !== BENCH && id !== OTHER) throw new FlowError('not_authorized', 403, 'You are not a member of that installation');
   };
+  // Only the local membership check: any GitHub lookup (configContext) fails, as in a GitHub outage.
   const github = {
-    configContext: async (_c: Caller, id: number) => { member(id); return { githubLogin: 'pat', tenant: await store.getTenant(id) } as never; },
-    member: async (_c: Caller, id: number) => { member(id); return {} as never; },
+    configContext: vi.fn(async () => { throw new Error('GitHub is unavailable'); }),
+    member: async (_c: Caller, id: number) => { member(id); return { githubLogin: 'pat', tenant: await store.getTenant(id) } as never; },
   };
   const service = createBenchmarkKeyService({ keys, github, benchmarkInstallationId: BENCH, now: () => NOW });
   const errors: unknown[] = [];
@@ -57,7 +60,7 @@ async function setup() {
   const revoke = (keyId: string, id = BENCH) => app.request(`/api/v1/installations/${id}/benchmark-keys/${keyId}`, { method: 'DELETE' });
   const auth = (raw: string | undefined, scope: Parameters<typeof authenticateBenchmarkKey>[1], now = NOW) =>
     authenticateBenchmarkKey(raw, scope, { keys, tenants: store, installationId: BENCH, now: () => now });
-  return { store, keys, app, create, list, revoke, auth, errors };
+  return { store, keys, app, create, list, revoke, auth, errors, github };
 }
 
 describe('benchmark API keys in the console (#241)', () => {
@@ -94,6 +97,25 @@ describe('benchmark API keys in the console (#241)', () => {
     expect((await create({ name: 'x', scopes: ['benchmark:read'] }, 77)).status).toBe(403);
     for (let i = 0; i < MAX_BENCHMARK_KEYS; i++) expect((await create({ name: `k${i}`, scopes: ['benchmark:read'] })).status).toBe(201);
     expect((await create({ name: 'one more', scopes: ['benchmark:read'] })).status).toBe(400);
+  });
+
+  it('creates and revokes with no GitHub lookup, so a compromised key can be revoked during a GitHub outage', async () => {
+    const { create, revoke, auth, github } = await setup();
+    const res = await create({ name: 'Nimbus', scopes: ['benchmark:read'] });
+    expect(res.status).toBe(201);
+    const { plaintext, key } = await res.json() as { plaintext: string; key: { keyId: string } };
+    expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: true });
+    expect((await revoke(key.keyId)).status).toBe(200);
+    expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: false, status: 401 });
+    expect(github.configContext).not.toHaveBeenCalled();
+  });
+
+  it('holds the cap when two creates race at one below it: exactly one gets in', async () => {
+    const { create, list } = await setup();
+    for (let i = 0; i < MAX_BENCHMARK_KEYS - 1; i++) expect((await create({ name: `k${i}`, scopes: ['benchmark:read'] })).status).toBe(201);
+    const statuses = (await Promise.all([create({ name: 'a', scopes: ['benchmark:read'] }), create({ name: 'b', scopes: ['benchmark:read'] })])).map((r) => r.status);
+    expect(statuses.sort()).toEqual([201, 400]);
+    expect((await (await list()).json() as { keys: unknown[] }).keys).toHaveLength(MAX_BENCHMARK_KEYS);
   });
 
   it('revokes a key at once: it is then refused as unknown (401)', async () => {
@@ -134,13 +156,23 @@ describe('benchmark API key authentication (#241)', () => {
   it('refuses a valid key of another installation (403 installation_not_enabled), and one whose installation was uninstalled (401)', async () => {
     const { store, keys, auth } = await setup();
     // A key another installation holds (created while it was the benchmark installation, say).
-    const other = createBenchmarkKeyService({ keys, github: { configContext: async () => ({ githubLogin: 'pat', tenant: await store.getTenant(OTHER) }) as never, member: async () => ({}) as never }, benchmarkInstallationId: OTHER });
+    const other = createBenchmarkKeyService({ keys, github: { member: async () => ({ githubLogin: 'pat', tenant: await store.getTenant(OTHER) }) as never }, benchmarkInstallationId: OTHER });
     const { plaintext } = await other.create(caller, OTHER, { name: 'old', scopes: ['benchmark:read', 'benchmark:dispatch', 'benchmark:validate'] });
     expect(await auth(plaintext, 'benchmark:read')).toEqual({ ok: false, status: 403, body: { disposition: 'installation_not_enabled' } });
     // Pointing the key at the benchmark installation's id does not help: the secret is the other row's.
     expect(await auth(plaintext.replace(`updraft_bk_${OTHER}_`, `updraft_bk_${BENCH}_`), 'benchmark:read')).toMatchObject({ status: 401 });
     await store.markUninstalled(OTHER, Date.now());
     expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ status: 401 });
+  });
+
+  it('reads the tenant strongly consistently, and refuses a key as soon as its installation is uninstalled', async () => {
+    const { store, create, auth } = await setup();
+    const { plaintext } = await (await create({ name: 'Nimbus', scopes: ['benchmark:read'] })).json() as { plaintext: string };
+    const getTenant = vi.spyOn(store, 'getTenant');
+    expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: true });
+    expect(getTenant).toHaveBeenCalledWith(BENCH, { consistent: true });
+    await store.markUninstalled(BENCH, Date.now());
+    expect(await auth(plaintext, 'benchmark:read')).toEqual({ ok: false, status: 401, body: { disposition: 'unauthorized' } });
   });
 
   it('records the last use at most once a minute, and a failure to record it refuses nothing', async () => {

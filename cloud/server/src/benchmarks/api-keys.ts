@@ -57,9 +57,12 @@ export function parseBenchmarkKey(raw: string): { installationId: number; keyId:
 export interface BenchmarkKeyStore {
   list(installationId: number): Promise<BenchmarkKey[]>;
   get(installationId: number, keyId: string): Promise<BenchmarkKey | null>;
-  /** Only a new row, and only while the tenant is not uninstalled. */
-  put(installationId: number, key: BenchmarkKey): Promise<'stored' | 'uninstalled' | 'conflict'>;
-  /** Deletes the row; false when there was none. */
+  /**
+   * Only a new row, only while the tenant is not uninstalled, and only while the installation holds
+   * fewer than `max` keys: a counter moved in the same transaction ('full' otherwise).
+   */
+  put(installationId: number, key: BenchmarkKey, max: number): Promise<'stored' | 'uninstalled' | 'conflict' | 'full'>;
+  /** Deletes the row, and gives its place under the cap back; false when there was none. */
   remove(installationId: number, keyId: string): Promise<boolean>;
   /** Best effort: the key's last use, only while it still exists. */
   touch(installationId: number, keyId: string, at: string): Promise<void>;
@@ -76,6 +79,8 @@ function keyOf(raw: Record<string, unknown> | undefined): BenchmarkKey | null {
 
 export function createDynamoBenchmarkKeyStore(tableName: string, client = DynamoDBDocumentClient.from(new DynamoDBClient({}))): BenchmarkKeyStore {
   const key = (id: number, keyId: string) => ({ pk: `TENANT#${id}`, sk: `BENCHKEY#${keyId}` });
+  // Not under BENCHKEY#, so a list never reads it.
+  const countKey = (id: number) => ({ pk: `TENANT#${id}`, sk: 'BENCHKEYS' });
   return {
     async list(id) {
       const result: BenchmarkKey[] = [];
@@ -96,9 +101,9 @@ export function createDynamoBenchmarkKeyStore(tableName: string, client = Dynamo
       const out = await client.send(new GetCommand({ TableName: tableName, Key: key(id, keyId), ConsistentRead: true }));
       return keyOf(out.Item);
     },
-    async put(id, row) {
+    async put(id, row, max) {
       // With the uninstall check in the same transaction, as agent keys and routines: no key row is
-      // written after the uninstall sweep.
+      // written after the uninstall sweep. The count row (`BENCHKEYS`) holds the cap.
       try {
         await client.send(new TransactWriteCommand({
           TransactItems: [
@@ -106,16 +111,37 @@ export function createDynamoBenchmarkKeyStore(tableName: string, client = Dynamo
               ConditionExpression: 'attribute_exists(pk) AND (attribute_not_exists(disabledReason) OR disabledReason <> :gone)',
               ExpressionAttributeValues: { ':gone': 'uninstalled' } } },
             { Put: { TableName: tableName, Item: { ...key(id, row.keyId), ...row }, ConditionExpression: 'attribute_not_exists(pk)' } },
+            { Update: { TableName: tableName, Key: countKey(id), UpdateExpression: 'ADD #count :one',
+              ConditionExpression: 'attribute_not_exists(#count) OR #count < :max',
+              ExpressionAttributeNames: { '#count': 'count' }, ExpressionAttributeValues: { ':one': 1, ':max': max } } },
           ],
         }));
         return 'stored';
       } catch (err) {
         if (err instanceof TransactionCanceledException && err.CancellationReasons?.[0]?.Code === 'ConditionalCheckFailed') return 'uninstalled';
         if (err instanceof TransactionCanceledException && err.CancellationReasons?.[1]?.Code === 'ConditionalCheckFailed') return 'conflict';
+        if (err instanceof TransactionCanceledException && err.CancellationReasons?.[2]?.Code === 'ConditionalCheckFailed') return 'full';
         throw err;
       }
     },
     async remove(id, keyId) {
+      // The row and its place under the cap together. A count already at zero (a row written
+      // before the count existed) is left at zero rather than refusing the revoke.
+      try {
+        await client.send(new TransactWriteCommand({
+          TransactItems: [
+            { Delete: { TableName: tableName, Key: key(id, keyId), ConditionExpression: 'attribute_exists(pk)' } },
+            { Update: { TableName: tableName, Key: countKey(id), UpdateExpression: 'ADD #count :minus',
+              ConditionExpression: '#count > :zero', ExpressionAttributeNames: { '#count': 'count' }, ExpressionAttributeValues: { ':minus': -1, ':zero': 0 } } },
+          ],
+        }));
+        return true;
+      } catch (err) {
+        if (!(err instanceof TransactionCanceledException)) throw err;
+        const [row, count] = err.CancellationReasons ?? [];
+        if (row?.Code === 'ConditionalCheckFailed') return false;
+        if (count?.Code !== 'ConditionalCheckFailed') throw err;
+      }
       try {
         await client.send(new DeleteCommand({ TableName: tableName, Key: key(id, keyId), ConditionExpression: 'attribute_exists(pk)' }));
         return true;
@@ -168,7 +194,8 @@ export async function authenticateBenchmarkKey(
   const given = Buffer.from(sha256(parsed.secret), 'hex');
   const stored = Buffer.from(row?.hash ?? '0'.repeat(64), 'hex');
   if (!timingSafeEqual(given, stored) || !row) return unauthorized;
-  const tenant = await deps.tenants.getTenant(parsed.installationId);
+  // Strongly consistent: an uninstall just committed refuses the key at once (its rows linger on a TTL).
+  const tenant = await deps.tenants.getTenant(parsed.installationId, { consistent: true });
   if (!tenant || tenant.disabledReason === 'uninstalled') return unauthorized;
   if (parsed.installationId !== deps.installationId) return { ok: false, status: 403, body: { disposition: 'installation_not_enabled' } };
   if (!row.scopes.includes(scope)) return { ok: false, status: 403, body: { disposition: 'scope_missing', scope } };
