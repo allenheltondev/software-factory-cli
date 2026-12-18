@@ -217,7 +217,7 @@ export interface BrokerDeps {
 }
 
 export type BrokerResponse =
-  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; benchmark?: Job['benchmark']; hiddenTests?: HiddenTestsSpec & { repository: string }; validation?: ValidationTarget }; credentials: ScopedCredentials }
+  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; benchmark?: Job['benchmark']; benchmarkBaseSha?: string; benchmarkWorkflow?: string; hiddenTests?: HiddenTestsSpec & { repository: string }; validation?: ValidationTarget }; credentials: ScopedCredentials }
   | { ok: true; tokenFile: Record<string, unknown> }
   | { ok: true; finished: true }
   | { ok: true; terminated: true }
@@ -296,7 +296,7 @@ export function createBroker(deps: BrokerDeps) {
     }
     const job = await verify(jobId, token);
     if (!job) return REFUSED;
-    if (job.benchmark && action === 'start' && benchmarkProtocol !== 1) return REFUSED;
+    if (job.benchmark && action === 'start' && benchmarkProtocol !== 2 && (benchmarkProtocol !== 1 || !!job.benchmarkBaseSha)) return REFUSED;
 
     // Stopping the job's own microVM is allowed whatever the job's state (finished, expired, its
     // tenant suspended): it only ever ends that one microVM, which the launcher recorded. The
@@ -464,7 +464,18 @@ export function createBroker(deps: BrokerDeps) {
         policy: JSON.stringify(jobSessionPolicy(job, deps.policy, { telemetry: Boolean(telemetry), agentKeySecrets })),
         durationSeconds: SESSION_SECONDS,
       });
-            return { ok: true, descriptor: { ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets, ...(job.benchmark ? { benchmark: job.benchmark } : {}), ...(job.benchmark && job.benchmarkHiddenTests ? { hiddenTests: { ...job.benchmarkHiddenTests, repository: job.repository } } : {}), ...(job.benchmark && job.benchmarkHiddenTests && job.benchmarkValidation ? { validation: job.benchmarkValidation } : {}), ...(telemetry ? { telemetry } : {}) }, credentials };
+      return {
+        ok: true,
+        descriptor: {
+          ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets,
+          ...(job.benchmark ? { benchmark: job.benchmark } : {}),
+          ...(job.benchmarkBaseSha ? { benchmarkBaseSha: job.benchmarkBaseSha, benchmarkWorkflow: job.benchmarkWorkflow! } : {}),
+          ...(job.benchmark && job.benchmarkHiddenTests ? { hiddenTests: { ...job.benchmarkHiddenTests, repository: job.repository } } : {}),
+          ...(job.benchmark && job.benchmarkHiddenTests && job.benchmarkValidation ? { validation: job.benchmarkValidation } : {}),
+          ...(telemetry ? { telemetry } : {}),
+        },
+        credentials,
+      };
     }
 
     // github-token: a token for this job's repository only, as the CLI reads it (token-file-auth.ts).

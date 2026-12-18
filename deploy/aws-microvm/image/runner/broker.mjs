@@ -91,7 +91,7 @@ export function createBrokerClient(broker, options = {}) {
 
   return {
     /** The descriptor and the first credentials. */
-    start: () => call('start', { benchmarkProtocol: 1 }),
+    start: () => call('start', { benchmarkProtocol: 2 }),
     credentials: () => call('credentials'),
     /** The token file document (Updraft's github.app.tokenFile format). */
     githubToken: async () => (await call('github-token')).tokenFile,
@@ -141,6 +141,8 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
   for (const name of ['bucket', 'eventKey', 'configPrefix', 'resultKeyPrefix', 'stateKey']) {
     if (typeof d?.[name] !== 'string' || d[name] === '') throw new Error(`the job broker's descriptor has no ${name}`);
   }
+  if (d.benchmarkBaseSha !== undefined && (!d.benchmark || typeof d.benchmarkBaseSha !== 'string' ||
+      !/^[a-f0-9]{40}$/.test(d.benchmarkBaseSha) || !d.benchmarkWorkflow)) throw new Error('invalid benchmark base descriptor');
   const filled = {
     ...payload,
     bucket: d.bucket,
@@ -149,6 +151,7 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
     resultKeyPrefix: d.resultKeyPrefix,
     stateKey: d.stateKey,
     ...(typeof d.benchmarkConfigKey === 'string' ? { benchmarkConfigKey: d.benchmarkConfigKey } : {}),
+    ...(d.benchmarkBaseSha !== undefined ? { benchmarkBaseSha: d.benchmarkBaseSha, benchmarkWorkflow: d.benchmarkWorkflow } : {}),
     ...(d.benchmark && typeof d.benchmark === 'object' ? { benchmark: d.benchmark } : {}),
     // A benchmark case's hidden tests (#224), checked again where they are run (hidden-tests.mjs).
     ...(d.benchmark && d.hiddenTests && typeof d.hiddenTests === 'object' ? { hiddenTests: d.hiddenTests } : {}),

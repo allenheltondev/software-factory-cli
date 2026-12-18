@@ -144,9 +144,10 @@ describe.runIf(onLinuxLikeHost)('runJob', () => {
       const benchmarkConfigKey = `events/${arm}/benchmark-config.yaml`;
       const pinned = `agents:\n  ${arm}: { model: ${arm}-1 }\n`;
       const { deps } = fakeDeps('success', { objects: { [benchmarkConfigKey]: pinned } });
-      const result = await runJob(request({ benchmark, benchmarkConfigKey }), deps);
+      const result = await runJob(request({ benchmark, benchmarkConfigKey, benchmarkBaseSha: 'a'.repeat(40), benchmarkWorkflow: 'build' }), deps);
       expect(result).toMatchObject({ outcome: 'succeeded', benchmark });
       const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+      expect(record.env.UPDRAFT_BENCHMARK_BASE_SHA).toBe('a'.repeat(40));
       expect(record.config).toBe(pinned);
       expect(record.prompt).toBe('# Implement the issue\n');
     }

@@ -439,13 +439,18 @@ describe('the launcher', () => {
     expect(await createLauncher(deps)(request({ label: { name: 'Updraft:Benchmark' } }))).toMatchObject({ disposition: 'not_dispatched' });
     const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
     expect(await launch(request())).toMatchObject({ disposition: 'not_dispatched' });
-    const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, store, launch,
+    const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, commitAvailable: async (_, __, ___, sha) => sha !== 'c'.repeat(40), store, launch,
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true, repositoryIsPrivate: async () => true });
-    const input = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat' };
+    const input = { baseSha: 'a'.repeat(40), repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat' };
     // One arm with hidden tests (#224): recorded on its job and handed to its runner alone.
     const hiddenTests = { ref: 'refs/updraft/hidden/case', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
     const arms = ['fast', 'deep'].map((agent) => ({ ...input, agent, benchmark: { runId: 'pilot', caseId: 'case', arm: agent }, ...(agent === 'fast' ? { hiddenTests } : {}) }));
     const results = await Promise.all(arms.map(dispatch));
+    expect(await dispatch({ ...arms[0], baseSha: 'b'.repeat(40) })).toMatchObject({ status: 409 });
+    expect(await dispatch({ ...arms[0], benchmark: { ...arms[0]!.benchmark, trial: 2 }, baseSha: 'b'.repeat(40) }))
+      .toMatchObject({ disposition: 'benchmark_base_conflict' });
+    expect(await dispatch({ ...arms[0], baseSha: 'c'.repeat(40), benchmark: { ...arms[0]!.benchmark, arm: 'missing' } }))
+      .toMatchObject({ disposition: 'base_unavailable' });
     expect(results).toMatchObject([{ status: 202 }, { status: 202 }]);
     expect(await dispatch(arms[0])).toMatchObject({ disposition: 'duplicate', jobId: results[0]?.jobId });
     expect(runs).toHaveLength(2);
@@ -462,9 +467,11 @@ describe('the launcher', () => {
       const { jobId, jobToken } = JSON.parse(run.runHookPayload).broker;
       const start = { action: 'start', jobId, token: jobToken };
       expect(await broker(start)).toMatchObject({ ok: false });
-      const response = await broker({ ...start, benchmarkProtocol: 1 });
+      expect(await broker({ ...start, benchmarkProtocol: 1 })).toMatchObject({ ok: false });
+      const response = await broker({ ...start, benchmarkProtocol: 2 });
       if (!response.ok || !('descriptor' in response)) throw new Error('Expected a benchmark descriptor');
       const descriptor = response.descriptor;
+      expect(descriptor).toMatchObject({ benchmarkBaseSha: input.baseSha, benchmarkWorkflow: 'build' });
       stateKeys.add(descriptor.stateKey);
       const arm = descriptor.benchmark!.arm as 'fast' | 'deep';
       const config = parse(events[descriptor.benchmarkConfigKey!]!);
@@ -500,9 +507,9 @@ describe('the launcher', () => {
     await store.activateConfig(55, version as number);
     for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
     const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
-    const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, store, launch,
+    const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, commitAvailable: async () => true, store, launch,
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true });
-    const arm = (agent: string, judged: boolean) => ({ repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', agent,
+    const arm = (agent: string, judged: boolean) => ({ baseSha: 'a'.repeat(40), repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', agent,
       benchmark: { runId: 'judged', caseId: 'case', arm: agent }, ...(judged ? { judge: { agent: 'judge' } } : {}) });
 
     // The judge's key is not set: nothing launches, as for an arm whose own key is missing.
@@ -528,7 +535,7 @@ describe('the launcher', () => {
     const handed: Record<string, string[]> = {};
     for (const run of runs) {
       const { jobId, jobToken } = JSON.parse(run.runHookPayload).broker;
-      const response = await broker({ action: 'start', jobId, token: jobToken, benchmarkProtocol: 1 });
+      const response = await broker({ action: 'start', jobId, token: jobToken, benchmarkProtocol: 2 });
       if (!response.ok || !('descriptor' in response)) throw new Error('Expected a benchmark descriptor');
       handed[response.descriptor.benchmark!.arm] = Object.keys(response.descriptor.agentKeySecrets);
       const policy = assumed.at(-1)!;

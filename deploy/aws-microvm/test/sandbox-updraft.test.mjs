@@ -223,7 +223,10 @@ describe.runIf(sandbox.usable)('the base checkout, in the sandbox', { timeout: 1
     db = openDatabase(':memory:');
     insertQueuedJob(db, { repoId: 42, fullName: 'octo/widgets', issue: 8 });
     const c = claimNextJob(db, config, { workerId: 'wrk_test', hostname: hostname(), leaseSeconds: 60, runsDir: paths.runsDir });
-    const result = await new LiveExecutor({ env: process.env, locate: () => { throw new Error('host discovery for a contained agent'); } }).execute(c, {
+    const baseSha = f.git(f.clone, 'rev-parse', 'HEAD');
+    f.pushCommit('main', 'README.md', 'newer than the benchmark\n');
+    const env = { ...process.env, UPDRAFT_BENCHMARK_BASE_SHA: baseSha };
+    const result = await new LiveExecutor({ env, locate: () => { throw new Error('host discovery for a contained agent'); } }).execute(c, {
       config,
       paths,
       log: silentLogger,
@@ -232,7 +235,7 @@ describe.runIf(sandbox.usable)('the base checkout, in the sandbox', { timeout: 1
       recordProcess: (info) => setRunProcess(db, c.run.id, info),
     });
     const log = fs.readFileSync(c.run.logPath, 'utf8');
-    expect(result, log).toMatchObject({ outcome: 'succeeded', summary: { commitCount: 1 } });
+    expect(result, log).toMatchObject({ outcome: 'succeeded', summary: { baseSha, commitCount: 1 } });
     const report = JSON.parse(/base-check report: (.*)/.exec(log)[1]);
     const root = baseCheckRoot(paths.dataDir, c.run.id);
     expect(report).toMatchObject({
@@ -251,6 +254,7 @@ describe.runIf(sandbox.usable)('the base checkout, in the sandbox', { timeout: 1
     expect(log).not.toMatch(/Read-only file system|packed-refs\.lock/);
     // The job branch got the agent's commit; the base checkout is gone with the run.
     const worktree = path.join(worktreesRoot(paths), '42', c.job.id);
+    expect(f.git(worktree, 'rev-parse', 'HEAD^')).toBe(baseSha);
     expect(fs.readFileSync(path.join(worktree, 'README.md'), 'utf8')).toBe('changed by the agent\n');
     expect(f.git(worktree, 'status', '--porcelain')).toBe('');
     expect(fs.existsSync(root)).toBe(false);

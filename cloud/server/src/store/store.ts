@@ -133,6 +133,7 @@ export interface Usage {
 /** A job as the admin view lists it: what started it and how it ended. */
 export interface JobSummary {
   stop?: JobStop;
+  benchmarkBaseSha?: string;
   benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
   /** A benchmark case validation (#236): published as Benchmark Case Validated, never Job Finished. */
   benchmarkValidation?: true;
@@ -375,7 +376,9 @@ export interface Job {
   /** Explicit console retry allowed through a pause owned by its stopped parent. */
   resumeOf?: string;
   workflowIssue?: number;
+  benchmarkBaseSha?: string;
   benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
+  benchmarkValidationId?: string;
   benchmarkAgent?: string;
   benchmarkWorkflow?: string;
   /** The benchmark case's hidden tests (#224): run by the runner after the job's last agent step. */
@@ -718,6 +721,8 @@ export interface Store {
    * week after the job may last, and in the same write its summary in the tenant's partition.
    */
   putJob(job: Job): Promise<void>;
+  /** First dispatch owns this run/case, including concurrent arms. */
+  pinBenchmarkCase(installation: number, run: string, caseId: string, pin: string): Promise<boolean>;
   /**
    * The launcher is about to call RunMicrovm: the job's active entry becomes `launching`, and is
    * no longer reclaimable. Throws when there is no `reserved` entry (it was reclaimed): no launch.
@@ -924,6 +929,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
   const registries = new Map<number, RegistryPolicy>();
   const refusals: { id: number; r: DispatchRefusal }[] = [];
   const deliveries2: { id: number; d: DeliveryRecord }[] = [];
+  const casePins = new Map<string, string>();
   const jobs = new Map<string, Job>();
   const pauses = new Map<string, WorkflowPause>();
   /** `<installationId>/<repositoryId>/<commentId>` -> a GitHub command's audit record (#135). */
@@ -1373,12 +1379,18 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     async listDueCleanups(now) {
       return [...cleanups.values()].filter((c) => c.deleteAfter <= now).map((c) => ({ ...c }));
     },
+    async pinBenchmarkCase(installation, run, caseId, pin) {
+      const key = JSON.stringify([installation, run, caseId]);
+      if (!casePins.has(key)) casePins.set(key, pin);
+      return casePins.get(key) === pin;
+    },
     async putJob(job) {
       jobs.set(job.jobId, { ...job });
       summaries.set(job.jobId, {
         installationId: job.installationId,
         jobId: job.jobId,
         ...(job.benchmark ? { benchmark: job.benchmark } : {}),
+        ...(job.benchmarkBaseSha ? { benchmarkBaseSha: job.benchmarkBaseSha } : {}),
         ...(job.benchmarkValidation ? { benchmarkValidation: true as const } : {}),
         repository: job.repository,
         ...(job.issue !== undefined ? { issue: job.issue } : {}),

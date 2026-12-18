@@ -296,6 +296,14 @@ const dispatchBenchmark = benchmarkEnabled && launch ? createBenchmarkDispatch({
       throw error;
     }
   },
+  async commitAvailable(installationId, repository, repositoryId, sha) {
+    const settings = await loadSettings();
+    if (!settings || !github.repositoryVisibility || !github.commitSha) return false;
+    const { token } = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), installationId,
+      { repositoryIds: [repositoryId], permissions: { metadata: 'read', contents: 'read' } });
+    return (await github.repositoryVisibility(token, repository)).id === repositoryId &&
+      (await github.commitSha(token, repository, sha)) === sha;
+  },
   async issueOpenWithMarker(installationId, repository, repositoryId, issue) {
     const settings = await loadSettings();
     if (!settings || !github.issueState) return false;
