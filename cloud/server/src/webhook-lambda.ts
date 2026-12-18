@@ -34,6 +34,8 @@ import { BENCHMARK_LABEL } from './benchmarks/config.js';
 import { createBenchmarkCatalog } from './benchmarks/catalog.js';
 import { createBenchmarkDispatch } from './benchmarks/dispatch.js';
 import { createBenchmarkValidation } from './benchmarks/validation.js';
+import { apiKeyHeader, authenticateBenchmarkKey, createDynamoBenchmarkKeyStore, type BenchmarkScope } from './benchmarks/api-keys.js';
+import { safeMessage } from './tenants/redact.js';
 
 /**
  * The GitHub webhook's Lambda entry point (dist/webhook.mjs): POST /api/webhooks/github, a route
@@ -397,6 +399,20 @@ const benchmarkValidation = benchmarkEnabled && launch ? createBenchmarkValidati
     };
   })(),
 }) : undefined;
+/**
+ * A benchmark route's caller (#241): an `x-api-key` of the benchmark installation with the route's
+ * scope. The routes have no API Gateway authorizer, so they are reachable through CloudFront's
+ * /api/* behaviour; this is their authentication. null when the call may go ahead.
+ */
+const benchmarkKeys = createDynamoBenchmarkKeyStore(env.TABLE_NAME ?? '');
+async function benchmarkCaller(event: APIGatewayProxyEvent, scope: BenchmarkScope): Promise<{ status: number; body: object } | null> {
+  const auth = await authenticateBenchmarkKey(apiKeyHeader(event.headers), scope, {
+    keys: benchmarkKeys, tenants: store, installationId: benchmarkInstallationId,
+    logError: (err) => console.error(JSON.stringify({ benchmarkKey: 'last used not recorded', message: safeMessage(err) })),
+  });
+  return auth.ok ? null : { status: auth.status, body: auth.body };
+}
+
 const handleWebhook = createWebhookHandler({
   store,
   github,
@@ -600,16 +616,16 @@ export async function handler(
   if (event.resource === '/api/benchmark/catalog' && event.httpMethod === 'GET') {
     const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (!benchmarkCatalog) return reply(404, { disposition: 'benchmark_unavailable' });
-    const identity = event.requestContext?.identity;
-    if (!identity?.userArn || identity.accountId !== env.BENCHMARK_ACCOUNT_ID) return reply(403, { disposition: 'forbidden' });
+    const refused = await benchmarkCaller(event, 'benchmark:read');
+    if (refused) return reply(refused.status, refused.body);
     const result = await benchmarkCatalog();
     return reply(result.status, result);
   }
   if (event.resource === '/api/benchmark/jobs' && event.httpMethod === 'POST') {
     const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (!dispatchBenchmark) return reply(404, { disposition: 'benchmark_unavailable' });
-    const identity = event.requestContext?.identity;
-    if (!identity?.userArn || identity.accountId !== env.BENCHMARK_ACCOUNT_ID) return reply(403, { disposition: 'forbidden' });
+    const refused = await benchmarkCaller(event, 'benchmark:dispatch');
+    if (refused) return reply(refused.status, refused.body);
     if (Buffer.byteLength(body) > 8192) return reply(400, { disposition: 'invalid_benchmark' });
     let request: unknown;
     try { request = JSON.parse(body); } catch { return reply(400, { disposition: 'invalid_benchmark' }); }
@@ -619,8 +635,8 @@ export async function handler(
   if (event.resource === '/api/benchmark/validations' && event.httpMethod === 'POST') {
     const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (!benchmarkValidation) return reply(404, { disposition: 'benchmark_unavailable' });
-    const identity = event.requestContext?.identity;
-    if (!identity?.userArn || identity.accountId !== env.BENCHMARK_ACCOUNT_ID) return reply(403, { disposition: 'forbidden' });
+    const refused = await benchmarkCaller(event, 'benchmark:validate');
+    if (refused) return reply(refused.status, refused.body);
     if (Buffer.byteLength(body) > 8192) return reply(400, { disposition: 'invalid_validation' });
     let request: unknown;
     try { request = JSON.parse(body); } catch { return reply(400, { disposition: 'invalid_validation' }); }
@@ -630,8 +646,8 @@ export async function handler(
   if (event.resource === '/api/benchmark/validations/{validationId}' && event.httpMethod === 'GET') {
     const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
     if (!benchmarkValidation) return reply(404, { disposition: 'benchmark_unavailable' });
-    const identity = event.requestContext?.identity;
-    if (!identity?.userArn || identity.accountId !== env.BENCHMARK_ACCOUNT_ID) return reply(403, { disposition: 'forbidden' });
+    const refused = await benchmarkCaller(event, 'benchmark:validate');
+    if (refused) return reply(refused.status, refused.body);
     const result = await benchmarkValidation.view(String(event.pathParameters?.validationId ?? ''));
     return reply(result.status, result);
   }

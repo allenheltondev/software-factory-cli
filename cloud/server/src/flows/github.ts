@@ -80,7 +80,10 @@ export type FlowErrorCode =
   // Agent keys (tenants/agent-key-service.ts).
   | 'invalid_key'
   | 'key_changed'
-  | 'invalid_routine';
+  | 'invalid_routine'
+  // Benchmark API keys (benchmarks/key-service.ts).
+  | 'invalid_benchmark_key'
+  | 'benchmark_unavailable';
 
 export class FlowError extends Error {
   readonly code: FlowErrorCode;

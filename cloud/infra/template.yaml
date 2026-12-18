@@ -574,6 +574,8 @@ Resources:
       Environment:
         Variables:
           TABLE_NAME: !Ref UpdraftTable
+          # Only this installation's members can create benchmark API keys (benchmarks/key-service.ts, #241).
+          BENCHMARK_INSTALLATION_ID: !Ref BenchmarkInstallationId
           # Replayed Job Finished events carry the stack name the live publisher sends (admin/job-finished-replay.ts).
           STACK_NAME: !Ref AWS::StackName
           NATIVE_WORKER_ROUTE: !Ref NativeWorkerRoute
@@ -739,7 +741,6 @@ Resources:
           JOB_IMAGE_VERSION_PARAMETER: !Sub /updraft/${AWS::StackName}/job-image-version
           BENCHMARK_INSTALLATION_ID: !Ref BenchmarkInstallationId
           BENCHMARK_REPOSITORY_ID: !Ref BenchmarkRepositoryId
-          BENCHMARK_ACCOUNT_ID: !Ref AWS::AccountId
           EXECUTION_ROLE_ARN: !GetAtt MicrovmExecutionRole.Arn
           NATIVE_WORKER_ROUTE: !Ref NativeWorkerRoute
           NATIVE_MANAGED_IMAGE_ARN: !If [ManagedClaude, !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${ManagedClaudeImageName}', ""]
@@ -828,6 +829,9 @@ Resources:
               Action: iam:PassRole
               Resource: !GetAtt MicrovmExecutionRole.Arn
       Events:
+        # The benchmark routes (#241) have no API Gateway authorizer, so they are reachable through
+        # CloudFront's /api/* behaviour: the function checks the `x-api-key` header, a benchmark API
+        # key of BenchmarkInstallationId with the route's scope (server/src/benchmarks/api-keys.ts).
         Benchmark:
           Type: Api
           Properties:
@@ -835,7 +839,7 @@ Resources:
             Path: /api/benchmark/jobs
             Method: post
             Auth:
-              Authorizer: AWS_IAM
+              Authorizer: NONE
         # What a benchmark can be built from (server/src/benchmarks/catalog.ts, #235).
         BenchmarkCatalog:
           Type: Api
@@ -844,7 +848,7 @@ Resources:
             Path: /api/benchmark/catalog
             Method: get
             Auth:
-              Authorizer: AWS_IAM
+              Authorizer: NONE
         # Validating a benchmark case's hidden tests, no agent (server/src/benchmarks/validation.ts, #236).
         BenchmarkValidate:
           Type: Api
@@ -853,7 +857,7 @@ Resources:
             Path: /api/benchmark/validations
             Method: post
             Auth:
-              Authorizer: AWS_IAM
+              Authorizer: NONE
         BenchmarkValidation:
           Type: Api
           Properties:
@@ -861,7 +865,7 @@ Resources:
             Path: /api/benchmark/validations/{validationId}
             Method: get
             Auth:
-              Authorizer: AWS_IAM
+              Authorizer: NONE
         GitHub:
           Type: Api
           Properties:
