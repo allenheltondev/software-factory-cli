@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parse, stringify } from 'yaml';
 import { configSchema } from '../../../../src/config/schema.js';
-import { BENCHMARK_LABEL, benchmarkIdentityOf, pinBenchmarkConfig } from './config.js';
+import { BENCHMARK_LABEL, benchmarkIdentityOf, benchmarkJobIds, pinBenchmarkConfig } from './config.js';
 import { createBenchmarkDispatch } from './dispatch.js';
 import type { Launcher } from '../jobs/launch.js';
 import type { ConfigVersion, Job, Tenant } from '../store/store.js';
@@ -90,6 +90,62 @@ describe('benchmark dispatch preparation', () => {
     issueOpenWithMarker.mockResolvedValueOnce(false);
     expect(await dispatch({ ...fast, benchmark: { ...fast.benchmark, arm: 'no-marker' } })).toMatchObject({ disposition: 'issue_needs_benchmark_label' });
     expect(launch).toHaveBeenCalledTimes(2);
+  });
+
+  it('launches each trial of a case and arm as its own job, and leaves a request without one as it was (#227)', async () => {
+    const jobs = new Map<string, Job>();
+    const launch = vi.fn<Launcher>(async ({ jobId, deliveryId, benchmark, payload }) => {
+      jobs.set(jobId!, {
+        jobId, deliveryId, installationId: 42, repositoryId: 1, repository: 'owner/sandbox', issue: 17,
+        sender: payload.sender?.login, configVersion: benchmark!.configVersion, benchmark: benchmark!.identity,
+        benchmarkAgent: benchmark!.agent, benchmarkWorkflow: benchmark!.workflow,
+      } as Job);
+      return { status: 202, disposition: 'launched', jobId: jobId! };
+    });
+    const store = {
+      getTenant: vi.fn(async () => ({ status: 'active', activeConfigVersion: 7 }) as Tenant),
+      getConfigVersion: vi.fn(async () => ({ version: 7 }) as ConfigVersion),
+      getJob: async (jobId: string) => jobs.get(jobId) ?? null,
+    };
+    const dispatch = createBenchmarkDispatch({ installationId: 42, repositoryId: 1, store, readConfig: async () => stringify(published()),
+      issueOpenWithMarker: async () => true, launch });
+    const plain = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
+      benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } };
+    const trial = (n: unknown) => ({ ...plain, benchmark: { ...plain.benchmark, trial: n } });
+
+    // The ids of a request without `trial` are the ones it had before trials existed.
+    const before = { jobId: 'job_Q3aZVvLoemeoK9Ok', deliveryId: 'bench-43769956f2e87a67a82bd3a48be2a673f6d537b3' };
+    expect(benchmarkJobIds(42, plain.benchmark)).toEqual(before);
+    expect(benchmarkIdentityOf(plain.benchmark)).toEqual(plain.benchmark);
+    expect(benchmarkIdentityOf(plain.benchmark)).not.toHaveProperty('trial');
+
+    for (const bad of [0, 21, 1.5, -1, '1', null, true, NaN, [1]]) {
+      expect(await dispatch(trial(bad))).toMatchObject({ status: 400, disposition: 'invalid_benchmark' });
+    }
+    expect(launch).not.toHaveBeenCalled();
+
+    const [none, one, two] = [await dispatch(plain), await dispatch(trial(1)), await dispatch(trial(2))];
+    expect([none, one, two]).toMatchObject([{ status: 202 }, { status: 202 }, { status: 202 }]);
+    expect(none.jobId).toBe(before.jobId);
+    expect(new Set([none.jobId, one.jobId, two.jobId]).size).toBe(3);
+    expect(await dispatch(trial(20))).toMatchObject({ status: 202 });
+    expect(launch).toHaveBeenCalledTimes(4);
+    expect(launch.mock.calls[0]![0]).toMatchObject(before);
+    expect(launch.mock.calls[0]![0].benchmark!.identity).toEqual(plain.benchmark);
+    expect(launch.mock.calls[1]![0].benchmark!.identity).toEqual({ ...plain.benchmark, trial: 1 });
+
+    // A repeat of the same trial is the same job; nothing more launches.
+    expect(await dispatch(trial(1))).toMatchObject({ status: 200, disposition: 'duplicate', jobId: one.jobId });
+    expect(await dispatch(plain)).toMatchObject({ status: 200, disposition: 'duplicate', jobId: none.jobId });
+    expect(await dispatch({ ...trial(2), agent: 'deep' })).toMatchObject({ status: 409, disposition: 'benchmark_identity_conflict' });
+    expect(launch).toHaveBeenCalledTimes(4);
+
+    // Each trial has its own state database and branch identity (the pinned workflow id), as each arm does.
+    const stateKeys = [...jobs.values()].map((job) => jobPaths(job).stateKey);
+    expect(new Set(stateKeys).size).toBe(4);
+    const workflowIds = launch.mock.calls.map(([request]) => parse(request.benchmark!.configYaml).repositories['owner/sandbox'].workflows[0].id);
+    expect(new Set(workflowIds).size).toBe(4);
+    expect(workflowIds[0]).toBe(before.deliveryId);
   });
 
   it('takes hidden tests with the dispatch, refuses unsafe ones and counts them in the identity (#224)', async () => {
