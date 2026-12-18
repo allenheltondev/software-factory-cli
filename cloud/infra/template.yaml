@@ -845,6 +845,23 @@ Resources:
             Method: get
             Auth:
               Authorizer: AWS_IAM
+        # Validating a benchmark case's hidden tests, no agent (server/src/benchmarks/validation.ts, #236).
+        BenchmarkValidate:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /api/benchmark/validations
+            Method: post
+            Auth:
+              Authorizer: AWS_IAM
+        BenchmarkValidation:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /api/benchmark/validations/{validationId}
+            Method: get
+            Auth:
+              Authorizer: AWS_IAM
         GitHub:
           Type: Api
           Properties:

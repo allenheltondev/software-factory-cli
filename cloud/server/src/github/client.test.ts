@@ -77,6 +77,24 @@ describe('the GitHub client', () => {
     });
   });
 
+  it('resolves a branch, tag or sha to its commit, and says when it names none (#236)', async () => {
+    const urls: string[] = [];
+    const api = createGitHubApi(async (url) => {
+      urls.push(String(url));
+      if (String(url).endsWith('/gone')) return new Response('{}', { status: 404 });
+      if (String(url).endsWith('/bad')) return new Response('{}', { status: 422 });
+      if (String(url).endsWith('/odd')) return new Response(JSON.stringify({ sha: 'not-a-sha' }), { status: 200 });
+      if (String(url).endsWith('/down')) return new Response('{}', { status: 500 });
+      return new Response(JSON.stringify({ sha: 'c'.repeat(40) }), { status: 200 });
+    });
+    expect(await api.commitSha!('ghs_x', 'acme/web', 'solution/retry')).toBe('c'.repeat(40));
+    expect(urls[0]).toBe('https://api.github.com/repos/acme/web/commits/solution/retry');
+    expect(await api.commitSha!('ghs_x', 'acme/web', 'gone')).toBeNull();
+    expect(await api.commitSha!('ghs_x', 'acme/web', 'bad')).toBeNull();
+    expect(await api.commitSha!('ghs_x', 'acme/web', 'odd')).toBeNull();
+    await expect(api.commitSha!('ghs_x', 'acme/web', 'down')).rejects.toThrow('GET /repos/commits failed (500)');
+  });
+
   it('reads an installation with its permissions and the events it is subscribed to', async () => {
     const api = createGitHubApi(async () => new Response(JSON.stringify({ id: 7, account: { id: 1, login: 'acme', type: 'Organization' }, suspended_at: null,
       permissions: { contents: 'write', bogus: 3 }, events: ['issues', 'check_suite', 4] }), { status: 200 }));

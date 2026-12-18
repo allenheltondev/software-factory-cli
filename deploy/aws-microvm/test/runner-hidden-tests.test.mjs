@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { finalPullRequest, hiddenTestsOutcome, hiddenTestsSpecOf, runHiddenTests } from '../image/runner/hidden-tests.mjs';
+import { finalPullRequest, hiddenTestsOutcome, hiddenTestsSpecOf, runHiddenTests, runValidation } from '../image/runner/hidden-tests.mjs';
 import { SANDBOX_IMAGE } from '../image/runner/isolation.mjs';
 import { installRuntime, requireUnlessAllowedToSkip, sandboxAvailability } from './sandbox-host.mjs';
 import { caseFingerprint, finishDetail, runJob } from '../image/runner/job.mjs';
@@ -123,7 +123,7 @@ function remote({ hiddenPassing = true } = {}) {
   fs.mkdirSync(path.dirname(bare), { recursive: true });
   git(root, 'init', '-q', '--bare', bare);
   git(work, 'push', '-q', bare, `${head}:refs/pull/7/head`, `${hidden}:refs/updraft/hidden/case-1`);
-  return { bare, head, hidden, url: `file://${path.join(root, 'github')}` };
+  return { bare, base, head, hidden, url: `file://${path.join(root, 'github')}` };
 }
 
 /** Runs the command as the sandbox would, and records how it was called. */
@@ -268,12 +268,52 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
   });
 });
 
+describe.runIf(onLinuxLikeHost)('runValidation (#236)', () => {
+  it('runs the hidden tests at the base commit, where they fail, and at the reference, where they pass', async () => {
+    const { base, head, hidden, url } = remote();
+    const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
+    const { deps, calls, logs } = hiddenDeps({ githubUrl: url });
+    const ran = await runValidation({
+      isolationEnforced: true, spec: spec({ sha: hidden, expectedTotal: 2, command: 'sh tests/hidden/run.sh >&3' }),
+      validation: { base, reference: head }, stateDir, timeoutMs: 120_000,
+    }, deps);
+    expect(ran.base).toMatchObject({ status: 'failed' });
+    expect(ran.reference).toMatchObject({ status: 'passed', passed: 2, failed: 0, total: 2 });
+    expect(calls()).toHaveLength(2);
+    expect(logs.join('\n')).toContain(`at the base commit ${base.slice(0, 12)}`);
+    expect(logs.join('\n')).not.toContain(TOKEN);
+    expect(fs.readdirSync(stateDir)).toEqual([]);
+  });
+
+  it('is an error at both, running nothing, without two commit shas or with isolation not enforced', async () => {
+    const { base, head, hidden, url } = remote();
+    const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
+    const { deps, calls } = hiddenDeps({ githubUrl: url });
+    for (const validation of [undefined, { base: 'main', reference: head }, { base, reference: 'x' }]) {
+      expect(await runValidation({ isolationEnforced: true, spec: spec({ sha: hidden }), validation, stateDir, timeoutMs: 60_000 }, deps))
+        .toEqual({ base: { status: 'error' }, reference: { status: 'error' } });
+    }
+    expect(await runValidation({ isolationEnforced: false, spec: spec({ sha: hidden }), validation: { base, reference: head }, stateDir, timeoutMs: 60_000 }, deps))
+      .toEqual({ base: { status: 'error' }, reference: { status: 'error' } });
+    expect(calls()).toEqual([]);
+  });
+
+  it('is an error at a commit the repository does not have', async () => {
+    const { head, hidden, url } = remote();
+    const { deps, calls } = hiddenDeps({ githubUrl: url });
+    const ran = await runValidation({ isolationEnforced: true, spec: spec({ sha: hidden }), validation: { base: 'c'.repeat(40), reference: head }, stateDir: fs.mkdtempSync(path.join(root, 'job-')), timeoutMs: 60_000 }, deps);
+    expect(ran.base).toMatchObject({ status: 'error' });
+    expect(ran.reference).toMatchObject({ status: 'passed' });
+    expect(calls()).toHaveLength(1);
+  });
+});
+
 const sandbox = requireUnlessAllowedToSkip(onLinuxLikeHost ? sandboxAvailability() : { usable: false, reason: 'needs Linux' });
 const okFilter = { install: () => ({ ok: true }), check: () => ({ ok: true, problems: [] }), describe: () => 'stand-in' };
 
 /** A benchmark job with hidden tests through runJob; the fake run-event scans for them while it runs. */
-async function benchJob({ enforced }) {
-  const { url, hidden } = remote();
+async function benchJob({ enforced, validate = false }) {
+  const { url, hidden, base, head } = remote();
   const stateRoot = path.join(root, 'state');
   const home = path.join(root, 'home');
   const scan = path.join(root, 'scan.json');
@@ -295,6 +335,7 @@ async function benchJob({ enforced }) {
       maximumDurationSeconds: 7200, watchdogReserveSeconds: 300, launchedAt: new Date().toISOString(),
       ...(enforced ? {} : { agentIsolation: 'disabled' }),
       benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, hiddenTests: spec({ sha: hidden, expectedTotal: 2, command: 'sh tests/hidden/run.sh >&3' }),
+      ...(validate ? { validation: { base, reference: head } } : {}),
     },
   }, {
     ...deps,
@@ -309,7 +350,7 @@ async function benchJob({ enforced }) {
     logStream: { write: () => {} },
     retryDelayMs: 1,
   });
-  return { result, calls, logs, found: JSON.parse(fs.readFileSync(scan, 'utf8')) };
+  return { result, calls, logs, found: fs.existsSync(scan) ? JSON.parse(fs.readFileSync(scan, 'utf8')) : null };
 }
 
 describe.runIf(onLinuxLikeHost)('runJob with hidden tests', { timeout: 60_000 }, () => {
@@ -328,6 +369,22 @@ describe.runIf(onLinuxLikeHost)('runJob with hidden tests', { timeout: 60_000 },
     expect(calls()).toEqual([]);
     expect(logs.some((line) => line.includes('agent isolation was not enforced'))).toBe(true);
     expect(finishDetail(result).hiddenTests).toEqual({ status: 'error' });
+  });
+
+  it.runIf(sandbox.usable)('runs no agent for a case validation (#236): the hidden tests run at its two commits instead', async () => {
+    const { result, found } = await benchJob({ enforced: true, validate: true });
+    // run-event never ran: the fake one would have written its scan.
+    expect(found).toBeNull();
+    expect(result).toMatchObject({ outcome: 'succeeded', isolation: { enforced: true }, validation: { base: { status: 'failed' }, reference: { status: 'passed', total: 2 } } });
+    expect(result).not.toHaveProperty('hiddenTests');
+    expect(finishDetail(result).validation).toEqual(result.validation);
+  });
+
+  it('reports a validation as errors, fetching nothing, when isolation is not enforced', async () => {
+    const { result, calls, found } = await benchJob({ enforced: false, validate: true });
+    expect(found).toBeNull();
+    expect(result.validation).toEqual({ base: { status: 'error' }, reference: { status: 'error' } });
+    expect(calls()).toEqual([]);
   });
 
   it('leaves a job without hidden tests as it was', async () => {

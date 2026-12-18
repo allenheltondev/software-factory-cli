@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EVENT_DETAIL_TYPE, EVENT_SOURCE, enrichFinishedJobs, publishFinishedJobs } from './job-finished-lambda.js';
+import { EVENT_DETAIL_TYPE, EVENT_SOURCE, enrichFinishedJobs, enrichValidatedCases, publishFinishedJobs } from './job-finished-lambda.js';
+import { VALIDATED_DETAIL_TYPE } from './benchmarks/validation.js';
 import { jobFinishedDetail, type Attribute, type SummaryItem } from './jobs/job-finished-event.js';
 import { qualityOf, stepsOf } from './jobs/lifecycle.js';
 import { finishDetail as brokerFinishDetail } from './broker/broker.js';
@@ -14,6 +15,39 @@ const row = {
   ] } } },
 };
 const record = { eventName: 'MODIFY', dynamodb: { NewImage: row, OldImage: { status: { S: 'launched' } } } };
+
+describe('case validations (#236)', () => {
+  const validation = { M: { status: { S: 'valid' }, base: { M: { status: { S: 'failed' } } },
+    reference: { M: { status: { S: 'passed' }, passed: { N: '4' }, failed: { N: '0' }, total: { N: '4' } } } } };
+  const image = { ...row, jobId: { S: 'job_AAAAAAAAAAAAAAAA' }, sk: { S: `JOB#${time}#job_AAAAAAAAAAAAAAAA` }, benchmarkValidation: { BOOL: true },
+    benchmark: { M: { runId: { S: 'validation' }, caseId: { S: 'vAAAAAAAAAAAAAAAA' }, arm: { S: 'reference' } } }, detail: { M: { validation } } };
+  const finished = { ...record, dynamodb: { ...record.dynamodb, NewImage: image } };
+
+  it('are never Job Finished events, and are their own', async () => {
+    expect(await enrichFinishedJobs([finished], 'test', async () => true)).toEqual([]);
+    expect(jobFinishedDetail(image, 'test')).toBeUndefined();
+    expect(await enrichValidatedCases([finished, record], 'test', async () => true)).toEqual([{
+      schemaVersion: 1, stack: 'test', tenantId: '42', validationId: 'val_AAAAAAAAAAAAAAAA', jobId: 'job_AAAAAAAAAAAAAAAA',
+      repository: 'example/repo', issue: 17, createdAt: time, finishedAt: time, outcome: 'succeeded',
+      result: { status: 'valid', base: { status: 'failed' }, reference: { status: 'passed', passed: 4, failed: 0, total: 4 } },
+    }]);
+  });
+
+  it('carry no result when the job reported none, and follow the opt-in and the first finish only', async () => {
+    const bare = { ...finished, dynamodb: { ...finished.dynamodb, NewImage: { ...image, outcome: { S: 'runner_error' }, detail: { M: {} } } } };
+    const [event] = await enrichValidatedCases([bare], 'test', async () => true);
+    expect(event).toMatchObject({ outcome: 'runner_error' });
+    expect(event).not.toHaveProperty('result');
+    expect(await enrichValidatedCases([finished], 'test', async () => false)).toEqual([]);
+    expect(await enrichValidatedCases([{ ...finished, dynamodb: { NewImage: image, OldImage: image } }], 'test', async () => true)).toEqual([]);
+  });
+
+  it('are published under their own detail type', async () => {
+    const put = vi.fn(async () => ({ FailedEntryCount: 0 }));
+    expect(await publishFinishedJobs([{ validationId: 'val_x' }], put, VALIDATED_DETAIL_TYPE)).toBe(1);
+    expect(put).toHaveBeenCalledWith([{ Source: EVENT_SOURCE, DetailType: 'Benchmark Case Validated', Detail: '{"validationId":"val_x"}' }]);
+  });
+});
 
 describe('finished job enrichment', () => {
   it.each(['succeeded', 'superseded', 'launch_failed', 'microvm_gone', 'admin_released'])('emits a stored finish with outcome %s independently of who wrote it', async (outcome) => {

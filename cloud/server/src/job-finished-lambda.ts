@@ -1,7 +1,8 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { EventBridgeClient, PutEventsCommand } from '@aws-sdk/client-eventbridge';
 import { DynamoDBDocumentClient, GetCommand } from '@aws-sdk/lib-dynamodb';
-import { EVENT_DETAIL_TYPE, EVENT_SOURCE, PUT_BATCH, jobFinishedDetail, type Attribute } from './jobs/job-finished-event.js';
+import { EVENT_DETAIL_TYPE, EVENT_SOURCE, PUT_BATCH, caseValidatedDetail, jobFinishedDetail, type Attribute } from './jobs/job-finished-event.js';
+import { VALIDATED_DETAIL_TYPE } from './benchmarks/validation.js';
 
 export { EVENT_DETAIL_TYPE, EVENT_SOURCE };
 
@@ -25,7 +26,22 @@ export async function enrichFinishedJobs(records: StreamRecord[], stack: string,
   return results;
 }
 
-type Detail = Awaited<ReturnType<typeof enrichFinishedJobs>>[number];
+/**
+ * The `Benchmark Case Validated` events (#236) of a batch: validations that just finished, under
+ * the same opt-in as Job Finished (a validation is never a Job Finished event).
+ */
+export async function enrichValidatedCases(records: StreamRecord[], stack: string, optedIn: (tenantId: string) => Promise<boolean>) {
+  const results = [];
+  for (const record of records) {
+    const row = record.dynamodb?.NewImage;
+    const previousStatus = record.dynamodb?.OldImage?.status?.S;
+    if (record.eventName !== 'MODIFY' || !row || !previousStatus || previousStatus === 'finished') continue;
+    const detail = caseValidatedDetail(row, stack);
+    if (detail && (await optedIn(detail.tenantId))) results.push(detail);
+  }
+  return results;
+}
+
 type Put = (entries: { Source: string; DetailType: string; Detail: string }[]) => Promise<{ FailedEntryCount?: number }>;
 
 /**
@@ -34,15 +50,15 @@ type Put = (entries: { Source: string; DetailType: string; Detail: string }[]) =
  * deduplicate on stack, tenantId and jobId, so an event delivered twice is harmless, and one
  * never delivered is not.
  */
-export async function publishFinishedJobs(details: Detail[], put: Put): Promise<number> {
+export async function publishFinishedJobs(details: object[], put: Put, detailType: string = EVENT_DETAIL_TYPE): Promise<number> {
   for (let i = 0; i < details.length; i += PUT_BATCH) {
     const entries = details.slice(i, i + PUT_BATCH).map((detail) => ({
       Source: EVENT_SOURCE,
-      DetailType: EVENT_DETAIL_TYPE,
+      DetailType: detailType,
       Detail: JSON.stringify(detail),
     }));
     const { FailedEntryCount } = await put(entries);
-    if (FailedEntryCount) throw new Error(`PutEvents rejected ${FailedEntryCount} of ${entries.length} Job Finished event(s)`);
+    if (FailedEntryCount) throw new Error(`PutEvents rejected ${FailedEntryCount} of ${entries.length} ${detailType} event(s)`);
   }
   return details.length;
 }
@@ -62,7 +78,9 @@ const optedIn = async (tenantId: string) => {
 
 /** The table stream's trigger (template.yaml JobFinishedPublisherFunction): no EventBusName is the default bus. */
 export const handler = async (event: { Records?: StreamRecord[] }) => {
+  const put: Put = (Entries) => events.send(new PutEventsCommand({ Entries }));
   const details = await enrichFinishedJobs(event.Records ?? [], process.env.STACK_NAME!, optedIn);
-  const published = await publishFinishedJobs(details, (Entries) => events.send(new PutEventsCommand({ Entries })));
+  const validated = await enrichValidatedCases(event.Records ?? [], process.env.STACK_NAME!, optedIn);
+  const published = await publishFinishedJobs(details, put) + await publishFinishedJobs(validated, put, VALIDATED_DETAIL_TYPE);
   return { published };
 };

@@ -33,6 +33,7 @@ import { awsJobStopper } from './jobs/stop-aws.js';
 import { BENCHMARK_LABEL } from './benchmarks/config.js';
 import { createBenchmarkCatalog } from './benchmarks/catalog.js';
 import { createBenchmarkDispatch } from './benchmarks/dispatch.js';
+import { createBenchmarkValidation } from './benchmarks/validation.js';
 
 /**
  * The GitHub webhook's Lambda entry point (dist/webhook.mjs): POST /api/webhooks/github, a route
@@ -357,6 +358,45 @@ const benchmarkCatalog = benchmarkEnabled ? createBenchmarkCatalog({
     };
   })(),
 }) : undefined;
+/**
+ * Benchmark case validations (#236): the hidden tests run on a base and a reference commit, no
+ * agent. GitHub is read as the catalog reads it; the job is launched as a dispatch is.
+ */
+const benchmarkValidation = benchmarkEnabled && launch ? createBenchmarkValidation({
+  installationId: benchmarkInstallationId,
+  repositoryId: benchmarkRepositoryId,
+  store,
+  launch,
+  async readConfig(installationId, version) {
+    try {
+      const result = await s3.send(new GetObjectCommand({ Bucket: env.TENANT_BUCKET, Key: `${configPrefix(installationId, version)}config.yaml` }));
+      return (await result.Body?.transformToString('utf8')) ?? null;
+    } catch (error) {
+      if ((error as Error)?.name === 'NoSuchKey') return null;
+      throw error;
+    }
+  },
+  github: (() => {
+    let cached: { token: string; expiresAt: number } | undefined;
+    const token = async () => {
+      if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
+      const settings = await loadSettings();
+      if (!settings) throw new Error('GitHub App settings are not configured');
+      cached = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), benchmarkInstallationId,
+        { repositoryIds: [benchmarkRepositoryId], permissions: { metadata: 'read', contents: 'read' } });
+      return cached.token;
+    };
+    return {
+      async repositoryIsPrivate(repository: string) {
+        const repo = await github.repositoryVisibility!(await token(), repository);
+        return repo.id === benchmarkRepositoryId && repo.visibility === 'private';
+      },
+      async commitSha(repository: string, ref: string) {
+        return github.commitSha!(await token(), repository, ref);
+      },
+    };
+  })(),
+}) : undefined;
 const handleWebhook = createWebhookHandler({
   store,
   github,
@@ -574,6 +614,25 @@ export async function handler(
     let request: unknown;
     try { request = JSON.parse(body); } catch { return reply(400, { disposition: 'invalid_benchmark' }); }
     const result = await dispatchBenchmark(request);
+    return reply(result.status, result);
+  }
+  if (event.resource === '/api/benchmark/validations' && event.httpMethod === 'POST') {
+    const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+    if (!benchmarkValidation) return reply(404, { disposition: 'benchmark_unavailable' });
+    const identity = event.requestContext?.identity;
+    if (!identity?.userArn || identity.accountId !== env.BENCHMARK_ACCOUNT_ID) return reply(403, { disposition: 'forbidden' });
+    if (Buffer.byteLength(body) > 8192) return reply(400, { disposition: 'invalid_validation' });
+    let request: unknown;
+    try { request = JSON.parse(body); } catch { return reply(400, { disposition: 'invalid_validation' }); }
+    const result = await benchmarkValidation.request(request);
+    return reply(result.status, result);
+  }
+  if (event.resource === '/api/benchmark/validations/{validationId}' && event.httpMethod === 'GET') {
+    const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
+    if (!benchmarkValidation) return reply(404, { disposition: 'benchmark_unavailable' });
+    const identity = event.requestContext?.identity;
+    if (!identity?.userArn || identity.accountId !== env.BENCHMARK_ACCOUNT_ID) return reply(403, { disposition: 'forbidden' });
+    const result = await benchmarkValidation.view(String(event.pathParameters?.validationId ?? ''));
     return reply(result.status, result);
   }
   const res = await handleWebhook({ body, headers: event.headers ?? {} });

@@ -14,6 +14,7 @@ import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 // Not from publish.ts, which pulls in the CLI's validator.
 import { configPrefix } from '../tenants/paths.js';
 import { hiddenTestsResultOf, type HiddenTestsSpec } from '../benchmarks/hidden-tests.js';
+import { validationResultOf, type ValidationTarget } from '../benchmarks/validation.js';
 // Not the whole telemetry service: only the secret's name.
 import { linkDestinationFor, linkDestinationOf, sentToMatches, telemetrySecretName, TELEMETRY_KEY_NAME } from '../tenants/telemetry-service.js';
 
@@ -216,7 +217,7 @@ export interface BrokerDeps {
 }
 
 export type BrokerResponse =
-  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; benchmark?: Job['benchmark']; hiddenTests?: HiddenTestsSpec & { repository: string } }; credentials: ScopedCredentials }
+  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; benchmark?: Job['benchmark']; hiddenTests?: HiddenTestsSpec & { repository: string }; validation?: ValidationTarget }; credentials: ScopedCredentials }
   | { ok: true; tokenFile: Record<string, unknown> }
   | { ok: true; finished: true }
   | { ok: true; terminated: true }
@@ -463,7 +464,7 @@ export function createBroker(deps: BrokerDeps) {
         policy: JSON.stringify(jobSessionPolicy(job, deps.policy, { telemetry: Boolean(telemetry), agentKeySecrets })),
         durationSeconds: SESSION_SECONDS,
       });
-            return { ok: true, descriptor: { ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets, ...(job.benchmark ? { benchmark: job.benchmark } : {}), ...(job.benchmark && job.benchmarkHiddenTests ? { hiddenTests: { ...job.benchmarkHiddenTests, repository: job.repository } } : {}), ...(telemetry ? { telemetry } : {}) }, credentials };
+            return { ok: true, descriptor: { ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets, ...(job.benchmark ? { benchmark: job.benchmark } : {}), ...(job.benchmark && job.benchmarkHiddenTests ? { hiddenTests: { ...job.benchmarkHiddenTests, repository: job.repository } } : {}), ...(job.benchmark && job.benchmarkHiddenTests && job.benchmarkValidation ? { validation: job.benchmarkValidation } : {}), ...(telemetry ? { telemetry } : {}) }, credentials };
     }
 
     // github-token: a token for this job's repository only, as the CLI reads it (token-file-auth.ts).
@@ -523,7 +524,7 @@ function telemetrySnapshotNow(t: TelemetrySettings | null, installationId: numbe
   return { descriptor, ...(links ? { links } : {}) };
 }
 
-export function finishDetail(job: Pick<Job, 'repository' | 'benchmarkHiddenTests'>, raw: unknown): JobFinishDetail | undefined {
+export function finishDetail(job: Pick<Job, 'repository' | 'benchmarkHiddenTests' | 'benchmarkValidation'>, raw: unknown): JobFinishDetail | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
   const d = raw as Record<string, unknown>;
   const out: JobFinishDetail = {};
@@ -562,6 +563,9 @@ export function finishDetail(job: Pick<Job, 'repository' | 'benchmarkHiddenTests
     if (expected !== undefined) hiddenTests.expectedTotal = expected;
     out.hiddenTests = hiddenTests;
   }
+  // A case validation (#236): the status is worked out here from the two runs, never taken from the runner.
+  const validation = job.benchmarkValidation ? validationResultOf(d.validation, job.benchmarkHiddenTests?.expectedTotal) : undefined;
+  if (validation) out.validation = validation;
   if (Array.isArray(d.adapters) && d.adapters.length <= 16) out.adapters = [...new Set(d.adapters.filter((a): a is string => typeof a === 'string' && Object.hasOwn(SUPPORTED_AGENT_KEY_ENV, a)))].sort();
   return Object.keys(out).length ? out : undefined;
 }

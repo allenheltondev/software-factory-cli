@@ -19,6 +19,42 @@ A tool that builds benchmarks can first ask what there is to build from:
 `issuesTruncated` and `hiddenRefsTruncated` say whether either list was cut short. Reading it
 starts nothing. It uses a token scoped to the benchmark repository that can only read.
 
+## Validating a case
+
+Before agents are spent on a case, check its hidden tests: `POST <ApiUrl>/api/benchmark/validations`,
+signed the same way (`execute-api:Invoke` on `<api-id>/<stage>/POST/api/benchmark/validations` and
+`<api-id>/<stage>/GET/api/benchmark/validations/*`).
+
+```json
+{
+  "repository": "example/sandbox",
+  "issue": 17,
+  "workflow": "build",
+  "actor": "octocat",
+  "hiddenTests": { "ref": "refs/updraft/hidden/issue-17", "sha": "<the commit the ref is at>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden", "expectedTotal": 8 },
+  "base": "main",
+  "reference": "solution/issue-17"
+}
+```
+
+`base` is what an arm starts from and `reference` a known-good solution: a branch, a tag or a
+commit, each resolved to its commit when you ask. `expectedTotal` is required. No agent runs.
+The job runs the hidden tests in the same sandbox and with the same rules as grading, twice:
+- at `base`, where they must fail;
+- at `reference`, where they must pass with exactly `expectedTotal` tests.
+
+It answers `202` with a `validationId`. Asking again with the same tests and commits answers the
+same validation (`200`). Read it with `GET <ApiUrl>/api/benchmark/validations/<validationId>`:
+`state` is `pending`, then `finished` with a `result`:
+- `status`: `valid`, `passes_on_base`, `fails_on_reference`, `count_mismatch` (a clean pass of
+  another number of tests), or `error` (it could not run, with a `reason` when the job reported nothing);
+- `base` and `reference`: each run's status and counts.
+
+With Job Finished events turned on, a finished validation is also published as a
+`Benchmark Case Validated` event with the same `validationId` and `result`. A validation is never
+a Job Finished event. Refusals: `400 invalid_validation`, `404 benchmark_workflow_not_found`,
+`404 commit_not_found`, `400 base_is_reference`, `409 hidden_tests_need_private_repo`.
+
 1. Onboard a dedicated benchmark GitHub App installation and publish the sandbox
    repository's workflow with an explicit ID, an `issue.labeled` trigger on
    `updraft:benchmark`, and the allowed GitHub actors. Give each candidate builder
