@@ -171,6 +171,25 @@ describe('quality signals', () => {
       expect(published({ hiddenTests })?.quality).toEqual({ hiddenTests });
     });
 
+    it('carries cached input tokens, per step and for the job, and none on a job that did not count them', () => {
+      const traceId = 'a'.repeat(32);
+      const totals = { runs: 1, inputTokens: 4000, outputTokens: 680, cachedInputTokens: 1600, toolCalls: 1, toolErrors: 0, thrashing: false, durationMs: 9 };
+      const event = published({
+        telemetry: { traceId, spans: 1, exported: 1, failed: 0, totals },
+        steps: [{ kind: 'implement', outcome: 'succeeded', usage: { inputTokens: 4000, cachedInputTokens: 1600 } }],
+      });
+      expect(event?.telemetry).toMatchObject({ inputTokens: 4000, cachedInputTokens: 1600 });
+      expect(event?.steps?.[0]?.usage).toEqual({ inputTokens: 4000, cachedInputTokens: 1600 });
+      const { cachedInputTokens: _, ...older } = totals;
+      expect(published({ telemetry: { traceId, spans: 1, exported: 1, failed: 0, totals: older } })?.telemetry).not.toHaveProperty('cachedInputTokens');
+    });
+
+    it("carries the issue's assessed difficulty tier on a benchmark job's fixed routing", () => {
+      const routing = { source: 'fixed', pool: 'benchmark', assessedTier: 'complex', assessedBy: 'heuristic', risk: 'medium' };
+      expect(published({ routing })?.routing).toEqual(routing);
+      expect(published({ routing: { ...routing, assessedTier: 'impossible', assessedBy: 'guess' } })?.routing).toEqual({ source: 'fixed', pool: 'benchmark', risk: 'medium' });
+    });
+
     it('carries #226\'s parts alone, with no hiddenTests key', () => {
       const quality = published({ quality: { acceptance, findings, tests, checks } })?.quality;
       expect(quality).toEqual({ acceptance, findings, tests, checks });

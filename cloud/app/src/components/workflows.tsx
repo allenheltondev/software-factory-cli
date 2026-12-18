@@ -273,10 +273,14 @@ export function reasonLabel(code: string): string | undefined {
   return words ? named(words.charAt(0).toUpperCase() + words.slice(1)) + suffix : undefined;
 }
 
-/** The route a job ran on: its tier (and the tier first chosen, after an escalation), pool and why. */
+/**
+ * The route a job ran on: its tier (and the tier first chosen, after an escalation), pool and why.
+ * A job its tier did not route (a fixed pool, a benchmark arm) shows the difficulty it was assessed at.
+ */
 export function routingLabel(r: NonNullable<WorkflowEvent['routing']>): string {
   const parts = [
     r.tier ? `Tier ${r.tier}${r.requestedTier && r.requestedTier !== r.tier ? ` (first chosen: ${r.requestedTier})` : ''}` : '',
+    !r.tier && r.assessedTier ? `Difficulty ${r.assessedTier}` : '',
     r.pool ? `pool ${r.pool}` : '',
     r.reason ? `routing reason: ${r.reason.replace(/-/g, ' ')}` : '',
   ].filter(Boolean);

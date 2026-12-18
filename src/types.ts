@@ -35,6 +35,16 @@ export interface RoutingDecision {
   triage?: TriageNote;
 }
 
+/** An issue's difficulty at enqueue (EventEnvelope.difficulty, src/tier-routing.ts assessDifficulty). */
+export interface Difficulty {
+  tier: 'routine' | 'standard' | 'complex' | 'high-risk';
+  /** What decided it: a tier override label, the local classifier, or a CLI triage answer. */
+  by: 'label' | 'heuristic' | 'triage';
+  risk?: 'low' | 'medium' | 'high';
+  /** The classifier's (or triage's) confidence; absent for a label. */
+  confidence?: number;
+}
+
 /** What CLI triage contributed to a routing decision, kept on the job for status and logs. */
 export interface TriageNote {
   /** cli: a triage run just answered; cache: an earlier answer was reused; fallback: no usable answer, local routing stands. */
@@ -72,6 +82,11 @@ export interface EventEnvelope {
   createdAt: string;
   /** Routing decision for issue jobs when tier routing is on. */
   routing?: RoutingDecision;
+  /**
+   * How hard and risky the issue was judged to be when it was enqueued: the tier routing would
+   * give it. Set on every issue job, tier routing on or off (an assessment, not a routing choice).
+   */
+  difficulty?: Difficulty;
   /** Present exactly when `type` is pull_request.changes_requested. */
   revision?: RevisionRequest;
   /** Present exactly when `type` is pull_request.review. */

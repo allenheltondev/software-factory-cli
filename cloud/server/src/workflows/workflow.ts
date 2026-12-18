@@ -136,7 +136,7 @@ export interface WorkflowControl {
 }
 
 /** The route a job ran on, as the runner reported it (jobs/lifecycle.ts routingOf): fixed codes only. */
-export type WorkflowRouting = Pick<JobRouting, 'source' | 'pool' | 'tier' | 'requestedTier' | 'reason' | 'hops'>;
+export type WorkflowRouting = Pick<JobRouting, 'source' | 'pool' | 'tier' | 'requestedTier' | 'reason' | 'hops' | 'assessedTier'>;
 
 /** One entry of a workflow's timeline. `id` is immutable and unique: recording an event twice changes nothing. */
 export interface WorkflowEvent {
@@ -488,6 +488,7 @@ function routingSummary(r: JobRouting | undefined): WorkflowRouting | null {
     ...(r.tier ? { tier: r.tier } : {}),
     ...(r.requestedTier ? { requestedTier: r.requestedTier } : {}),
     ...(r.reason ? { reason: r.reason } : {}),
+    ...(r.assessedTier ? { assessedTier: r.assessedTier } : {}),
   };
 }
 

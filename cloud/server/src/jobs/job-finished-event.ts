@@ -72,7 +72,9 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
     steps,
     routing: routingOf(value(detail.routing)),
     telemetry: telemetry && {
-      inputTokens: telemetry.inputTokens, outputTokens: telemetry.outputTokens, costUsd: telemetry.costUsd,
+      inputTokens: telemetry.inputTokens, outputTokens: telemetry.outputTokens,
+      ...(telemetry.cachedInputTokens !== undefined ? { cachedInputTokens: telemetry.cachedInputTokens } : {}),
+      costUsd: telemetry.costUsd,
       toolCalls: telemetry.toolCalls, toolErrors: telemetry.toolErrors, durationMs: telemetry.durationMs,
     },
     retriedAs: row.retriedAs?.S ?? null,

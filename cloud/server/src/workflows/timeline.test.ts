@@ -132,14 +132,14 @@ describe('routing and roles on the timeline', () => {
     const s = setup();
     await s.recorder.started(job());
     await s.recorder.finished(job(), 'succeeded', {
-      routing: { source: 'tier', pool: 'big', tier: 'complex', requestedTier: 'standard', reason: 'confident', confidence: 0.9 },
+      routing: { source: 'tier', pool: 'big', tier: 'complex', requestedTier: 'standard', reason: 'confident', confidence: 0.9, assessedTier: 'standard', assessedBy: 'heuristic' },
       steps: [
         { kind: 'implement', agent: 'coder', adapter: 'claude', model: 'claude-opus-4', effort: 'high', outcome: 'succeeded', runId: 'run_1' },
         { kind: 'review', agent: 'reviewer', adapter: 'codex', outcome: 'succeeded' },
       ],
     });
     const finished = (await s.events()).at(-1)!;
-    expect(finished.routing).toEqual({ source: 'tier', pool: 'big', tier: 'complex', requestedTier: 'standard', reason: 'confident' });
+    expect(finished.routing).toEqual({ source: 'tier', pool: 'big', tier: 'complex', requestedTier: 'standard', reason: 'confident', assessedTier: 'standard' });
     expect(finished.steps).toEqual([
       { kind: 'implement', agent: 'coder', adapter: 'claude', model: 'claude-opus-4', effort: 'high', outcome: 'succeeded' },
       { kind: 'review', agent: 'reviewer', adapter: 'codex', outcome: 'succeeded' },

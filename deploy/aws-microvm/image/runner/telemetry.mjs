@@ -646,7 +646,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
   const tools = new Map();
   /** Codex: the open turn's chat span. */
   let turn = null;
-  const summary = { runId: null, kind: null, agent: null, adapter: null, chats: 0, tools: 0, toolErrors: 0, inputTokens: 0, outputTokens: 0, outcome: null, costUsd: null, review: null, change: null };
+  const summary = { runId: null, kind: null, agent: null, adapter: null, chats: 0, tools: 0, toolErrors: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, outcome: null, costUsd: null, review: null, change: null };
   let responseModel;
   let hasTokenUsage = false;
   let vibeUsage;
@@ -847,6 +847,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     summary.chats += 1;
     summary.inputTokens += input;
     summary.outputTokens += output;
+    summary.cachedInputTokens += cacheRead;
     Object.assign(c.span.attributes, behavior.chat({ start: c.span.start, end: c.end ?? at, input, cached: cacheRead, main: !ctx.sub }));
     finish(c.span, c.end ?? at);
   }
@@ -1090,6 +1091,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     summary.chats += 1;
     summary.inputTokens += input;
     summary.outputTokens += output;
+    summary.cachedInputTokens += cached;
     if (usage) Object.assign(t.span.attributes, behavior.chat({ start: t.span.start, end: at, input, cached, main: true }));
     finish(t.span, at);
   }
@@ -1330,6 +1332,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         };
         summary.inputTokens = input ?? 0;
         summary.outputTokens = output ?? 0;
+        summary.cachedInputTokens = count(data.cacheReadTokens) ?? 0;
         summary.costUsd = cost ?? null;
         hasTokenUsage ||= input !== undefined || output !== undefined;
       }
@@ -1568,6 +1571,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         summary.usage = {
           inputTokens: hasTokenUsage ? (vibeUsage ? vibeUsage['gen_ai.usage.input_tokens'] : summary.inputTokens) : undefined,
           outputTokens: hasTokenUsage ? (vibeUsage ? vibeUsage['gen_ai.usage.output_tokens'] : summary.outputTokens) : undefined,
+          // Input tokens served from the provider's prompt cache: part of inputTokens, not added to it.
+          cachedInputTokens: hasTokenUsage ? (vibeUsage ? vibeUsage['gen_ai.usage.cache_read.input_tokens'] : summary.cachedInputTokens) : undefined,
           costUsd: summary.costUsd ?? undefined,
           toolCalls: summary.tools,
           toolErrors: summary.toolErrors,
@@ -1944,6 +1949,7 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
         runs: runSummaries.length,
         inputTokens: runSummaries.reduce((n, r) => n + (r.inputTokens ?? 0), 0),
         outputTokens: runSummaries.reduce((n, r) => n + (r.outputTokens ?? 0), 0),
+        cachedInputTokens: runSummaries.reduce((n, r) => n + (r.cachedInputTokens ?? 0), 0),
         ...(costs.length ? { costUsd: Math.round(costs.reduce((n, r) => n + r.costUsd, 0) * 10_000) / 10_000 } : {}),
         toolCalls: runSummaries.reduce((n, r) => n + (r.tools ?? 0), 0),
         toolErrors: runSummaries.reduce((n, r) => n + (r.toolErrors ?? 0), 0),

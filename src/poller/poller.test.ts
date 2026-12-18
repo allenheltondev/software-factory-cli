@@ -599,6 +599,8 @@ describe('pollOnce: dispatch and routing', () => {
       label: READY,
       labelsAtEnqueue: ['art', READY],
       createdAt: ev.createdAt,
+      // Assessed with tier routing off too: no signals in the issue, so standard.
+      difficulty: { tier: 'standard', by: 'heuristic', risk: 'low', confidence: 0.5 },
     });
   });
 

@@ -955,4 +955,28 @@ describe('finishDetail (#71)', () => {
     expect(detail.steps.map((s) => [s.kind, s.agent])).toEqual([['implement', 'claude'], ['review', 'codex'], ['revision', 'claude'], ['review', 'codex']]);
     expect(detail.steps[0]).toMatchObject({ outcome: 'succeeded', verificationPassed: true, publication: 'published' });
   });
+
+  it("gives each step its own job's outcome, not the event's worst", async () => {
+    const { finishDetail } = await import('../image/runner/job.mjs');
+    // The implement job succeeded and its reviewer run failed: the event is "failed".
+    const summary = {
+      event: { name: 'issues' }, jobId: 'job_1', agent: 'builder', outcome: 'failed', jobOutcome: 'succeeded', runOutcome: 'succeeded',
+      followOnJobs: [{ kind: 'review', agent: 'judge', outcome: 'failed', jobOutcome: 'failed' }],
+    };
+    const detail = finishDetail({ updraftOutcome: 'failed', summary, logs: [] });
+    expect(detail.steps.map((s) => [s.kind, s.outcome])).toEqual([['implement', 'succeeded'], ['review', 'failed']]);
+    // A summary from before jobOutcome keeps the old reading.
+    const older = { ...summary };
+    delete older.jobOutcome;
+    expect(finishDetail({ updraftOutcome: 'failed', summary: older, logs: [] }).steps[0].outcome).toBe('failed');
+  });
+
+  it("keeps a benchmark job's assessed difficulty while its routing stays fixed", async () => {
+    const { finishDetail } = await import('../image/runner/job.mjs');
+    const routing = { source: 'pool', pool: 'mid', risk: 'medium', confidence: 0.75, assessedTier: 'complex', assessedBy: 'heuristic' };
+    expect(finishDetail({ benchmark: { runId: 'r', caseId: 'c', arm: 'a' }, summary: { routing }, logs: [] }).routing)
+      .toEqual({ source: 'fixed', pool: 'benchmark', assessedTier: 'complex', assessedBy: 'heuristic', risk: 'medium' });
+    expect(finishDetail({ benchmark: { runId: 'r', caseId: 'c', arm: 'a' }, summary: {}, logs: [] }).routing).toEqual({ source: 'fixed', pool: 'benchmark' });
+    expect(finishDetail({ summary: { routing }, logs: [] }).routing).toEqual(routing);
+  });
 });

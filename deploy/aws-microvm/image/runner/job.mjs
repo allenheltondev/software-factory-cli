@@ -772,7 +772,16 @@ export function finishDetail(result) {
   if (verdicts.length) detail.verificationPassed = !verdicts.includes(false);
   if (typeof result.summary?.prUrl === 'string') detail.prUrl = result.summary.prUrl;
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
-  if (result.benchmark) detail.routing = { source: 'fixed', pool: 'benchmark' };
+  if (result.benchmark) {
+    // The arm's agent is fixed, but the issue's assessed difficulty is kept: results by tier.
+    const r = result.summary?.routing;
+    detail.routing = {
+      source: 'fixed',
+      pool: 'benchmark',
+      ...(r?.assessedTier ? { assessedTier: r.assessedTier, assessedBy: r.assessedBy } : {}),
+      ...(r?.assessedTier && r.risk ? { risk: r.risk } : {}),
+    };
+  }
   else if (result.summary?.routing) detail.routing = result.summary.routing;
   if (result.hiddenTests) detail.hiddenTests = result.hiddenTests;
   const logs = (result.logs ?? []).map((key) => String(key).split('/').pop());
@@ -817,7 +826,8 @@ export function finishDetail(result) {
       return {
         kind,
         agent: j.agent ?? undefined,
-        outcome: j.outcome ?? j.runOutcome ?? j.status ?? undefined,
+        // The job's own outcome: the summary's top-level `outcome` is the whole event's (its worst job).
+        outcome: j.jobOutcome ?? j.outcome ?? j.runOutcome ?? j.status ?? undefined,
         verificationPassed: typeof j.verification?.passed === 'boolean' ? j.verification.passed : undefined,
         publication: j.publication ?? undefined,
         ...(run ? { runId: run.runId, adapter: run.adapter, model: run.model, modelSource: run.modelSource, effort: run.effort, usage: run.usage } : {}),

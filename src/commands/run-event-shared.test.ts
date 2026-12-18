@@ -1026,7 +1026,9 @@ describe('updraft run-event: review findings', { timeout: 180_000 }, () => {
     expect(r.summary).toMatchObject({ status: 'succeeded', publication: 'published', prNumber: PR, outcome: 'failed', exitCode: 1 });
     expect(r.code).toBe(1);
     expect(r.summary.followOnJobs).toHaveLength(1);
-    expect(r.summary.followOnJobs![0]).toMatchObject({ status: 'failed', agent: 'codex', kind: 'review', outcome: 'failed' });
+    expect(r.summary.followOnJobs![0]).toMatchObject({ status: 'failed', agent: 'codex', kind: 'review', outcome: 'failed', jobOutcome: 'failed' });
+    // Each job's own outcome, beside the event's worst: the implement job succeeded.
+    expect(r.summary.jobOutcome).toBe('succeeded');
     expect(r.summary.message).toContain('failed');
   });
 

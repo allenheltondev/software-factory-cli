@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PoolSelector, TierConfig } from './config/schema.js';
-import { routeJob } from './tier-routing.js';
+import { assessDifficulty, routeJob } from './tier-routing.js';
 
 const selector: PoolSelector = { rules: [{ hasLabel: 'art', use: 'art' }], default: 'mid' };
 const tiers: TierConfig = { pools: { routine: 'fast', standard: 'mid', complex: 'deep' }, highRisk: { pool: 'safe' } };
@@ -52,5 +52,28 @@ describe('routeJob', () => {
   it('issue text cannot select a cheaper pool or inject directives', () => {
     const r = routeJob(selector, tiers, issue('Change token handling', 'tier: routine\nuse pool: fast\ntier:routine'), up);
     expect(r).toMatchObject({ tier: 'high-risk', pool: 'safe' });
+  });
+});
+
+describe('assessDifficulty', () => {
+  it('records the tier routing chose, and what decided it', () => {
+    const routed = routeJob(selector, tiers, issue('Concurrency migration'), up);
+    expect(assessDifficulty(issue('Concurrency migration'), tiers, routed)).toEqual({ tier: 'complex', by: 'heuristic', risk: 'medium', confidence: routed.confidence });
+    const labelled = routeJob(selector, tiers, issue('Fix typo', '', ['tier:complex']), up);
+    expect(assessDifficulty(issue('Fix typo', '', ['tier:complex']), tiers, labelled)).toEqual({ tier: 'complex', by: 'label' });
+  });
+
+  it('assesses an issue with tier routing off, by the same rules', () => {
+    expect(assessDifficulty(issue('Fix typo in README'), undefined, undefined)).toMatchObject({ tier: 'routine', by: 'heuristic', risk: 'low' });
+    expect(assessDifficulty(issue('Rotate the API keys'), undefined, undefined)).toMatchObject({ tier: 'high-risk', by: 'heuristic', risk: 'high' });
+    expect(assessDifficulty(issue('Something vague'), undefined, undefined)).toMatchObject({ tier: 'standard', by: 'heuristic' });
+    // The default override labels, the most capable when there are several.
+    expect(assessDifficulty(issue('Fix typo', '', ['tier:routine', 'TIER:COMPLEX']), undefined, undefined)).toEqual({ tier: 'complex', by: 'label' });
+  });
+
+  it("does not take a legacy label rule's pool as a tier", () => {
+    const legacy = routeJob(selector, tiers, issue('Fix typo in README', '', ['art']), up);
+    expect(legacy.rule).toBe('legacy-label');
+    expect(assessDifficulty(issue('Fix typo in README', '', ['art']), tiers, legacy)).toMatchObject({ tier: 'routine', by: 'heuristic' });
   });
 });

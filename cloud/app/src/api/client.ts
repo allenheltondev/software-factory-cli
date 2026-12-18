@@ -421,7 +421,7 @@ export interface WorkflowEvent {
   prUrl?: string;
   steps?: { kind: string; agent?: string; adapter?: string; model?: string; effort?: string; modelSource?: 'configured' | 'response'; verificationPassed?: boolean; publication?: string; outcome?: string; usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; durationMs?: number } }[];
   /** The route the job ran on, once reported: the tier, the tier first chosen, and why (fixed codes). */
-  routing?: { source: string; pool?: string; tier?: string; requestedTier?: string; reason?: string; hops?: number };
+  routing?: { source: string; pool?: string; tier?: string; requestedTier?: string; reason?: string; hops?: number; assessedTier?: string };
   verificationPassed?: boolean;
   publication?: string;
   reason?: string;
