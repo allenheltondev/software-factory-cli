@@ -21,6 +21,16 @@ describe('agentProfile', () => {
     expect(codex.effort.value).toBe('low');
   });
 
+  it('vibe: effort is the thinking level, as a setting or read from args', () => {
+    const set = agentProfile('vibe', { model: 'mistral-5-flash', effort: 'max' });
+    expect(set).toMatchObject({ effort: { value: 'max', source: 'model/effort setting' }, problems: [] });
+    expect(describeProfile('flash-max', 'vibe', set)).toContain('; effort "max" (model/effort setting);');
+    expect(effectiveArgs('vibe', { model: 'mistral-5-flash', effort: 'max' })).toEqual(['--model', 'mistral-5-flash', '--thinking', 'max']);
+    expect(agentProfile('vibe', { args: ['--thinking=low'] })).toMatchObject({ effort: { value: 'low', source: 'args' }, problems: [] });
+    expect(agentProfile('vibe', { model: 'mistral-5-flash' }).effort).toEqual({ value: null, source: 'cli default' });
+    expect(agentProfile('vibe', { effort: 'low', args: ['--thinking', 'low'] }).problems[0]).toMatch(/both.*--thinking/);
+  });
+
   it('reports the CLI default when nothing is set', () => {
     const p = agentProfile('kiro', {});
     expect(p.model).toEqual({ value: null, source: 'cli default' });

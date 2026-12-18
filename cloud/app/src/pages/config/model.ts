@@ -119,3 +119,13 @@ export function withoutUnreviewedCi(config: ConsoleConfig): ConsoleConfig {
   }
   return repositories ? { ...config, repositories } : config;
 }
+
+/** The Mistral 5 model IDs, which take only low, high and max (MISTRAL_5_MODELS in server/src/tenants/config.ts, which refuses any other level for them). */
+const MISTRAL_5_MODELS = ['mistral-5-flash', 'mistral-5-0-flash', 'mistral-5-nano', 'mistral-5-0-nano'];
+/** The Reasoning effort field's hint and suggestion list (a datalist of ConfigPage) for an agent. */
+export function effortField(agent: { adapter: AgentAdapter; model?: string }): { hint: string; list: string } {
+  if (agent.adapter !== 'vibe') return { hint: 'For example low, medium or high', list: 'effort-levels' };
+  return MISTRAL_5_MODELS.includes(agent.model ?? '')
+    ? { hint: 'low, high or max. Empty: the API default (high)', list: 'mistral-5-effort-levels' }
+    : { hint: 'low, medium, high, xhigh or max; Mistral 5 models take low, high or max. Empty: the API default', list: 'effort-levels' };
+}

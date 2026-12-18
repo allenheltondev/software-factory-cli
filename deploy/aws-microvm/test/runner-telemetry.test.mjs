@@ -5,11 +5,11 @@ import { describe, expect, it } from 'vitest';
 import * as claude from '../../../test/claude-stream.ts';
 import * as codex from '../../../test/codex-stream.ts';
 import { createRedactor } from '../image/runner/redact.mjs';
-import { qualityOf } from '../image/runner/job.mjs';
+import { finishDetail, qualityOf } from '../image/runner/job.mjs';
 import { MAX_ATTRIBUTE_CHARS, MAX_QUEUED_SPANS, agentSpanIdFor, createAgentTracer, createExporter, otlpRequest, parseHeaderLine, toOtlpSpan } from '../image/runner/telemetry.mjs';
 
 /** The header the worker writes at the top of run.log (src/worker/live.ts). */
-function header({ runId = 'run_1', kind = 'implement', agent = 'claude-opus', adapter = 'claude', model = 'claude-opus-4-1' } = {}) {
+function header({ runId = 'run_1', kind = 'implement', agent = 'claude-opus', adapter = 'claude', model = 'claude-opus-4-1', effort = 'effort "high" (config)' } = {}) {
   return [
     `updraft run ${runId}`,
     'written: 2026-11-21T10:00:00.000Z',
@@ -28,7 +28,7 @@ function header({ runId = 'run_1', kind = 'implement', agent = 'claude-opus', ad
     '',
     'pool: deep',
     `agent: ${agent} (adapter ${adapter})`,
-    `profile: ${agent} (adapter ${adapter}); model "${model}" (config); effort "high" (config); as configured, not necessarily what the CLI resolved`,
+    `profile: ${agent} (adapter ${adapter}); model "${model}" (config); ${effort}; as configured, not necessarily what the CLI resolved`,
     'action: implement-issue (output pull-request, timeout 30 min)',
     '',
     '---- agent output (stdout and stderr) ----',
@@ -985,6 +985,30 @@ describe('agent telemetry: what leaves the microVM', () => {
     await tracer.stop({ outcome: 'succeeded' });
     const input = spans.find((s) => s.name.startsWith('invoke_agent')).attributes['gen_ai.input.messages'];
     expect(JSON.parse(input)[0].parts[0].content.length).toBeLessThanOrEqual(MAX_ATTRIBUTE_CHARS + 64);
+  });
+});
+
+describe('agent telemetry: Vibe', () => {
+  /** One Vibe run from its log to the step of the Job Finished event (finishDetail in job.mjs). */
+  async function vibeStep(effort) {
+    const t = setup();
+    await t.step('run_1', `${header({ agent: 'flash', adapter: 'vibe', model: 'mistral-5-0-flash', effort })}\n`, 0);
+    await t.step('run_1', 'Added the toggle.\n', 4000);
+    await t.step('run_1', ['---- end of agent output ----', 'exit: code 0 after 4s', 'outcome: succeeded', ''].join('\n'), 100);
+    const out = await t.tracer.stop({ outcome: 'succeeded' });
+    const detail = finishDetail({ summary: { event: { name: 'issues' }, jobId: 'job_ev9001', runId: 'run_1', agent: 'flash' }, telemetry: out });
+    expect(detail.steps).toHaveLength(1);
+    return detail.steps[0];
+  }
+
+  it("reports the configured effort on the event's step", async () => {
+    expect(await vibeStep('effort "max" (model/effort setting)')).toMatchObject({ kind: 'implement', agent: 'flash', adapter: 'vibe', model: 'mistral-5-0-flash', modelSource: 'configured', effort: 'max' });
+  });
+
+  it('reports no effort when none is configured', async () => {
+    const step = await vibeStep('effort CLI default (not set by Updraft)');
+    expect(step).toMatchObject({ kind: 'implement', adapter: 'vibe', model: 'mistral-5-0-flash' });
+    expect(step.effort).toBeUndefined();
   });
 });
 

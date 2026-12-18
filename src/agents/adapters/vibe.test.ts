@@ -25,10 +25,17 @@ describe('Vibe adapter', () => {
     expect(() => vibeAdapter.buildInvocation({ ...request, extraArgs: [arg] })).toThrow('Vibe args cannot');
   });
 
-  it('flags conflicting model settings and unsupported effort shorthand', () => {
-    expect(agentProfile('vibe', { model: 'local', args: ['--model=hosted'], effort: 'high' }).problems).toEqual([
+  it('passes the effort as the thinking level, and nothing when it is not set', () => {
+    const extraArgs = effectiveArgs('vibe', { model: 'mistral-5-flash', effort: 'max' });
+    expect(vibeAdapter.buildInvocation({ ...request, extraArgs }).args).toEqual(
+      ['--workdir', 'worktree', '--output', 'text', '--model', 'mistral-5-flash', '--thinking', 'max', '--prompt']);
+    expect(effectiveArgs('vibe', { model: 'mistral-5-flash' })).toEqual(['--model', 'mistral-5-flash']);
+  });
+
+  it('flags conflicting model and effort settings', () => {
+    expect(agentProfile('vibe', { model: 'local', args: ['--model=hosted', '--thinking', 'low'], effort: 'high' }).problems).toEqual([
       'model "local" contradicts args ("hosted"); keep one of them',
-      'set reasoning effort in the Vibe model preset',
+      'effort "high" contradicts args ("low"); keep one of them',
     ]);
   });
 

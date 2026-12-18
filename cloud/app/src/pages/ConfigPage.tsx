@@ -234,6 +234,11 @@ export function ConfigPage({ api = defaultApi }: { api?: ConfigApi }) {
         <option value="medium" />
         <option value="high" />
       </datalist>
+      <datalist id="mistral-5-effort-levels">
+        <option value="low" />
+        <option value="high" />
+        <option value="max" />
+      </datalist>
 
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-col gap-1">

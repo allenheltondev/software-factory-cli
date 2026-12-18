@@ -9,7 +9,7 @@ import { PROVIDERS } from '../AgentKeysPage';
 import { AutoMerge, CiRepair, Suggestions } from './Editor';
 import { Check, FieldError, ParsedText, PromptField } from './fields';
 import { InlineKey, type KeyApi } from './InlineKey';
-import { AGENT_LABEL, DEFAULT_OFFERED, issuesAt, KEY_FOR, newRepository, numberOrUndefined, parseLogins, workflowConflict } from './model';
+import { AGENT_LABEL, DEFAULT_OFFERED, effortField, issuesAt, KEY_FOR, newRepository, numberOrUndefined, parseLogins, workflowConflict } from './model';
 import {
   addLabel,
   allLabels,
@@ -685,7 +685,7 @@ export function SimpleConfig({ config, onChange, view, errors, installationId, k
                   {isManual && (
                     <div className="grid gap-4 sm:grid-cols-2">
                       <Input label="Model" hint={agent.adapter === 'vibe' ? 'Mistral API model ID. Default: mistral-medium-latest' : 'The provider’s model ID; your plan must include it. Empty: the default'} value={agent.model ?? ''} error={issuesAt(errors, `agents.${name}.model`)} onChange={(e) => set({ model: e.target.value || undefined })} />
-                      {agent.adapter !== 'vibe' && <Input label="Reasoning effort" hint="For example low, medium or high" list="effort-levels" value={agent.effort ?? ''} error={issuesAt(errors, `agents.${name}.effort`)} onChange={(e) => set({ effort: e.target.value || undefined })} />}
+                      <Input label="Reasoning effort" {...effortField(agent)} value={agent.effort ?? ''} error={issuesAt(errors, `agents.${name}.effort`)} onChange={(e) => set({ effort: e.target.value || undefined })} />
                     </div>
                   )}
                   <FieldError message={issuesAt(errors.filter((e) => e.path === `agents.${name}` || e.path === `agents.${name}.adapter`), `agents.${name}`)} />

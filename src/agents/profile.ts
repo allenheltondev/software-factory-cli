@@ -5,7 +5,7 @@
  * (`claude-fast`, `claude-deep`, ...) and differ only in `args`. This module gives that a model
  * and effort view without a second source of truth:
  * - `model` / `effort` in the config are optional shorthands, mapped to the adapter's own CLI flags;
- * - otherwise the view is read from the existing `args` (`--model x`, `-c model_reasoning_effort=...`).
+ * - otherwise the view is read from the existing `args` (`--model x`, `-c model_reasoning_effort=...`, `--thinking x`).
  * Nothing here calls a provider: values are only handed to the installed, signed-in CLI, and there
  * is no list of model names (they change per CLI version and plan; see docs/agents/profiles.md).
  *
@@ -94,7 +94,12 @@ const MAPPINGS: Record<string, Mapping> = {
     effortFromArgs: (a) => optionValues(a, ['--effort']),
     effortHint: '--effort',
   },
-  vibe: { modelFromArgs: (a) => optionValues(a, ['--model']) },
+  vibe: {
+    modelFromArgs: (a) => optionValues(a, ['--model']),
+    effortArgs: (e) => ['--thinking', e],
+    effortFromArgs: (a) => optionValues(a, ['--thinking']),
+    effortHint: '--thinking',
+  },
 };
 
 /** What a model or effort value may not be: empty, a flag lookalike, or something a process cannot be given. */
@@ -138,7 +143,6 @@ export function agentProfile(adapter: string, agent: ProfileInput): AgentProfile
     return { model: own(agent.model), effort: own(agent.effort), problems };
   }
   const model = resolve('model', agent.model, map.modelFromArgs(args), '--model', problems);
-  if (agent.effort !== undefined && !map.effortArgs) problems.push('set reasoning effort in the Vibe model preset');
   const effort = resolve('effort', agent.effort, map.effortFromArgs?.(args) ?? [], map.effortHint ?? '', problems);
   return { model, effort, problems };
 }

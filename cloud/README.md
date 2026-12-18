@@ -395,10 +395,16 @@ offered in Cloud, so once the new image is active in Staging there is nothing to
 2. Add **Mistral Vibe** to a pool used by a published workflow. Enter an API model ID
    such as `mistral-5-flash` or `mistral-5-nano` (pin `mistral-5-0-flash` or
    `mistral-5-0-nano` when benchmarking), or use the default `mistral-medium-latest`.
+   Optionally set a reasoning effort: `low`, `high` or `max` for the four Mistral 5 IDs above
+   (publishing refuses any other level for them), or `low`, `medium`, `high`, `xhigh` or `max`
+   for any other model, whose API decides. Empty sends none, so the API default applies (`high` on
+   Mistral 5). Agents that differ only in effort are separate entries, and each step of the
+   `Job Finished` event reports the `effort` it ran with.
 3. Apply the start label to a fresh issue. Confirm a successful verification and PR, then
    compare the trace's input, output and cache tokens with Mistral Studio's usage.
 
-Vibe uses the official Mistral API for hosted jobs. The sandbox receives the resolved
+Vibe uses the official Mistral API for hosted jobs. The image's wrapper writes the model and
+the effort (as the model's `thinking`) into a fresh Vibe config for each run. The sandbox receives the resolved
 installation key and has a dedicated writable directory for its usage export. Updraft reads
 numeric totals and removes the export and copied journals. An unpriced model can report zero
 estimated cost. Mistral Studio records billed usage and applied credits.

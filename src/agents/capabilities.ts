@@ -36,7 +36,7 @@ const OPTIONS: Record<string, { model: string; effort?: string }> = {
   claude: { model: '--model', effort: '--effort' },
   codex: { model: '--model', effort: '--config' },
   kiro: { model: '--model', effort: '--effort' },
-  vibe: { model: '--model' },
+  vibe: { model: '--model', effort: '--thinking' },
 };
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

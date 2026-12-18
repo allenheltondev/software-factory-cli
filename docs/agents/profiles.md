@@ -22,6 +22,7 @@ unchanged, and `updraft agents` / `updraft doctor` read the model and effort fro
 | claude | `--model <value>` | `--effort <value>` |
 | codex | `--model <value>` | `-c model_reasoning_effort="<value>"` |
 | kiro | `--model <value>` | `--effort <value>` |
+| vibe | `--model <value>` | `--thinking <value>` |
 
 Values are single arguments, never run through a shell, so names with spaces or a `provider/name`
 prefix work the same on Windows, macOS and Linux. The same setting in both a field and `args`
@@ -36,12 +37,15 @@ or contain line breaks are config errors.
 - kiro: `--model <MODEL>` and `--effort <LEVEL>` are documented for `kiro-cli chat`
   (https://kiro.dev/docs/reference/cli-commands/; documented levels: low, medium, high, xhigh, max).
   Older Kiro CLI releases may lack `--effort`; the capability check below reports that.
+- vibe: `--model <ALIAS>` and `--thinking <LEVEL>` are listed by `vibe --help` (Vibe 3.1.4; levels
+  off, low, medium, high, xhigh, max, or one the model's config lists). See [vibe.md](vibe.md).
 
 ## What is and is not checked
 
 - **Option support** is checked against the installed CLI. `updraft doctor` and `updraft agents`
   read the CLI's own help text (`--help`, or `chat --help` for Kiro) and report when it does not
-  advertise an option a profile uses (`--model`, `--effort`, or `--config` for Codex effort).
+  advertise an option a profile uses (`--model`, `--effort`, `--thinking` for Vibe effort, or
+  `--config` for Codex effort).
   Doctor fails the agent in live mode, because the run would fail at launch. When the help cannot
   be read, the result is "unverified", shown as a warning and never as a pass. This runs no model
   and sends no prompt, so it uses no quota.

@@ -86,6 +86,11 @@ const PLATFORM_TOP_LEVEL: Record<string, string> = {
   capacity: 'capacity groups describe local subscriptions, which a hosted job does not have',
 };
 const AGENT_KEYS = new Set(['adapter', 'enabled', 'model', 'effort']);
+/** The reasoning levels the hosted Vibe wrapper writes (THINKING_LEVELS in deploy/aws-microvm/image/hosted-vibe.py). */
+const VIBE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+/** The models whose levels are known, and the levels their API takes (KNOWN_MODELS and MISTRAL_5_LEVELS in hosted-vibe.py). Any other model keeps VIBE_EFFORTS: its API decides. */
+const MISTRAL_5_MODELS = ['mistral-5-flash', 'mistral-5-0-flash', 'mistral-5-nano', 'mistral-5-0-nano'];
+const MISTRAL_5_EFFORTS = ['low', 'high', 'max'] as const;
 const PLATFORM_AGENT_KEYS: Record<string, string> = {
   command: 'the job image provides the agent CLI',
   args: 'arguments could change how the agent runs outside the platform defaults',
@@ -147,6 +152,11 @@ export function compileTenantConfig(submission: TenantSubmission, platform: Plat
         if (adapter === 'vibe' && value.model !== undefined &&
             (typeof value.model !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value.model))) {
           err(`${path}.model`, 'enter a Mistral API model ID');
+        }
+        if (adapter === 'vibe' && value.effort !== undefined) {
+          const mistral5 = MISTRAL_5_MODELS.includes(value.model as string);
+          const efforts: readonly unknown[] = mistral5 ? MISTRAL_5_EFFORTS : VIBE_EFFORTS;
+          if (!efforts.includes(value.effort)) err(`${path}.effort`, mistral5 ? `${value.model as string} takes ${MISTRAL_5_EFFORTS.join(', ')}` : `one of ${VIBE_EFFORTS.join(', ')}`);
         }
         agents[name] = {
           ...value,

@@ -23,6 +23,13 @@ describe('checkCapabilities', () => {
     expect(checkCapabilities('kiro', p('kiro', { model: 'x', effort: 'low' }), KIRO_HELP).state).toBe('ok');
   });
 
+  it('checks Vibe effort against --thinking', () => {
+    expect(checkCapabilities('vibe', p('vibe', { model: 'x', effort: 'max' }), '  --model <ALIAS>\n  --thinking <LEVEL>\n').state).toBe('ok');
+    const r = checkCapabilities('vibe', p('vibe', { effort: 'max' }), '  --model <ALIAS>\n');
+    expect(r.state).toBe('unsupported');
+    expect(r.messages[0]).toContain('--thinking');
+  });
+
   it('reports an option the CLI does not advertise, with a remedy', () => {
     const r = checkCapabilities('kiro', p('kiro', { effort: 'high' }), '  --model <MODEL>\n');
     expect(r.state).toBe('unsupported');
