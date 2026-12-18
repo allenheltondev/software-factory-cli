@@ -781,6 +781,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(typeof i.benchmarkAgent === 'string' ? { benchmarkAgent: i.benchmarkAgent } : {}),
         ...(typeof i.benchmarkWorkflow === 'string' ? { benchmarkWorkflow: i.benchmarkWorkflow } : {}),
         ...(hiddenTestsSpecOf(i.benchmarkHiddenTests) ? { benchmarkHiddenTests: hiddenTestsSpecOf(i.benchmarkHiddenTests)! } : {}),
+        ...(typeof i.benchmarkJudge === 'string' ? { benchmarkJudge: i.benchmarkJudge } : {}),
         tokenHash: String(i.tokenHash),
         ...(i.native ? { native: i.native as Job['native'] } : {}),
         installationId: Number(i.installationId),

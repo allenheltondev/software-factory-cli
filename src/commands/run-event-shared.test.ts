@@ -424,6 +424,65 @@ describe('updraft run-event: the whole review loop in one run', { timeout: 180_0
 // App's own pushes start no job there (the launcher drops a `synchronize` its own identity sent:
 // the run that pushed handles what follows), and GitHub showed the commit the push replaced for a
 // moment after it, so the review of the pushed head was canceled as "moved", for good.
+describe('updraft run-event: a benchmark arm with a fixed judge (#228)', { timeout: 180_000 }, () => {
+  // What Updraft Cloud's pinBenchmarkConfig sets for a dispatch with `judge` (cloud/server/src/benchmarks/config.ts):
+  // one reviewer in a pool of its own, acceptance criteria on, and nothing that acts on the verdict.
+  const JUDGED = { revise: false, review: { pool: 'reviewers', allowSameAgent: false, acceptance: 'enforce', suggestions: 'ignore' } };
+  const CRITERIA = ['Please add a widget.', '', '## Acceptance', '- [ ] The widget exists', '- [ ] The widget is documented', '- [ ] The widget has a test', '- [ ] The widget is in the changelog'].join('\n');
+
+  it.each([
+    {
+      verdict: 'changes-requested',
+      reviewerArgs: ['--mode', 'review', '--verdict', 'changes-requested', '--acceptance'],
+      finalReview: { acceptance: { total: 4, met: 3, unmet: 1, unverified: 0, needsClarification: 0, optionalTotal: 0, optionalMet: 0 }, findings: { blocker: 0, suggestion: 0 } },
+    },
+    {
+      // Ready, with a suggestion: `suggestions: ignore` queues no suggestion revision either.
+      verdict: 'ready-to-merge',
+      reviewerArgs: ['--mode', 'review', '--suggest'],
+      finalReview: { findings: { blocker: 0, suggestion: 1 } },
+    },
+  ])('the judge reviews the arm\'s head once, its counts are reported, and a $verdict verdict queues no revision and no merge', async ({ verdict, reviewerArgs, finalReview }) => {
+    const w = world();
+    if (verdict === 'changes-requested') w.gh.issueBody = CRITERIA;
+    const v = vm(w, 'vm one', { repo: JUDGED, reviewerArgs });
+    const r = await v.run();
+    const head = remoteHead(w.f, BRANCH);
+    expect(r.summary).toMatchObject({ dispatched: true, prNumber: PR, loop: { rounds: 0, reviews: 1, verdict, merged: false, finalReview } });
+
+    // Two jobs and two runs: the arm's, then the judge's. No revision, whatever the verdict.
+    expect(jobsOf(v.state)).toEqual([['issue.labeled', 'succeeded'], ['pull_request.review', 'succeeded']]);
+    expect(withDb(v.state, (db) => db.prepare('SELECT agent FROM runs ORDER BY started_at, rowid').all())).toEqual([{ agent: 'claude' }, { agent: 'codex' }]);
+    expect(withDb(v.state, (db) => countRevisions(db, REPO_ID, PR))).toBe(0);
+    // The arm is graded as written: the reviewed commit is still the branch's head, and nothing merged.
+    expect(w.gh.writes.filter((write) => write.startsWith('review '))).toEqual([`review #${PR} COMMENT at ${head}`]);
+    expect(w.gh.writes.filter((write) => write.startsWith('merge '))).toEqual([]);
+    expect(w.gh.merges).toEqual([]);
+
+    // What the runner reports of it (the Job Finished event's `steps` and `quality`): the review
+    // step is the judge's, with what the tracer read of its run.
+    const { finishDetail } = await import(runnerModule);
+    const reviewRun = withDb(v.state, (db) => db.prepare("SELECT id FROM runs WHERE agent = 'codex'").get() as { id: string }).id;
+    const detail = finishDetail({
+      summary: r.summary,
+      benchmark: { runId: 'pilot', caseId: 'issue-7', arm: 'claude' },
+      telemetry: { runs: [{ runId: reviewRun, adapter: 'codex', model: 'judge-model', modelSource: 'configured', effort: 'high', usage: { inputTokens: 9 } }] },
+    });
+    expect(detail.steps).toMatchObject([
+      { kind: 'implement', agent: 'claude' },
+      { kind: 'review', agent: 'codex', runId: reviewRun, adapter: 'codex', model: 'judge-model', effort: 'high', outcome: 'succeeded' },
+    ]);
+    expect(detail.steps).toHaveLength(2);
+    expect(detail.quality).toMatchObject(finalReview);
+    expect(detail.loop).toMatchObject({ rounds: 0, reviews: 1, verdict, merged: false });
+
+    // The event delivered again starts nothing: still one review, no revision.
+    const again = await v.run();
+    expect(again.summary).toMatchObject({ outcome: 'nothing-to-do', dispatched: false });
+    expect(jobsOf(v.state)).toHaveLength(2);
+  });
+});
+
 describe('updraft run-event: the suggestion step on Updraft Cloud (#197)', { timeout: 180_000 }, () => {
   const SUGGEST = { ...LOOP, notifications: 'quiet', ciFix: true };
   const reviewerArgs = ['--mode', 'review', '--suggest'];

@@ -40,6 +40,57 @@ its own job. `trial` is part of the job's identity only when it is sent, so a re
 keeps the job ID it always had, and is a different job from trial 1. Anything else in `trial`
 is refused with HTTP 400 `invalid_benchmark`.
 
+## A fixed judge
+
+Without a judge a benchmark job runs no review, so its Job Finished event has no
+`quality.acceptance` or `quality.findings`. Add `"judge": { "agent": "<profile>" }` to have one
+agent review every arm:
+
+```json
+{
+  "repository": "example/sandbox",
+  "issue": 17,
+  "workflow": "build",
+  "agent": "claude-sonnet",
+  "actor": "octocat",
+  "configVersion": 7,
+  "benchmark": { "runId": "pilot", "caseId": "issue-17", "arm": "sonnet", "trial": 1 },
+  "judge": { "agent": "codex-judge" }
+}
+```
+
+- `judge.agent` is an agent profile of the published config: enabled, with an explicit model,
+  and not the arm's own `agent`. It need not be in a pool. The workflow's action needs a
+  `reviewPrompt`. Anything else is refused with HTTP 400: `invalid_benchmark` for a `judge` that
+  is not `{ "agent": "<name>" }`, `invalid_benchmark_judge` for an agent the config cannot run
+  as the judge.
+- The job's private configuration then has the judge as its only reviewer
+  (`review: { pool: benchmark-judge, acceptance: enforce, suggestions: ignore }`). It reviews
+  the arm's pull request head once, with the issue's
+  [acceptance criteria](acceptance.md). Nothing acts on the verdict: `revise` stays off, so no
+  revision is queued for a change request or for suggestions, there is no CI step and no merge.
+  The arm is graded as written. A head the judge finds ready is marked ready for review (it is
+  no longer a draft), which is all a ready verdict does.
+- The judge's provider key must be set in the sandbox tenant, like each arm's. The job is handed
+  the arm's key and the judge's, and each agent's sandbox is passed only its own, so neither
+  step sees the other's key. A judge on the arm's own provider (another model of it) uses the
+  tenant's one key for that provider. Dispatch refuses a judge (`invalid_benchmark_judge`) when
+  the published config would not keep the two keys apart.
+- The judge is part of the arm's identity: resubmitting an arm with another judge, with a judge
+  it did not have, or without the one it had, returns HTTP 409 `benchmark_identity_conflict`.
+  It is not part of the job ID, so use a new `runId` (or `trial`) to judge an arm again.
+- The Job Finished event's `steps` ends with the judge's review: `kind: review`, with the
+  judge's `agent` and its run's `adapter`, `model`, `modelSource`, `effort` and `usage`.
+  `quality.acceptance` and `quality.findings` are that review's counts, and `loop` has
+  `reviews: 1`, `rounds: 0` and the judge's `verdict`. As for any job, they are reported only
+  when the review was of the pull request's head when the job finished, `acceptance` only when
+  the issue has criteria, and `findings` only when the review has a structured findings block.
+  A judge whose run fails leaves the job without them, and the job ends as failed although the
+  arm did not: the arm's own result is its `implement` step's `outcome`. Hidden tests, when the dispatch has them
+  too, run after the judge's review, against the same head.
+
+Use the same judge for every arm and trial of a run.
+
 Use the same published `configVersion` and issue for all arms of a case. Keep the
 base branch at the same commit until the arms have finished. If `configVersion`
 is omitted, dispatch uses the sandbox tenant's active version at launch.
@@ -53,7 +104,7 @@ retried. Quota throttling returns HTTP 429.
 
 Each arm, and each trial of an arm, gets its own state database, branch, and draft PR. The job keeps the
 published prompt and verification commands, and uses a private configuration
-with one builder. Revision, dependency waits, and auto-merge are disabled.
+with one builder and, with a judge, one reviewer. Revision, dependency waits, and auto-merge are disabled.
 The benchmark installation has its own tenant quota counters, while all jobs
 share the platform concurrency limit. Benchmark state stays out of ordinary
 tenant Insights. The saved job summary and Job Finished event both carry

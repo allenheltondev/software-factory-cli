@@ -4,7 +4,7 @@ import { isAllowedActor } from '../../../../src/poller/review-trigger.js';
 import type { Launcher, LaunchResult } from '../jobs/launch.js';
 import type { Store } from '../store/store.js';
 import { AGENT_KEY_ENV, type CloudAgent } from '../tenants/agents.js';
-import { BENCHMARK_LABEL, benchmarkIdentityOf, benchmarkJobIds, pinBenchmarkConfig } from './config.js';
+import { BENCHMARK_LABEL, BenchmarkJudgeError, benchmarkIdentityOf, benchmarkJobIds, benchmarkJudgeOf, pinBenchmarkConfig } from './config.js';
 import { hiddenTestsSpecOf } from './hidden-tests.js';
 
 export interface BenchmarkDispatchDeps {
@@ -26,10 +26,11 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
   const deny = (status: number, disposition: string): LaunchResult => ({ status, disposition });
   return async (raw: unknown): Promise<LaunchResult> => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return deny(400, 'invalid_benchmark');
-    const { repository, issue, workflow, agent, actor, configVersion, benchmark: identity, hiddenTests: hidden } = raw as Record<string, unknown>;
+    const { repository, issue, workflow, agent, actor, configVersion, benchmark: identity, hiddenTests: hidden, judge: judged } = raw as Record<string, unknown>;
     const benchmark = benchmarkIdentityOf(identity);
     const hiddenTests = hiddenTestsSpecOf(hidden);
-    if (!benchmark || hiddenTests === null || typeof repository !== 'string' || !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repository) ||
+    const judge = benchmarkJudgeOf(judged);
+    if (!benchmark || hiddenTests === null || judge === null || typeof repository !== 'string' || !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repository) ||
       typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue < 1 ||
       typeof workflow !== 'string' || workflow.length < 1 || workflow.length > 160 ||
       typeof agent !== 'string' || !/^[\w.-]{1,64}$/.test(agent) ||
@@ -50,6 +51,7 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
         existing.benchmark.trial !== benchmark.trial ||
         existing.benchmarkAgent !== agent || existing.benchmarkWorkflow !== workflow ||
         JSON.stringify(existing.benchmarkHiddenTests ?? null) !== JSON.stringify(hiddenTests ?? null) ||
+        existing.benchmarkJudge !== judge?.agent ||
         (configVersion !== undefined && existing.configVersion !== configVersion)) return deny(409, 'benchmark_identity_conflict');
       return { status: 200, disposition: 'duplicate', jobId: ids.jobId };
     };
@@ -67,13 +69,32 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
     if (!isAllowedActor(allowedActorsFor(config, picked), actor)) return deny(403, 'actor_not_allowed');
     let pinned;
     try {
-      pinned = pinBenchmarkConfig(config, { repository: name, workflowId: workflow, agent, executionId: ids.deliveryId });
-    } catch {
-      return deny(400, 'invalid_benchmark_agent');
+      pinned = pinBenchmarkConfig(config, { repository: name, workflowId: workflow, agent, executionId: ids.deliveryId, ...(judge ? { judge: judge.agent } : {}) });
+    } catch (err) {
+      return deny(400, err instanceof BenchmarkJudgeError ? 'invalid_benchmark_judge' : 'invalid_benchmark_agent');
     }
-    const adapter = pinned.agents[agent]?.adapter ?? agent;
-    const agentKey = Object.hasOwn(AGENT_KEY_ENV, adapter) ? AGENT_KEY_ENV[adapter as CloudAgent] : undefined;
+    const keyOf = (profile: string) => {
+      const adapter = pinned.agents[profile]?.adapter ?? profile;
+      return Object.hasOwn(AGENT_KEY_ENV, adapter) ? AGENT_KEY_ENV[adapter as CloudAgent] : undefined;
+    };
+    const agentKey = keyOf(agent);
     if (!agentKey) return deny(400, 'invalid_benchmark_agent');
+    const judgeKey = judge ? keyOf(judge.agent) : undefined;
+    if (judge) {
+      if (!judgeKey) return deny(400, 'invalid_benchmark_judge');
+      // The job is handed both keys, as any job with a reviewer is (cloud/README.md, "Handed to a
+      // job"). What keeps each from the other's step is the sandbox the published config runs every
+      // agent in, which passes it only the variables its profile names. Fail closed: a profile
+      // with no sandbox, or one that names the other's key, launches nothing.
+      const passes = (profile: string) => {
+        const entry = pinned.agents[profile];
+        return entry?.container ? [...entry.container.env, ...Object.keys(entry.env ?? {})] : undefined;
+      };
+      const [armPasses, judgePasses] = [passes(agent), passes(judge.agent)];
+      if (!armPasses || !judgePasses || (judgeKey !== agentKey && (armPasses.includes(judgeKey) || judgePasses.includes(agentKey)))) {
+        return deny(400, 'invalid_benchmark_judge');
+      }
+    }
     if (!(await deps.issueOpenWithMarker(deps.installationId, name, repo.id, issue))) return deny(409, 'issue_needs_benchmark_label');
     if (hiddenTests) {
       // Fail closed: public, internal, unknown visibility or a failed lookup all refuse; nothing launches.
@@ -84,7 +105,8 @@ export function createBenchmarkDispatch(deps: BenchmarkDispatchDeps) {
       label: { name: BENCHMARK_LABEL }, sender: { login: actor } };
     const result = await deps.launch({
       ...ids, installationId: deps.installationId, body: JSON.stringify(payload), payload,
-      benchmark: { identity: benchmark, configVersion: version, configYaml: stringify(pinned), agentKey, agent, workflow, ...(hiddenTests ? { hiddenTests } : {}) },
+      benchmark: { identity: benchmark, configVersion: version, configYaml: stringify(pinned), agentKey, agent, workflow, ...(hiddenTests ? { hiddenTests } : {}),
+        ...(judge && judgeKey ? { judge: { agent: judge.agent, agentKey: judgeKey } } : {}) },
     });
     if (result.disposition === 'duplicate') return (await existingResult()) ?? deny(409, 'benchmark_dispatch_in_progress');
     if (result.disposition === 'throttled') return { ...result, status: 429 };

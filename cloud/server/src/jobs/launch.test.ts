@@ -479,6 +479,71 @@ describe('the launcher', () => {
     expect(branches.size).toBe(2);
   });
 
+  it('hands a judged arm its own key and its judge\'s, and no other arm\'s job the judge\'s key (#228)', async () => {
+    const sandbox = (key: string) => ({ image: 'microvm', runtime: '/opt/updraft/bin/updraft-sandbox', env: [key] });
+    const published = {
+      version: 1, execution: { mode: 'live' }, dispatch: { allowedActors: ['pat'] },
+      agents: {
+        fast: { adapter: 'claude', model: 'fast-1', container: sandbox('ANTHROPIC_API_KEY') },
+        deep: { adapter: 'codex', model: 'deep-2', container: sandbox('CODEX_API_KEY') },
+        judge: { adapter: 'kiro', model: 'judge-3', container: sandbox('KIRO_API_KEY') },
+      },
+      pools: { build: { agents: ['fast', 'deep'] } },
+      actions: { build: { prompt: 'prompts/build.md', reviewPrompt: 'prompts/review.md' } },
+      repositories: { 'acme/web': { id: 9, checkoutPath: './clones/web',
+        workflows: [{ id: 'build', action: 'build', pool: 'build', trigger: { event: 'issue.labeled', label: BENCHMARK_LABEL } }] } },
+    };
+    const version = await store.createConfigVersion(55, { sha256: 'judge', files: ['config.yaml'], publishedAt: '', publishedBy: 's',
+      dispatch: dispatchRules(published, { keysFor: () => ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] }) });
+    await store.markConfigReady(55, version as number);
+    await store.activateConfig(55, version as number);
+    for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
+    const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
+    const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, store, launch,
+      readConfig: async () => stringify(published), issueOpenWithMarker: async () => true });
+    const arm = (agent: string, judged: boolean) => ({ repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', agent,
+      benchmark: { runId: 'judged', caseId: 'case', arm: agent }, ...(judged ? { judge: { agent: 'judge' } } : {}) });
+
+    // The judge's key is not set: nothing launches, as for an arm whose own key is missing.
+    expect(await dispatch(arm('fast', true))).toMatchObject({ status: 409, disposition: 'missing_key' });
+    expect(runs).toHaveLength(0);
+    await store.putAgentKeyMeta(55, { name: 'KIRO_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+
+    const [judged, plain] = [await dispatch(arm('fast', true)), await dispatch(arm('deep', false))];
+    expect([judged, plain]).toMatchObject([{ status: 202 }, { status: 202 }]);
+    expect(await store.getJob(judged.jobId!)).toMatchObject({ benchmarkAgent: 'fast', benchmarkJudge: 'judge', agentKeys: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'] });
+    const unjudged = await store.getJob(plain.jobId!);
+    expect(unjudged).toMatchObject({ benchmarkAgent: 'deep', agentKeys: ['CODEX_API_KEY'] });
+    expect(unjudged).not.toHaveProperty('benchmarkJudge');
+
+    const assumed: string[] = [];
+    const broker = createBroker({
+      store, loadSettings: async () => null, github: { createInstallationToken: vi.fn(), getBotUser: vi.fn() },
+      assumeRole: async ({ policy }) => { assumed.push(policy); return { accessKeyId: 'ASIA', secretAccessKey: 's', sessionToken: 't', expiration: new Date(NOW + 3600_000).toISOString() }; },
+      terminateMicrovm: async () => {}, microvmState: async () => 'RUNNING',
+      policy: { bucket: 'tenant-bucket', partition: 'aws', region: 'us-east-1', accountId: '123456789012' },
+      now: () => NOW,
+    });
+    const handed: Record<string, string[]> = {};
+    for (const run of runs) {
+      const { jobId, jobToken } = JSON.parse(run.runHookPayload).broker;
+      const response = await broker({ action: 'start', jobId, token: jobToken, benchmarkProtocol: 1 });
+      if (!response.ok || !('descriptor' in response)) throw new Error('Expected a benchmark descriptor');
+      handed[response.descriptor.benchmark!.arm] = Object.keys(response.descriptor.agentKeySecrets);
+      const policy = assumed.at(-1)!;
+      // The session policy reaches exactly the secrets the job is handed.
+      for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'KIRO_API_KEY']) {
+        expect(policy.includes(`agent-keys/${name}`)).toBe(handed[response.descriptor.benchmark!.arm]!.includes(name));
+      }
+      const config = parse(events[response.descriptor.benchmarkConfigKey!]!);
+      // In the job, each agent's sandbox is passed its own key's variable and no other.
+      for (const [name, agent] of Object.entries<{ container: { env: string[] } }>(config.agents)) {
+        expect(agent.container.env).toEqual([{ fast: 'ANTHROPIC_API_KEY', deep: 'CODEX_API_KEY', judge: 'KIRO_API_KEY' }[name]]);
+      }
+    }
+    expect(handed).toEqual({ fast: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'], deep: ['CODEX_API_KEY'] });
+  });
+
   describe('bring your own key (#70)', () => {
     const activate = async (dispatch: DispatchRules) => {
       const v = await store.createConfigVersion(55, { sha256: 'y', files: ['config.yaml'], publishedBy: 's', publishedAt: '', dispatch });
