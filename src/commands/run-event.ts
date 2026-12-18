@@ -131,7 +131,11 @@ export interface RunEventJobSummary {
    * `tier` is the tier that ran, `requestedTier` the one the router chose (they differ after an
    * escalation), `reason` a fixed code (metrics.ts routeReasonCode).
    */
-  routing?: { source: 'pool' | 'tier' | 'fixed'; pool?: string; tier?: string; requestedTier?: string; reason?: string; risk?: string; confidence?: number; hops?: number };
+  routing?: {
+    source: 'pool' | 'tier' | 'fixed'; pool?: string; tier?: string; requestedTier?: string; reason?: string; risk?: string; confidence?: number; hops?: number;
+    /** The issue's difficulty tier at enqueue (EventEnvelope.difficulty), whatever chose the pool; and what decided it. */
+    assessedTier?: string; assessedBy?: string;
+  };
   /** The run's outcome (succeeded, failed, start_failed, interrupted); null when no agent run ended. */
   runOutcome: string | null;
   /** The worker's own reason when the job did not succeed (or its publication failed). */
@@ -150,6 +154,11 @@ export interface RunEventJobSummary {
   /** The comment posted on the issue for a failed job (commentOnFailure), when one was posted. */
   failureCommentUrl: string | null;
   logPath: string | null;
+  /**
+   * How this job alone ended, in the vocabulary of the summary's `outcome` (which is the worst of
+   * every job's). Set once the event has run; the top-level copy is the first job's.
+   */
+  jobOutcome?: string;
 }
 
 /** A job the event's work queued while this run was going: a reviewer run, a revision. */
@@ -436,9 +445,11 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
     tier: selection?.tier ?? route?.tier,
     requestedTier: selection?.requested_tier ?? route?.tier,
     reason: selection?.reason ?? routeReasonCode(route ?? null) ?? undefined,
-    risk: route?.risk,
-    confidence: route?.confidence,
+    risk: route?.risk ?? job.envelope.difficulty?.risk,
+    confidence: route?.confidence ?? job.envelope.difficulty?.confidence,
     hops: selection?.hops ?? undefined,
+    assessedTier: job.envelope.difficulty?.tier,
+    assessedBy: job.envelope.difficulty?.by,
   };
   // A revision run is pushed to its pull request and a reviewer run is posted on it: each has
   // its own record in place of a publication, reported in the publication fields.
@@ -1310,6 +1321,8 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
       j.error = describeExisting(other);
       if (other.prUrl) Object.assign(j, { prNumber: other.prNumber, prUrl: other.prUrl });
     }
+    for (const [i, j] of jobs.entries()) j.jobOutcome = outcomes[i];
+    for (const j of followOn) j.jobOutcome = j.outcome;
     const counted = [...outcomes, ...followOn.map((j) => j.outcome as JobOutcome).filter((o) => o !== 'canceled')];
     let worst: JobOutcome = OUTCOME_RANK.find((o) => counted.includes(o)) ?? 'succeeded';
     // The event's own job is done, and what follows it (a reviewer run, a revision) is what waits.

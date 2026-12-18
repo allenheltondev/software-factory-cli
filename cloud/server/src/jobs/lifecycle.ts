@@ -46,7 +46,7 @@ export interface JobStep {
   model?: string;
   effort?: string;
   modelSource?: 'configured' | 'response';
-  usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; toolCalls?: number; toolErrors?: number; durationMs?: number };
+  usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; costUsd?: number; toolCalls?: number; toolErrors?: number; durationMs?: number };
   /** How the step ended (succeeded, failed, canceled, superseded, ...). */
   outcome?: string;
   verificationPassed?: boolean;
@@ -68,6 +68,12 @@ export interface JobRouting {
   risk?: string;
   confidence?: number;
   hops?: number;
+  /**
+   * The issue's difficulty tier at enqueue, recorded whatever chose the pool (a benchmark's fixed
+   * agent included), and what decided it: so results can be compared by difficulty.
+   */
+  assessedTier?: string;
+  assessedBy?: 'label' | 'heuristic' | 'triage';
 }
 const CODE = /^[a-z][a-z_-]{0,39}$/;
 const TIERS: readonly string[] = ['routine', 'standard', 'complex', 'high-risk'];
@@ -89,6 +95,8 @@ export function routingOf(raw: unknown): JobRouting | undefined {
   if (typeof r.confidence === 'number' && r.confidence >= 0 && r.confidence <= 1) out.confidence = r.confidence;
   const hops = count(r.hops, 100);
   if (hops !== undefined) out.hops = hops;
+  if (typeof r.assessedTier === 'string' && TIERS.includes(r.assessedTier)) out.assessedTier = r.assessedTier;
+  if (r.assessedBy === 'label' || r.assessedBy === 'heuristic' || r.assessedBy === 'triage') out.assessedBy = r.assessedBy;
   return out;
 }
 
@@ -124,7 +132,7 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
     if (r.usage && typeof r.usage === 'object') {
       const u = r.usage as Record<string, unknown>;
       const usage: NonNullable<JobStep['usage']> = {};
-      for (const key of ['inputTokens', 'outputTokens', 'toolCalls', 'toolErrors', 'durationMs'] as const) {
+      for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'toolCalls', 'toolErrors', 'durationMs'] as const) {
         const value = count(u[key], 1_000_000_000);
         if (value !== undefined) usage[key] = value;
       }
@@ -332,6 +340,8 @@ export interface TelemetryTotals {
   runs: number;
   inputTokens: number;
   outputTokens: number;
+  /** Of inputTokens, those served from the provider's prompt cache. Absent on jobs from before it was counted. */
+  cachedInputTokens?: number;
   /** What the agent CLIs reported it cost, when any did. */
   costUsd?: number;
   toolCalls: number;
@@ -409,6 +419,8 @@ function totalsOf(raw: unknown): TelemetryTotals | undefined {
     thrashing: t.thrashing === true,
     durationMs: n(t.durationMs, DAY_MS),
   };
+  const cached = count(t.cachedInputTokens, 1e12);
+  if (cached !== undefined) out.cachedInputTokens = cached;
   if (typeof t.costUsd === 'number' && Number.isFinite(t.costUsd) && t.costUsd >= 0 && t.costUsd < 1e6) out.costUsd = Math.round(t.costUsd * 10_000) / 10_000;
   return out;
 }

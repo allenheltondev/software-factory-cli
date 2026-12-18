@@ -3,7 +3,7 @@ import type { PoolSelector, TierConfig, TriageConfig } from './config/schema.js'
 import { selectPool, labelEquals } from './routing.js';
 import { cleanText } from './triage/response.js';
 import type { TriageOutcome } from './triage/triage.js';
-import type { RoutingDecision } from './types.js';
+import type { Difficulty, RoutingDecision } from './types.js';
 
 export const DEFAULT_OVERRIDE_LABELS = {
   routine: 'tier:routine',
@@ -151,6 +151,35 @@ export function routeJob(
     };
   }
   return { ...decision, tier, pool };
+}
+
+/**
+ * The issue's difficulty tier, recorded on every issue job (EventEnvelope.difficulty) so results
+ * can be compared by tier whether or not tier routing chose the pool. With tier routing, it is the
+ * tier the router chose (labels, classifier, triage), before any hold. Without it, the same rules
+ * minus triage: a tier override label (the default names), else the local classifier.
+ */
+export function assessDifficulty(
+  issue: { title: string; body: string; labels: readonly string[] },
+  tiers: TierConfig | undefined,
+  routing: RoutingDecision | undefined,
+): Difficulty {
+  if (routing?.tier && (routing.rule === 'override-label' || routing.rule === 'heuristic' || routing.rule === 'triage')) {
+    const by = routing.rule === 'override-label' ? 'label' : routing.rule === 'triage' ? 'triage' : 'heuristic';
+    return {
+      tier: routing.tier,
+      by,
+      ...(routing.risk ? { risk: routing.risk } : {}),
+      ...(by !== 'label' && routing.confidence !== undefined ? { confidence: routing.confidence } : {}),
+    };
+  }
+  const names = { ...DEFAULT_OVERRIDE_LABELS, ...tiers?.overrideLabels };
+  const forced = ORDER.filter((t) => issue.labels.some((x) => labelEquals(x, t === 'high-risk' ? names.highRisk : names[t])));
+  if (forced.length) return { tier: forced[forced.length - 1]!, by: 'label' };
+  const c = classifyIssue(issue);
+  const min = tiers?.minConfidence ?? DEFAULT_MIN_CONFIDENCE;
+  const tier: TierName = c.risk === 'high' ? 'high-risk' : c.confidence < min ? 'standard' : c.complexity;
+  return { tier, by: 'heuristic', risk: c.risk, confidence: c.confidence };
 }
 
 export function describeRouting(r: RoutingDecision | undefined): string | null {

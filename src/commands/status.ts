@@ -292,6 +292,7 @@ export function renderStatus(v: StatusView): string {
     );
     const routed = describeRouting(job.envelope?.routing);
     if (routed) lines.push(`    routing: ${routed}`);
+    else if (job.envelope?.difficulty) lines.push(`    difficulty: ${job.envelope.difficulty.tier} (${job.envelope.difficulty.by})`);
   }
 
   lines.push('', 'Recent jobs:');

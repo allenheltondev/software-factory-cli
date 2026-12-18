@@ -353,7 +353,7 @@ describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
       },
     });
     const r = await one.run();
-    expect(r.summary).toMatchObject({ outcome: 'succeeded', routing: { source: 'tier', pool: 'general', tier: 'complex', requestedTier: 'complex', reason: 'confident', hops: 0 } });
+    expect(r.summary).toMatchObject({ outcome: 'succeeded', routing: { source: 'tier', pool: 'general', tier: 'complex', requestedTier: 'complex', reason: 'confident', hops: 0, assessedTier: 'complex', assessedBy: 'heuristic' } });
     const assignment = w.gh.comments.find((c) => c.body.includes('<!-- updraft-run-assigned: '))!.body;
     expect(assignment).toContain(
       [
@@ -377,6 +377,8 @@ describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
     const r = await vm(w, 'vm untiered').run();
     expect(r.summary).toMatchObject({ outcome: 'succeeded', routing: { source: 'pool', pool: 'general' } });
     expect(r.summary.routing).not.toHaveProperty('tier');
+    // Routing is off, but the issue's difficulty is still assessed and recorded on the job.
+    expect(r.summary.routing).toMatchObject({ assessedTier: expect.stringMatching(/^(routine|standard|complex|high-risk)$/), assessedBy: 'heuristic' });
     const assignment = w.gh.comments.find((c) => c.body.includes('<!-- updraft-run-assigned: '))!.body;
     expect(assignment).toContain('| Complexity | `Not classified (tier routing off)` |\n| Capability tier | `Not applicable (tier routing off)` |');
     expect(assignment).toContain('| Model | `CLI default` |\n| Reasoning effort | `CLI default` |');

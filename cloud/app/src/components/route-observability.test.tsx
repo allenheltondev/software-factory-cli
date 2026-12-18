@@ -33,5 +33,6 @@ describe('the route a job actually ran on', () => {
     expect(routingLabel({ source: 'tiers', tier: 'complex', requestedTier: 'standard', pool: 'builders', reason: 'escalated-after-failure' })).toBe('Tier complex (first chosen: standard) · pool builders · routing reason: escalated after failure');
     expect(routingLabel({ source: 'workflow', pool: 'art-coding' })).toBe('pool art-coding');
     expect(routingLabel({ source: 'workflow' })).toBe('Routed by workflow');
+    expect(routingLabel({ source: 'fixed', pool: 'benchmark', assessedTier: 'complex' })).toBe('Difficulty complex · pool benchmark');
   });
 });

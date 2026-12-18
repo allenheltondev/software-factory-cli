@@ -646,7 +646,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
   const tools = new Map();
   /** Codex: the open turn's chat span. */
   let turn = null;
-  const summary = { runId: null, kind: null, agent: null, adapter: null, chats: 0, tools: 0, toolErrors: 0, inputTokens: 0, outputTokens: 0, outcome: null, costUsd: null, review: null, change: null };
+  const summary = { runId: null, kind: null, agent: null, adapter: null, chats: 0, tools: 0, toolErrors: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: null, outcome: null, costUsd: null, review: null, change: null };
   let responseModel;
   let hasTokenUsage = false;
   let vibeUsage;
@@ -847,6 +847,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     summary.chats += 1;
     summary.inputTokens += input;
     summary.outputTokens += output;
+    // Unknown stays null: a chat whose usage named no cache read adds nothing.
+    if (u.cache_read_input_tokens != null) summary.cachedInputTokens = (summary.cachedInputTokens ?? 0) + cacheRead;
     Object.assign(c.span.attributes, behavior.chat({ start: c.span.start, end: c.end ?? at, input, cached: cacheRead, main: !ctx.sub }));
     finish(c.span, c.end ?? at);
   }
@@ -1090,6 +1092,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     summary.chats += 1;
     summary.inputTokens += input;
     summary.outputTokens += output;
+    if (usage?.cached_input_tokens != null) summary.cachedInputTokens = (summary.cachedInputTokens ?? 0) + cached;
     if (usage) Object.assign(t.span.attributes, behavior.chat({ start: t.span.start, end: at, input, cached, main: true }));
     finish(t.span, at);
   }
@@ -1330,6 +1333,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         };
         summary.inputTokens = input ?? 0;
         summary.outputTokens = output ?? 0;
+        summary.cachedInputTokens = count(data.cacheReadTokens) ?? null;
         summary.costUsd = cost ?? null;
         hasTokenUsage ||= input !== undefined || output !== undefined;
       }
@@ -1568,6 +1572,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         summary.usage = {
           inputTokens: hasTokenUsage ? (vibeUsage ? vibeUsage['gen_ai.usage.input_tokens'] : summary.inputTokens) : undefined,
           outputTokens: hasTokenUsage ? (vibeUsage ? vibeUsage['gen_ai.usage.output_tokens'] : summary.outputTokens) : undefined,
+          // Input tokens served from the provider's prompt cache: part of inputTokens, not added to it.
+          cachedInputTokens: hasTokenUsage ? ((vibeUsage ? vibeUsage['gen_ai.usage.cache_read.input_tokens'] : summary.cachedInputTokens) ?? undefined) : undefined,
           costUsd: summary.costUsd ?? undefined,
           toolCalls: summary.tools,
           toolErrors: summary.toolErrors,
@@ -1937,6 +1943,8 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
         log(`agent telemetry: ${error?.message ?? error}`);
       }
       // The job's totals, for the console without any destination: what every run cost and did.
+      const cachedKnown = (list) => list.some((r) => typeof r.cachedInputTokens === 'number')
+        && list.every((r) => typeof r.cachedInputTokens === 'number' || !((r.inputTokens ?? 0) + (r.outputTokens ?? 0)));
       const runSummaries = [...runs.values()].map((r) => r.trace.summary);
       const costs = runSummaries.filter((r) => typeof r.costUsd === 'number');
       const adapters = [...new Set(runSummaries.map((r) => r.adapter).filter((a) => typeof a === 'string' && a !== ''))].sort();
@@ -1944,6 +1952,9 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
         runs: runSummaries.length,
         inputTokens: runSummaries.reduce((n, r) => n + (r.inputTokens ?? 0), 0),
         outputTokens: runSummaries.reduce((n, r) => n + (r.outputTokens ?? 0), 0),
+        // Only when every run with token usage reported its cache reads: a sum over the runs
+        // that did would read as an observed total. Absent otherwise.
+        ...(cachedKnown(runSummaries) ? { cachedInputTokens: runSummaries.reduce((n, r) => n + (r.cachedInputTokens ?? 0), 0) } : {}),
         ...(costs.length ? { costUsd: Math.round(costs.reduce((n, r) => n + r.costUsd, 0) * 10_000) / 10_000 } : {}),
         toolCalls: runSummaries.reduce((n, r) => n + (r.tools ?? 0), 0),
         toolErrors: runSummaries.reduce((n, r) => n + (r.toolErrors ?? 0), 0),

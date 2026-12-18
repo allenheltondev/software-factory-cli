@@ -38,7 +38,7 @@ import {
 } from '../github/api.js';
 import { labelEquals } from '../routing.js';
 import { classifyIssue } from '../classify.js';
-import { describeRouting, routeJob, triageWanted } from '../tier-routing.js';
+import { assessDifficulty, describeRouting, routeJob, triageWanted } from '../tier-routing.js';
 import { createTriageRunner, type TriageOutcome, type TriageRunner } from '../triage/triage.js';
 import { ENVELOPE_SCHEMA_VERSION, labelEventIdOf, reviewOf, revisionOf, type EventEnvelope, type IssueSnapshot, type Job, type RepoRef } from '../types.js';
 import type { Logger } from '../util/log.js';
@@ -581,6 +581,7 @@ export async function buildJobs(
         labelsAtEnqueue: [...issue.labels],
         createdAt: ev.createdAt,
         ...(wf.tiers ? { routing } : {}),
+        difficulty: assessDifficulty(issue, wf.tiers, wf.tiers ? routing : undefined),
       };
       jobs.push({
         repoId: repo.id,

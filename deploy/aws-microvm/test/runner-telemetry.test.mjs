@@ -86,6 +86,8 @@ const one = (spans, name) => {
   return found[0];
 };
 
+const CLAUDE_CACHED = 1600;
+
 describe('agent telemetry: Claude Code', () => {
   it('turns a run log into invoke_workflow, invoke_agent, chat and execute_tool spans with real timing and token usage', async () => {
     const t = setup();
@@ -164,6 +166,9 @@ describe('agent telemetry: Claude Code', () => {
     }
     expect(out).toMatchObject({ spans: spans.length, exported: spans.length, failed: 0 });
     expect(out.runs).toEqual([expect.objectContaining({ runId: 'run_1', kind: 'implement', agent: 'claude-opus', chats: 2, tools: 1, inputTokens: 4000, outputTokens: 680 })]);
+    // The prompt cache's share of the input, per run and for the job (part of inputTokens, not added to it).
+    expect(out.runs[0]).toMatchObject({ cachedInputTokens: CLAUDE_CACHED, usage: { inputTokens: 4000, cachedInputTokens: CLAUDE_CACHED } });
+    expect(out.totals).toMatchObject({ inputTokens: 4000, cachedInputTokens: CLAUDE_CACHED });
   });
 
   it('records content when asked, redacted and cut to size', async () => {
@@ -488,6 +493,7 @@ describe('agent telemetry: Codex and the review loop', () => {
     expect(turn.parentSpanId).toBe(review.spanId);
     // OpenAI's input count already includes the cached tokens.
     expect(turn.attributes).toMatchObject({ 'gen_ai.usage.input_tokens': 24763, 'gen_ai.usage.cache_read.input_tokens': 24448, 'gen_ai.usage.output_tokens': 122, 'gen_ai.response.finish_reasons': ['tool_call'] });
+    expect(out.runs.find((r) => r.runId === 'run_2')).toMatchObject({ cachedInputTokens: 24448, usage: { cachedInputTokens: 24448 } });
     const shell = one(spans, 'execute_tool shell');
     expect(shell.end - shell.start).toBe(2500);
     expect(shell.attributes['updraft.tool.exit_code']).toBe(0);
@@ -502,6 +508,31 @@ describe('agent telemetry: Codex and the review loop', () => {
     expect(out.runs.map((r) => r.kind)).toEqual(['implement', 'review', 'revision']);
     // The agents that ran, whose keys the job used.
     expect(out.adapters).toEqual(['claude', 'codex']);
+  });
+
+  it('leaves cached input tokens unknown, per run and for the job, when a run reports none', async () => {
+    const codexRun = async (t, runId, usage) => {
+      await t.step(runId, `${header({ runId, kind: 'review', agent: 'codex', adapter: 'codex', model: 'gpt-5-codex' })}\n`, 0);
+      await t.step(runId, codex.stream(codex.threadStarted(), codex.turnStarted()), 100);
+      await t.step(runId, codex.stream(codex.agentMessage('item_1', 'ok'), codex.turnCompleted(usage)), 1000);
+      await t.step(runId, '---- end of agent output ----\noutcome: succeeded\n', 10);
+    };
+    // No run says how much came from the cache: no zero is made up.
+    const none = setup();
+    await codexRun(none, 'run_1', { cached_input_tokens: undefined });
+    const unknown = await none.tracer.stop({ outcome: 'succeeded' });
+    expect(unknown.runs[0].cachedInputTokens).toBeNull();
+    expect(unknown.runs[0].usage.cachedInputTokens).toBeUndefined();
+    expect(unknown.totals).not.toHaveProperty('cachedInputTokens');
+    expect(unknown.totals.inputTokens).toBe(24763);
+
+    // One run reported, one did not: a sum over the one would read as the job's.
+    const partial = setup();
+    await codexRun(partial, 'run_1', {});
+    await codexRun(partial, 'run_2', { cached_input_tokens: undefined });
+    const out = await partial.tracer.stop({ outcome: 'succeeded' });
+    expect(out.runs.find((r) => r.runId === 'run_1').cachedInputTokens).toBe(24448);
+    expect(out.totals).not.toHaveProperty('cachedInputTokens');
   });
 
   it('times a line by when it was written, across polls, and ignores what is not a run', async () => {

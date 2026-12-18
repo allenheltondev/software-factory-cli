@@ -87,3 +87,19 @@ new job, or cancel the held/misrouted job first. To stop using heuristics, remov
 `updraft status` prints `routing: tier <t>, risk <r>, rule <rule>, pool <pool>` under each job with
 a recorded decision, and the worker's `job queued` log line carries `tier`, `risk`, `rule` and
 `pool`. Rules are `legacy-label`, `override-label`, `heuristic` and `triage`.
+
+## Difficulty on every job
+
+Every issue job records the issue's difficulty at enqueue as `envelope.difficulty`
+(`{ tier, by, risk?, confidence? }`), whether or not tier routing chose its pool. With tier routing
+on it is the tier the router chose (`by`: `label`, `heuristic` or `triage`). With it off, and on a
+benchmark job whose agent is fixed by its arm, it is what the same rules would give: a tier override
+label (the default names unless `tiers.overrideLabels` renames them), else the local classifier.
+Triage never runs only to assess. It is an assessment, not a routing choice: it never changes the
+pool.
+
+`updraft status` prints `difficulty: <tier> (<by>)` for a job with no routing decision. The
+`Job Finished` event carries it as `routing.assessedTier` and `routing.assessedBy`, a benchmark
+job's too (its `routing.source` stays `fixed`), so results can be broken down by difficulty
+(Nimbus `bench report` does). The console shows `Difficulty <tier>` for a job its tier did not
+route.
