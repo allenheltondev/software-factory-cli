@@ -10,7 +10,7 @@ import { createMemoryStore, type Job, type Tenant } from '../store/store.js';
 import { createReconciler } from '../jobs/reconcile.js';
 import { createWorkflowRecorder } from '../workflows/recorder.js';
 import { createMemoryWorkflowStore } from '../workflows/store.js';
-import { createBroker, hashToken, JOB_PERMISSIONS, jobAgentKeys, jobPaths, jobSessionPolicy, OPTIONAL_JOB_PERMISSIONS, SESSION_SECONDS } from './broker.js';
+import { createBroker, finishDetail, hashToken, JOB_PERMISSIONS, jobAgentKeys, jobPaths, jobSessionPolicy, OPTIONAL_JOB_PERMISSIONS, SESSION_SECONDS } from './broker.js';
 import { GitHubError } from '../github/client.js';
 import { telemetryView } from '../tenants/telemetry-service.js';
 import { agentKeySecretName, removeAgentKey } from '../tenants/agent-keys.js';
@@ -301,6 +301,10 @@ describe('the job broker', () => {
   it("hands a benchmark job its hidden tests with the job's own repository, and keeps only their status and counts (#224)", async () => {
     expect(await handle({ action: 'start', jobId: job.jobId, token })).not.toHaveProperty('descriptor.hiddenTests');
     const hiddenTests = { ref: 'refs/updraft/hidden/case-1', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test -- tests/hidden' };
+    const filtered = { hiddenTests: { status: 'passed', total: 1, passed: 1, failed: 0, expectedTotal: 1 } };
+    expect(finishDetail(job, filtered)?.hiddenTests).not.toHaveProperty('expectedTotal');
+    const pinned = { ...job, benchmarkHiddenTests: { ...hiddenTests, expectedTotal: 100 } };
+    expect(finishDetail(pinned, filtered)?.hiddenTests?.expectedTotal).toBe(100);
     const bench = { ...job, jobId: 'job_bench0001', deliveryId: 'bench-1', benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, benchmarkHiddenTests: hiddenTests, agentKeys: [] };
     await store.putJob(bench);
     expect(await handle({ action: 'start', jobId: bench.jobId, token, benchmarkProtocol: 1 })).toMatchObject({ ok: true, descriptor: { hiddenTests: { ...hiddenTests, repository: 'acme/web' } } });

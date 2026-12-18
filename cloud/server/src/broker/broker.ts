@@ -523,7 +523,7 @@ function telemetrySnapshotNow(t: TelemetrySettings | null, installationId: numbe
   return { descriptor, ...(links ? { links } : {}) };
 }
 
-export function finishDetail(job: Pick<Job, 'repository'>, raw: unknown): JobFinishDetail | undefined {
+export function finishDetail(job: Pick<Job, 'repository' | 'benchmarkHiddenTests'>, raw: unknown): JobFinishDetail | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
   const d = raw as Record<string, unknown>;
   const out: JobFinishDetail = {};
@@ -555,7 +555,13 @@ export function finishDetail(job: Pick<Job, 'repository'>, raw: unknown): JobFin
   const routing = routingOf(d.routing);
   if (routing) out.routing = routing;
   const hiddenTests = hiddenTestsResultOf(d.hiddenTests);
-  if (hiddenTests) out.hiddenTests = hiddenTests;
+  if (hiddenTests) {
+    // Only the dispatch record can attest to a predeclared suite size.
+    delete hiddenTests.expectedTotal;
+    const expected = job.benchmarkHiddenTests?.expectedTotal;
+    if (expected !== undefined) hiddenTests.expectedTotal = expected;
+    out.hiddenTests = hiddenTests;
+  }
   if (Array.isArray(d.adapters) && d.adapters.length <= 16) out.adapters = [...new Set(d.adapters.filter((a): a is string => typeof a === 'string' && Object.hasOwn(SUPPORTED_AGENT_KEY_ENV, a)))].sort();
   return Object.keys(out).length ? out : undefined;
 }

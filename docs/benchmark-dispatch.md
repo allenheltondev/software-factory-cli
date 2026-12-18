@@ -124,9 +124,27 @@ Use a pinned entry point from the hidden ref and include its configuration in
 `paths`. For example, set `command` to `sh tests/hidden/run.sh` and
 `expectedTotal` to the known positive test count inside `hiddenTests`.
 An empty, unrecognized or partially skipped zero-exit summary returns `error`.
-With the optional count, a shorter passing suite also returns `error`.
-Counts come from command output, so use a trusted test launcher and avoid
-delegating test selection to scripts controlled by the submission.
+Ranked comparisons require `expectedTotal` (an integer from 1 through 10,000,000).
+A shorter passing suite returns `error`. The broker takes the expected count
+from the stored dispatch and publishes it in `quality.hiddenTests.expectedTotal`.
+Without it, observed results are descriptive only.
+For pinned runs the launcher must write the test summary to file descriptor 3.
+Ordinary stdout and stderr are diagnostic only. Use a trusted launcher from
+the hidden ref. Close descriptor 3 on submission processes and derive the
+summary from the launcher's own checks. For example, a hidden shell script
+testing two exit statuses can use the following pattern.
+
+```sh
+passed=0
+for scenario in empty populated; do
+  if ./app "$scenario" 3>&-; then passed=$((passed + 1)); fi
+done
+printf 'Tests: %s failed, %s passed, 2 total\n' "$((2 - passed))" "$passed" >&3
+test "$passed" -eq 2
+```
+
+Descriptor separation prevents accidental log matches. It does not isolate
+a malicious process from a grader running under the same user.
 
 The reviewer scores implementation, tests, security and conventions from 0 to 4.
 Each dimension needs a recognized evidence reference. The event carries only

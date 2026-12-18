@@ -78,6 +78,7 @@ describe('the hidden tests outcome', () => {
   it('reads passed, failed and harness errors', () => {
     expect(hiddenTestsSpecOf(spec({ expectedTotal: 0 }))).toBeNull();
     expect(hiddenTestsSpecOf(spec({ expectedTotal: 2 }))).toEqual(spec({ expectedTotal: 2 }));
+    expect(hiddenTestsOutcome({ code: 0, output: ' Tests  1 passed (1)\n' })).toEqual({ status: 'passed', passed: 1, failed: 0, total: 1 });
     expect(hiddenTestsOutcome({ code: 0, output: ' Tests  1 passed (1)\n', expectedTotal: 2 }).status).toBe('error');
     for (const output of ['', 'No tests found', ' Tests  1 passed | 1 skipped (2)\n']) {
       expect(hiddenTestsOutcome({ code: 0, output }).status).toBe('error');
@@ -162,6 +163,18 @@ function hiddenDeps(extra = {}) {
 const onLinuxLikeHost = process.platform !== 'win32';
 
 describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
+  it('uses only the pinned grader report, ignoring ordinary passing output', async () => {
+    const { hidden, url } = remote();
+    const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
+    const { deps } = hiddenDeps({ githubUrl: url });
+    const run = (command) => runHiddenTests({
+      isolationEnforced: true, spec: spec({ sha: hidden, expectedTotal: 2, command }),
+      summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000,
+    }, deps);
+    expect(await run('sh tests/hidden/run.sh 3>&-')).toMatchObject({ status: 'error' });
+    expect(await run('sh tests/hidden/run.sh >&3')).toMatchObject({ status: 'passed', total: 2 });
+  });
+
   it('overlays only the given paths onto the pull request head in a scratch checkout and runs the command in the sandbox', async () => {
     const { bare, head, hidden, url } = remote();
     const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
@@ -281,7 +294,7 @@ async function benchJob({ enforced }) {
       resultKeyPrefix: 'results/d/', configPrefix: 'config/', secrets: { githubAppPrivateKey: 'key', agentEnv: 'env' },
       maximumDurationSeconds: 7200, watchdogReserveSeconds: 300, launchedAt: new Date().toISOString(),
       ...(enforced ? {} : { agentIsolation: 'disabled' }),
-      benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, hiddenTests: spec({ sha: hidden }),
+      benchmark: { runId: 'pilot', caseId: 'case-1', arm: 'fast' }, hiddenTests: spec({ sha: hidden, expectedTotal: 2, command: 'sh tests/hidden/run.sh >&3' }),
     },
   }, {
     ...deps,

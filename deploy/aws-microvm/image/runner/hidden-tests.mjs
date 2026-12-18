@@ -90,7 +90,7 @@ export function hiddenTestsOutcome({ code, output, expectedTotal }) {
   if (code === 0) {
     if (parsed?.failed > 0) return { status: 'failed', ...counts };
     if (expectedTotal !== undefined && parsed?.total !== expectedTotal) return { status: 'error', ...counts };
-    // Missing summaries, filtered suites and skipped cases cannot prove a pass.
+    // Without a pinned total, a positive summary is descriptive only.
     return { status: parsed?.passed > 0 && parsed.passed === parsed.total ? 'passed' : 'error', ...counts };
   }
   return { status: parsed && parsed.failed === 0 ? 'error' : 'failed', ...counts };
@@ -212,12 +212,16 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
     if (stopped) return fail('the microVM is terminating');
     if (left < MIN_RUN_MS) return fail('not enough time is left before the watchdog');
     const user = deps.jobUser.uid !== undefined && deps.jobUser.gid !== undefined ? `${deps.jobUser.uid}:${deps.jobUser.gid}` : undefined;
-    const args = probeRunArgs({ name: `updraft-hidden-tests-${tag}`, image: iso.image, user, workdir: dir, command: ['/bin/sh', '-c', spec.command] });
+    // Reserve the captured stdout for the pinned grader's report. The trusted
+    // launcher closes fd 3 on submission processes, whose logs go to stderr.
+    const pinned = spec.expectedTotal !== undefined;
+    const command = pinned ? `exec 3>&1 1>&2\n${spec.command}` : spec.command;
+    const args = probeRunArgs({ name: `updraft-hidden-tests-${tag}`, image: iso.image, user, workdir: dir, command: ['/bin/sh', '-c', command] });
     const ranAt = now();
     const ran = await runAs(tracked, iso.runtime, args, { env: plainEnv(deps, { ...iso.runtimeEnv }), cwd: dir, timeoutMs: left });
     const durationMs = Math.max(0, now() - ranAt);
     const output = `${ran.stdout}\n${ran.stderr}`;
-    const result = { ...hiddenTestsOutcome({ code: ran.code, output, expectedTotal: spec.expectedTotal }), durationMs };
+    const result = { ...hiddenTestsOutcome({ code: ran.code, output: pinned ? ran.stdout : output, expectedTotal: spec.expectedTotal }), durationMs };
     const counts = result.total !== undefined ? `, ${result.passed} passed, ${result.failed} failed of ${result.total}` : '';
     deps.log(`hidden tests: ${result.status} (${ran.code === null ? 'no exit code: stopped at the time limit or could not start' : `exit ${ran.code}`}${counts}) in ${Math.round(durationMs / 1000)} s`);
     if (stopped) return fail('stopped: the microVM is terminating');

@@ -27,6 +27,7 @@ export const HIDDEN_TESTS_STATUSES = ['passed', 'failed', 'error', 'not-run'] as
 export type HiddenTestsStatus = (typeof HIDDEN_TESTS_STATUSES)[number];
 
 export interface HiddenTestsResult {
+  expectedTotal?: number;
   status: HiddenTestsStatus;
   passed?: number;
   failed?: number;
@@ -86,6 +87,8 @@ export function hiddenTestsResultOf(raw: unknown): HiddenTestsResult | undefined
     const n = count(r[name]);
     if (n !== undefined) out[name] = n;
   }
+  const expected = count(r.expectedTotal);
+  if (expected) out.expectedTotal = expected;
   const duration = count(r.durationMs);
   if (duration !== undefined && duration <= 24 * 3600 * 1000) out.durationMs = duration;
   return out;
