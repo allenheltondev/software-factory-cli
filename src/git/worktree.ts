@@ -145,6 +145,8 @@ export interface PrepareRequest {
    * reviewer run reviews one commit). The branch is still fetched; the commit must then be in the clone.
    */
   atSha?: string | undefined;
+  /** Immutable builder starting point, independent of the PR target branch. */
+  benchmarkBaseSha?: string;
   branch: string;
   worktreePath: string;
   git?: string;
@@ -226,7 +228,13 @@ export function prepareJobWorktree(req: PrepareRequest): Promise<PreparedWorktre
     await assertValidBranchName(baseBranch, opts);
     await assertValidBranchName(branch, opts);
     let baseSha = await fetchBranch(remote.name, baseBranch, net);
-    if (req.atSha !== undefined && req.atSha !== baseSha) {
+    if (req.benchmarkBaseSha !== undefined) {
+      const pin = req.benchmarkBaseSha;
+      if (!/^[a-f0-9]{40}$/.test(pin)) throw new PrepareError('invalid benchmark base SHA');
+      if ((await tryCommit(pin, opts)) !== pin) await runGit(['fetch', '--no-tags', remote.name, pin], net);
+      if ((await tryCommit(pin, opts)) !== pin) throw new PrepareError(`benchmark base ${pin} unavailable`);
+      baseSha = pin;
+    } else if (req.atSha !== undefined && req.atSha !== baseSha) {
       if (!/^[0-9a-f]{40,64}$/.test(req.atSha) || (await tryCommit(req.atSha, opts)) !== req.atSha) {
         throw new PrepareError(`commit ${req.atSha} is not in ${checkoutPath} after fetching ${baseBranch} (now at ${baseSha}); the branch was rewritten`);
       }
@@ -242,6 +250,9 @@ export function prepareJobWorktree(req: PrepareRequest): Promise<PreparedWorktre
     await mkdir(dirname(worktreePath), { recursive: true });
     try {
       await addWorktree(worktreePath, branch, baseSha, opts);
+      if (req.benchmarkBaseSha && (await tryCommit('HEAD', { ...opts, cwd: worktreePath })) !== baseSha) {
+        throw new PrepareError(`benchmark checkout did not start at ${baseSha}`);
+      }
     } catch (err) {
       // Git can create the branch and worktree and still exit non-zero. Keep what it made
       // (failed runs stay inspectable; updraft clean leaves them alone) and say so.

@@ -29,6 +29,10 @@ describe('the hidden tests spec', () => {
   it('binds the same workflow, starting point, issue revision and grader across arms', () => {
     const summary = { workflowId: 'build', baseSha: 'a'.repeat(40), issueFingerprint: 'b'.repeat(16) };
     const digest = caseFingerprint(summary, spec());
+    const pinned = caseFingerprint(summary, spec(), summary.baseSha, 'build');
+    expect(pinned).toMatch(/^[a-f0-9]{64}$/);
+    expect(caseFingerprint({ ...summary, workflowId: 'other-arm' }, spec(), summary.baseSha, 'build')).toBe(pinned);
+    expect(caseFingerprint(summary, spec(), 'wrong', 'build')).toBeUndefined();
     expect(digest).toMatch(/^[a-f0-9]{64}$/);
     expect(caseFingerprint({ ...summary, headSha: 'different' }, spec())).toBe(digest);
     expect(caseFingerprint({ ...summary, workflowId: 'other' }, spec())).not.toBe(digest);

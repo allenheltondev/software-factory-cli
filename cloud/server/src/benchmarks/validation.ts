@@ -80,12 +80,12 @@ export const validationTargetOf = (raw: unknown): ValidationTarget | undefined =
 };
 
 /**
- * The job of a validation: one per case spec and pair of commits, so asking again answers the
+ * The job of a validation: one per repository issue, case spec and pair of commits, so asking again answers the
  * same job, and changing the tests (a new pinned sha), the base or the reference starts another.
  */
-export function validationJobIds(installationId: number, spec: object, target: ValidationTarget, attempt = 1) {
+export function validationJobIds(installationId: number, repositoryId: number, issue: number, spec: object, target: ValidationTarget, attempt = 1) {
   // Attempt 1 hashes without it; a retry after an error (#238 review) is attempt 2 and on.
-  const identity = ['validation', installationId, spec, target.base, target.reference, ...(attempt > 1 ? [attempt] : [])];
+  const identity = ['validation', installationId, repositoryId, issue, spec, target.base, target.reference, ...(attempt > 1 ? [attempt] : [])];
   const hash = createHash('sha256').update(JSON.stringify(identity)).digest();
   return { jobId: `job_${hash.subarray(0, 12).toString('base64url')}`, deliveryId: `bench-validate-${hash.toString('hex').slice(0, 40)}`, validationId: `val_${hash.subarray(0, 12).toString('base64url')}` };
 }
@@ -93,8 +93,8 @@ export function validationJobIds(installationId: number, spec: object, target: V
 /** How many times one spec and pair of commits may be run again after an error. */
 export const MAX_VALIDATION_ATTEMPTS = 10;
 
-const JOB_OF_VALIDATION = (validationId: string) => `job_${validationId.slice('val_'.length)}`;
-const VALIDATION_ID = /^val_[A-Za-z0-9_-]{16}$/;
+export const JOB_OF_VALIDATION = (validationId: string) => `job_${validationId.slice('val_'.length)}`;
+export const VALIDATION_ID = /^val_[A-Za-z0-9_-]{16}$/;
 
 export interface BenchmarkValidationDeps {
   installationId: number;
@@ -164,12 +164,12 @@ export function createBenchmarkValidation(deps: BenchmarkValidationDeps) {
     if (!baseSha || !referenceSha) return deny(404, 'commit_not_found');
     if (baseSha === referenceSha) return deny(400, 'base_is_reference');
     const target = { base: baseSha, reference: referenceSha };
-    // The same spec and commits answer the same validation, pending or finished: a result is a
+    // Within one repository issue, the same spec and commits answer the same validation. A result is a
     // fact about them. Only one that ended in `error` (it could not run: infrastructure, a
     // timeout) is run again, and only when asked to (`retry`), as a fresh attempt.
     let ids: ReturnType<typeof validationJobIds>;
     for (let attempt = 1; ; attempt++) {
-      ids = validationJobIds(deps.installationId, hiddenTests, target, attempt);
+      ids = validationJobIds(deps.installationId, repo.id, issue, hiddenTests, target, attempt);
       if (!(await deps.store.getJob(ids.jobId))) break;
       const seen = await view(ids.validationId);
       const failed = 'state' in seen && seen.state === 'finished' && seen.result?.status === 'error';

@@ -304,7 +304,7 @@ const loginsOfRoute = (route: string): NativeProvider[] => (route === 'standard'
 export interface LaunchRequest {
   /** Server-owned workflow provenance, used by durable recovery after job retention expires. */
   workflowIssue?: number;
-  benchmark?: { identity: BenchmarkIdentity; configVersion: number; configYaml: string; agent: string; workflow: string; hiddenTests?: HiddenTestsSpec;
+  benchmark?: { baseSha?: string; validationId?: string; identity: BenchmarkIdentity; configVersion: number; configYaml: string; agent: string; workflow: string; hiddenTests?: HiddenTestsSpec;
     /** The key the arm's agent needs; absent for a validation (#236), which runs no agent and is handed none. */
     agentKey?: string;
     /** A case validation (#236): no agent runs; the hidden tests run at these two commits instead. */
@@ -410,6 +410,9 @@ export function createLauncher(deps: LaunchDeps) {
     const eventName = req.eventName ?? 'issues';
     const isIssue = eventName === 'issues';
     const benchmark = req.benchmark;
+    if (benchmark && !benchmark.validation && !/^[a-f0-9]{40}$/.test(benchmark.baseSha ?? '')) {
+      return { status: 400, disposition: 'invalid_base_sha' };
+    }
     if (benchmark ? (!isIssue || req.installationId !== deps.benchmarkInstallationId ||
       req.payload.label?.name !== BENCHMARK_LABEL || !req.jobId)
       : req.installationId === deps.benchmarkInstallationId || isBenchmarkLabel(req.payload.label?.name)) return skip('not_dispatched');
@@ -888,7 +891,10 @@ export function createLauncher(deps: LaunchDeps) {
       repository: decision.repository,
       repositoryId: decision.repositoryId,
       configVersion,
-      ...(benchmark ? { benchmark: benchmark.identity, benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow, ...(benchmark.hiddenTests ? { benchmarkHiddenTests: benchmark.hiddenTests } : {}), ...(benchmark.judge ? { benchmarkJudge: benchmark.judge.agent } : {}), ...(benchmark.validation ? { benchmarkValidation: benchmark.validation } : {}) } : {}),
+      ...(benchmark ? { benchmark: benchmark.identity,
+        ...(benchmark.baseSha ? { benchmarkBaseSha: benchmark.baseSha } : {}),
+        ...(benchmark.validationId ? { benchmarkValidationId: benchmark.validationId } : {}),
+        benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow, ...(benchmark.hiddenTests ? { benchmarkHiddenTests: benchmark.hiddenTests } : {}), ...(benchmark.judge ? { benchmarkJudge: benchmark.judge.agent } : {}), ...(benchmark.validation ? { benchmarkValidation: benchmark.validation } : {}) } : {}),
       deliveryId: req.deliveryId,
       eventName,
       ...(native ? { native: { workerId: native.route.workerId, ...(native.route.generation ? { generation: native.route.generation } : {}), ...(workerMode?.routingVersion !== undefined ? { routingVersion: workerMode.routingVersion } : {}),

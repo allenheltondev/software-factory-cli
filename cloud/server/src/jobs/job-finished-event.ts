@@ -51,7 +51,11 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
   const steps = stepsOf(value(detail.steps));
   const telemetry = telemetryOf(value(detail.telemetry))?.totals;
   // #224's benchmark hidden tests are kept beside the rest (detail.hiddenTests) and reported in `quality`.
+  const benchmark = benchmarkIdentityOf(value(row.benchmark));
+  const pin = row.benchmarkBaseSha?.S;
   const quality = qualityOf(value(detail.quality), { hiddenTests: hiddenTestsResultOf(value(detail.hiddenTests)) });
+  const baseStatus = !pin ? 'legacy_unpinned' : quality?.startingSha === pin ? 'verified' : 'incomparable';
+  if (benchmark && baseStatus === 'incomparable' && quality) delete quality.caseFingerprint;
   return {
     schemaVersion: 1,
     stack,
@@ -80,7 +84,8 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
       toolCalls: telemetry.toolCalls, toolErrors: telemetry.toolErrors, durationMs: telemetry.durationMs,
     },
     retriedAs: row.retriedAs?.S ?? null,
-    benchmark: benchmarkIdentityOf(value(row.benchmark)) ?? null,
+    benchmark: benchmark ?? null,
+    ...(benchmark ? { benchmarkBase: { status: baseStatus, ...(pin ? { sha: pin } : {}) } } : {}),
     // Counts only; a job with none of them (an older one) has no `quality` key at all.
     ...(quality ? { quality } : {}),
   };

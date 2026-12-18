@@ -92,6 +92,16 @@ describe('finished job enrichment', () => {
     const { detail: _detail, ...summary } = row;
     const benchmark = { M: { runId: { S: 'pilot' }, caseId: { S: 'issue-17' }, arm: { S: 'fast' } } };
     const image = { ...summary, outcome: { S: 'launch_failed' }, benchmark };
+    expect(jobFinishedDetail(image, 'test')).toMatchObject({ benchmarkBase: { status: 'legacy_unpinned' } });
+    const pinned = { ...image, benchmarkBaseSha: { S: 'a'.repeat(40) }, detail: { M: { quality: { M: {
+      startingSha: { S: 'b'.repeat(40) }, caseFingerprint: { S: 'c'.repeat(64) },
+    } } } } };
+    expect(jobFinishedDetail(pinned, 'test')).toMatchObject({ benchmarkBase: { status: 'incomparable' } });
+    expect(jobFinishedDetail(pinned, 'test')).not.toHaveProperty('quality.caseFingerprint');
+    pinned.benchmarkBaseSha.S = 'b'.repeat(40);
+    expect(jobFinishedDetail(pinned, 'test')).toMatchObject({
+      benchmarkBase: { status: 'verified' }, quality: { startingSha: 'b'.repeat(40), caseFingerprint: 'c'.repeat(64) },
+    });
     await expect(enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true))
       .resolves.toMatchObject([{ outcome: 'launch_failed', benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } }]);
   });

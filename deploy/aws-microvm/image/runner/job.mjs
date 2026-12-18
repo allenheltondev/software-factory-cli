@@ -517,7 +517,7 @@ export async function runJob(request, deps) {
   }
   // A benchmark case's hidden tests (#224, hidden-tests.mjs): only now that run-event, and every
   // agent step in it, has exited. A job that never got to a pull request head reports not-run.
-  if (payload.benchmark) result.caseFingerprint = caseFingerprint(result.summary, payload.hiddenTests);
+  if (payload.benchmark) result.caseFingerprint = caseFingerprint(result.summary, payload.hiddenTests, payload.benchmarkBaseSha, payload.benchmarkWorkflow);
   if (payload.validation) {
     result.validation = await timed('validation', {}, async (step) => {
       const ran = await runValidation(
@@ -872,6 +872,7 @@ export function finishDetail(result) {
 export function qualityOf(result) {
   const quality = {};
   const review = result.summary?.loop?.finalReview;
+  if (result.benchmark && /^[a-f0-9]{40}$/.test(result.summary?.baseSha)) quality.startingSha = result.summary.baseSha;
   if (result.benchmark && result.caseFingerprint) {
     quality.caseFingerprint = result.caseFingerprint;
     if (review?.rubric) quality.rubric = review.rubric;
@@ -1079,6 +1080,7 @@ function jobEnvironment(payload, stateDir, agentEnv, deps) {
     LANG: baseEnv.LANG ?? 'C.UTF-8',
     // Updraft reads its config from $UPDRAFT_HOME/config.yaml and keeps its state there.
     UPDRAFT_HOME: stateDir,
+    ...(payload.benchmarkBaseSha ? { UPDRAFT_BENCHMARK_BASE_SHA: payload.benchmarkBaseSha } : {}),
     ...agentEnv,
   };
   if (baseEnv.TZ) env.TZ = baseEnv.TZ;
@@ -1291,12 +1293,13 @@ async function retry(operation, deps, attempts = 3) {
 }
 
 /** Bind the shared inputs without exposing issue text or the hidden command. */
-export function caseFingerprint(summary, hidden) {
+export function caseFingerprint(summary, hidden, pin, workflow) {
+  if (pin && (summary?.baseSha !== pin || !workflow)) return undefined;
   if (!summary?.baseSha || !summary.issueFingerprint) return undefined;
   const { workflowId, baseSha, issueFingerprint, loop } = summary;
   const reviewed = loop?.finalReview?.issueFingerprint;
   if (reviewed && reviewed !== issueFingerprint) return undefined;
   return createHash('sha256').update(JSON.stringify([
-    'v1', workflowId, baseSha, issueFingerprint, hidden?.sha, hidden?.paths, hidden?.command, hidden?.expectedTotal,
+    pin ? 'v2' : 'v1', pin ? workflow : workflowId, baseSha, issueFingerprint, hidden?.sha, hidden?.paths, hidden?.command, hidden?.expectedTotal,
   ])).digest('hex');
 }

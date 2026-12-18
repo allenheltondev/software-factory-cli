@@ -3,7 +3,7 @@
 // the live executor, verification and the publisher, prints one summary and returns an exit code.
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stringify } from 'yaml';
 import { fakeAdapter } from '../../test/fake-adapter.js';
 import { FakeLoopGitHub } from '../../test/fake-loop-github.js';
@@ -198,6 +198,20 @@ const JOB_ID = eventJobId(REPO_ID, 'wf', String(EVENT_ID));
 const BRANCH = `updraft/issue-${ISSUE}-${JOB_ID}`;
 
 describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
+  it('publishes the benchmark branch directly from the pin even after main moves', async () => {
+    const w = world();
+    const pin = remoteHead(w.f, 'main');
+    w.f.pushCommit('main', 'later.txt', 'not in the benchmark');
+    vi.stubEnv('UPDRAFT_BENCHMARK_BASE_SHA', pin);
+    try {
+      const { summary } = await vm(w, 'pinned').run({ deliveryId: 'pinned' });
+      expect(summary).toMatchObject({ baseSha: pin, publication: 'published' });
+      expect(w.f.git(w.f.remoteDir, 'rev-parse', BRANCH + '^')).toBe(pin);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('clones, runs the agent, verifies, publishes, prints one summary and exits 0; a second run of the event does nothing', async () => {
     const w = world();
     const first = vm(w, 'vm one');
