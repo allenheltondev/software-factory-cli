@@ -3,9 +3,10 @@ import { parse, stringify } from 'yaml';
 import { configSchema } from '../../../../src/config/schema.js';
 import type { LaunchRequest } from '../jobs/launch.js';
 import type { ConfigVersion, Job, JobSummary, Tenant } from '../store/store.js';
+import type { BenchmarkValidationResult } from './validation.js';
 import { BENCHMARK_LABEL } from './config.js';
 import {
-  createBenchmarkValidation, storedValidationOf, validRef, validationJobIds, validationResultOf, validationStatus, validationTargetOf,
+  MAX_VALIDATION_ATTEMPTS, createBenchmarkValidation, storedValidationOf, validRef, validationJobIds, validationResultOf, validationStatus, validationTargetOf,
 } from './validation.js';
 
 const BASE = 'b'.repeat(40);
@@ -32,14 +33,21 @@ const config = () => configSchema.parse({
   },
 });
 
-function setup(overrides: { job?: Partial<Job> | null; summary?: Partial<JobSummary> | null } = {}) {
+function setup(overrides: {
+  job?: Partial<Job> | null;
+  summary?: Partial<JobSummary> | null;
+  /** By job id, in place of `job` and `summary`: what each attempt left. */
+  jobs?: Record<string, { job: Partial<Job>; summary: Partial<JobSummary> }>;
+} = {}) {
   const github = {
     repositoryIsPrivate: vi.fn(async () => true),
     commitSha: vi.fn(async (_repo: string, ref: string) => (ref === 'main' ? BASE : ref === 'solution/retry' ? REFERENCE : null)),
   };
   const launch = vi.fn(async (req: LaunchRequest) => ({ status: 202, disposition: 'launched', jobId: req.jobId }));
-  const getJob = vi.fn(async (): Promise<Job | null> => (overrides.job === undefined ? null : (overrides.job as Job | null)));
-  const getJobSummary = vi.fn(async (): Promise<JobSummary | null> => (overrides.summary ?? null) as JobSummary | null);
+  const getJob = vi.fn(async (jobId: string): Promise<Job | null> => (overrides.jobs ? ((overrides.jobs[jobId]?.job ?? null) as Job | null)
+    : overrides.job === undefined ? null : (overrides.job as Job | null)));
+  const getJobSummary = vi.fn(async (_i: number, jobId: string): Promise<JobSummary | null> => (overrides.jobs ? ((overrides.jobs[jobId]?.summary ?? null) as JobSummary | null)
+    : (overrides.summary ?? null) as JobSummary | null));
   const validation = createBenchmarkValidation({
     installationId: 42,
     repositoryId: 1,
@@ -75,6 +83,21 @@ describe('validation status', () => {
     expect(validationStatus(run('error'), good, 8)).toBe('error');
     expect(validationStatus(run('not-run'), good, 8)).toBe('error');
     expect(validationStatus(run('failed'), run('error'), 8)).toBe('error');
+  });
+
+  it('enforces the pinned count itself: a "passed" report proves nothing without it', () => {
+    const base = run('failed');
+    // No counts, or counts that do not add up: not valid, whatever the status says.
+    expect(validationStatus(base, run('passed'), 8)).toBe('error');
+    expect(validationStatus(base, run('passed', { passed: 8, total: 8 }), 8)).toBe('error');
+    expect(validationStatus(base, run('passed', { passed: 7, failed: 0, total: 8 }), 8)).toBe('error');
+    expect(validationStatus(base, run('passed', { passed: 8, failed: 0 }), 8)).toBe('error');
+    // A failing count is a failure, whatever the status says.
+    expect(validationStatus(base, run('passed', { passed: 7, failed: 1, total: 8 }), 8)).toBe('fails_on_reference');
+    // A clean pass of another count, even one reported as "passed".
+    expect(validationStatus(base, run('passed', { passed: 9, failed: 0, total: 9 }), 8)).toBe('count_mismatch');
+    // Every expected test passing with a non-zero exit is not a pass.
+    expect(validationStatus(base, run('error', { passed: 8, failed: 0, total: 8 }), 8)).toBe('error');
   });
 
   it('is worked out again from what the runner sent, never taken from it', () => {
@@ -139,6 +162,58 @@ describe('requesting a validation', () => {
     expect(launch).not.toHaveBeenCalled();
   });
 
+  describe('after an error', () => {
+    const target = { base: BASE, reference: REFERENCE };
+    const attempt = (n: number) => validationJobIds(42, hiddenTests, target, n);
+    const finished = (n: number, result: unknown, outcome = 'succeeded') => ({
+      [attempt(n).jobId]: {
+        job: { installationId: 42, jobId: attempt(n).jobId, repository: 'owner/sandbox', issue: 17, status: 'finished' as const, outcome, benchmarkValidation: target },
+        summary: { status: 'finished' as const, outcome, ...(result ? { detail: { validation: result as BenchmarkValidationResult } } : {}) },
+      },
+    });
+    const errored = { status: 'error', base: { status: 'error' }, reference: { status: 'error' } };
+
+    it('keeps the first attempt\'s id, and gives each retry its own', () => {
+      expect(attempt(1)).toEqual(validationJobIds(42, hiddenTests, target));
+      expect(new Set([1, 2, 3].map((n) => attempt(n).jobId)).size).toBe(3);
+    });
+
+    it('answers the error unless asked to retry, then runs a fresh attempt', async () => {
+      const { validation, launch } = setup({ jobs: finished(1, errored) });
+      expect(await validation.request(body())).toMatchObject({ status: 200, validationId: attempt(1).validationId, result: errored });
+      expect(launch).not.toHaveBeenCalled();
+      expect(await validation.request(body({ retry: true }))).toMatchObject({ status: 202, validationId: attempt(2).validationId });
+      expect(launch.mock.calls[0]![0]).toMatchObject({ jobId: attempt(2).jobId, deliveryId: attempt(2).deliveryId });
+    });
+
+    it('counts a job that reported nothing as an error too, and skips past earlier failed attempts', async () => {
+      const { validation, launch } = setup({ jobs: { ...finished(1, undefined, 'runner_error'), ...finished(2, errored) } });
+      expect(await validation.request(body({ retry: true }))).toMatchObject({ status: 202, validationId: attempt(3).validationId });
+      expect(launch).toHaveBeenCalledTimes(1);
+    });
+
+    it('never runs again a validation pending or with a real result, retry or not', async () => {
+      const valid = { status: 'passes_on_base', base: { status: 'passed', passed: 8, failed: 0, total: 8 }, reference: { status: 'passed', passed: 8, failed: 0, total: 8 } };
+      for (const jobs of [finished(1, valid), { ...finished(1, errored), ...finished(2, valid) }]) {
+        const { validation, launch } = setup({ jobs });
+        expect(await validation.request(body({ retry: true }))).toMatchObject({ status: 200, result: { status: 'passes_on_base' } });
+        expect(launch).not.toHaveBeenCalled();
+      }
+      const running = finished(1, undefined);
+      running[attempt(1).jobId]!.summary = { status: 'launched' } as never;
+      const { validation, launch } = setup({ jobs: running });
+      expect(await validation.request(body({ retry: true }))).toMatchObject({ status: 200, state: 'pending' });
+      expect(launch).not.toHaveBeenCalled();
+    });
+
+    it('stops after the last attempt', async () => {
+      const jobs = Object.assign({}, ...Array.from({ length: MAX_VALIDATION_ATTEMPTS }, (_, i) => finished(i + 1, errored)));
+      const { validation, launch } = setup({ jobs });
+      expect(await validation.request(body({ retry: true }))).toEqual({ status: 409, disposition: 'validation_retries_exhausted' });
+      expect(launch).not.toHaveBeenCalled();
+    });
+  });
+
   it('refuses what is not a validation it can run', async () => {
     const { validation, launch } = setup();
     const refusals: [unknown, number, string][] = [
@@ -148,6 +223,7 @@ describe('requesting a validation', () => {
       [body({ base: '../x' }), 400, 'invalid_validation'],
       [body({ issue: 0 }), 400, 'invalid_validation'],
       [body({ actor: '-x' }), 400, 'invalid_validation'],
+      [body({ retry: 'yes' }), 400, 'invalid_validation'],
       [body({ workflow: 'normal' }), 404, 'benchmark_workflow_not_found'],
       [body({ repository: 'owner/other' }), 404, 'benchmark_workflow_not_found'],
       [body({ base: 'gone' }), 404, 'commit_not_found'],

@@ -44,10 +44,14 @@ The job runs the hidden tests in the same sandbox and with the same rules as gra
 - at `reference`, where they must pass with exactly `expectedTotal` tests.
 
 It answers `202` with a `validationId`. Asking again with the same tests and commits answers the
-same validation (`200`). Read it with `GET <ApiUrl>/api/benchmark/validations/<validationId>`:
+same validation (`200`), pending or finished. The one exception is a validation that finished
+with `error` (it could not run). Add `"retry": true` and it runs again as a new attempt with
+its own `validationId`, up to 10 attempts (`409 validation_retries_exhausted` after that). Read it with `GET <ApiUrl>/api/benchmark/validations/<validationId>`:
 `state` is `pending`, then `finished` with a `result`:
 - `status`: `valid`, `passes_on_base`, `fails_on_reference`, `count_mismatch` (a clean pass of
-  another number of tests), or `error` (it could not run, with a `reason` when the job reported nothing);
+  another number of tests), or `error` (it could not run, with a `reason` when the job reported nothing).
+  `valid` needs counts: every one of exactly `expectedTotal` tests passed and none failed. A
+  report of "passed" without counts that add up is an `error`;
 - `base` and `reference`: each run's status and counts.
 
 With Job Finished events turned on, a finished validation is also published as a

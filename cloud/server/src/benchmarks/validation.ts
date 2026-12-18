@@ -37,11 +37,14 @@ export function validationStatus(base: HiddenTestsResult, reference: HiddenTests
   const baseClean = base.status === 'passed' || (base.status === 'error' && base.failed === 0 && (base.passed ?? 0) > 0);
   if (baseClean) return 'passes_on_base';
   if (base.status !== 'failed') return 'error';
-  if (reference.status === 'passed') return 'valid';
-  if (reference.status === 'failed') return 'fails_on_reference';
+  if (reference.status === 'failed' || (reference.failed ?? 0) > 0) return 'fails_on_reference';
+  // The pinned count is checked here, not taken from the runner's word: a pass is every one of
+  // exactly `expectedTotal` tests, counted, and none failed.
+  const clean = reference.failed === 0 && reference.total !== undefined && reference.passed === reference.total;
+  if (!clean) return 'error';
   // A clean pass of a different number of tests: the suite or `expectedTotal` is wrong.
-  if (reference.status === 'error' && reference.failed === 0 && reference.total !== undefined && reference.total !== expectedTotal) return 'count_mismatch';
-  return 'error';
+  if (reference.total !== expectedTotal) return 'count_mismatch';
+  return reference.status === 'passed' ? 'valid' : 'error';
 }
 
 /** The runner's report of a validation, as the broker keeps it: the status is worked out again here. */
@@ -80,10 +83,15 @@ export const validationTargetOf = (raw: unknown): ValidationTarget | undefined =
  * The job of a validation: one per case spec and pair of commits, so asking again answers the
  * same job, and changing the tests (a new pinned sha), the base or the reference starts another.
  */
-export function validationJobIds(installationId: number, spec: object, target: ValidationTarget) {
-  const hash = createHash('sha256').update(JSON.stringify(['validation', installationId, spec, target.base, target.reference])).digest();
+export function validationJobIds(installationId: number, spec: object, target: ValidationTarget, attempt = 1) {
+  // Attempt 1 hashes without it; a retry after an error (#238 review) is attempt 2 and on.
+  const identity = ['validation', installationId, spec, target.base, target.reference, ...(attempt > 1 ? [attempt] : [])];
+  const hash = createHash('sha256').update(JSON.stringify(identity)).digest();
   return { jobId: `job_${hash.subarray(0, 12).toString('base64url')}`, deliveryId: `bench-validate-${hash.toString('hex').slice(0, 40)}`, validationId: `val_${hash.subarray(0, 12).toString('base64url')}` };
 }
+
+/** How many times one spec and pair of commits may be run again after an error. */
+export const MAX_VALIDATION_ATTEMPTS = 10;
 
 const JOB_OF_VALIDATION = (validationId: string) => `job_${validationId.slice('val_'.length)}`;
 const VALIDATION_ID = /^val_[A-Za-z0-9_-]{16}$/;
@@ -131,14 +139,14 @@ export function createBenchmarkValidation(deps: BenchmarkValidationDeps) {
 
   async function request(raw: unknown): Promise<(LaunchResult & { validationId?: string }) | ValidationView> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return deny(400, 'invalid_validation');
-    const { repository, issue, workflow, actor, hiddenTests: hidden, base, reference, ...rest } = raw as Record<string, unknown>;
+    const { repository, issue, workflow, actor, hiddenTests: hidden, base, reference, retry, ...rest } = raw as Record<string, unknown>;
     const hiddenTests = hiddenTestsSpecOf(hidden);
     if (Object.keys(rest).length || !hiddenTests || hiddenTests.expectedTotal === undefined ||
       typeof repository !== 'string' || !/^[\w.-]{1,100}\/[\w.-]{1,100}$/.test(repository) ||
       typeof issue !== 'number' || !Number.isSafeInteger(issue) || issue < 1 ||
       typeof workflow !== 'string' || workflow.length < 1 || workflow.length > 160 ||
       typeof actor !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(actor) ||
-      !validRef(base) || !validRef(reference)) return deny(400, 'invalid_validation');
+      !validRef(base) || !validRef(reference) || (retry !== undefined && typeof retry !== 'boolean')) return deny(400, 'invalid_validation');
     const tenant = await deps.store.getTenant(deps.installationId, { consistent: true });
     if (tenant?.status !== 'active') return deny(404, 'benchmark_unavailable');
     const version = tenant.activeConfigVersion;
@@ -156,9 +164,18 @@ export function createBenchmarkValidation(deps: BenchmarkValidationDeps) {
     if (!baseSha || !referenceSha) return deny(404, 'commit_not_found');
     if (baseSha === referenceSha) return deny(400, 'base_is_reference');
     const target = { base: baseSha, reference: referenceSha };
-    const ids = validationJobIds(deps.installationId, hiddenTests, target);
-    const existing = await deps.store.getJob(ids.jobId);
-    if (existing) return { ...(await view(ids.validationId)), status: 200 };
+    // The same spec and commits answer the same validation, pending or finished: a result is a
+    // fact about them. Only one that ended in `error` (it could not run: infrastructure, a
+    // timeout) is run again, and only when asked to (`retry`), as a fresh attempt.
+    let ids: ReturnType<typeof validationJobIds>;
+    for (let attempt = 1; ; attempt++) {
+      ids = validationJobIds(deps.installationId, hiddenTests, target, attempt);
+      if (!(await deps.store.getJob(ids.jobId))) break;
+      const seen = await view(ids.validationId);
+      const failed = 'state' in seen && seen.state === 'finished' && seen.result?.status === 'error';
+      if (!failed || retry !== true) return { ...seen, status: 200 };
+      if (attempt === MAX_VALIDATION_ATTEMPTS) return deny(409, 'validation_retries_exhausted');
+    }
     // The runner proves the sandbox around agents before it runs anything, so the job carries a
     // config with one: the workflow's first builder, never started and handed no key.
     const agent = builderPools(picked).flatMap((pool) => config.pools[pool]?.agents ?? []).find((profile) => config.agents[profile]?.enabled && config.agents[profile]?.model);
