@@ -510,6 +510,31 @@ describe('agent telemetry: Codex and the review loop', () => {
     expect(out.adapters).toEqual(['claude', 'codex']);
   });
 
+  it('leaves cached input tokens unknown, per run and for the job, when a run reports none', async () => {
+    const codexRun = async (t, runId, usage) => {
+      await t.step(runId, `${header({ runId, kind: 'review', agent: 'codex', adapter: 'codex', model: 'gpt-5-codex' })}\n`, 0);
+      await t.step(runId, codex.stream(codex.threadStarted(), codex.turnStarted()), 100);
+      await t.step(runId, codex.stream(codex.agentMessage('item_1', 'ok'), codex.turnCompleted(usage)), 1000);
+      await t.step(runId, '---- end of agent output ----\noutcome: succeeded\n', 10);
+    };
+    // No run says how much came from the cache: no zero is made up.
+    const none = setup();
+    await codexRun(none, 'run_1', { cached_input_tokens: undefined });
+    const unknown = await none.tracer.stop({ outcome: 'succeeded' });
+    expect(unknown.runs[0].cachedInputTokens).toBeNull();
+    expect(unknown.runs[0].usage.cachedInputTokens).toBeUndefined();
+    expect(unknown.totals).not.toHaveProperty('cachedInputTokens');
+    expect(unknown.totals.inputTokens).toBe(24763);
+
+    // One run reported, one did not: a sum over the one would read as the job's.
+    const partial = setup();
+    await codexRun(partial, 'run_1', {});
+    await codexRun(partial, 'run_2', { cached_input_tokens: undefined });
+    const out = await partial.tracer.stop({ outcome: 'succeeded' });
+    expect(out.runs.find((r) => r.runId === 'run_1').cachedInputTokens).toBe(24448);
+    expect(out.totals).not.toHaveProperty('cachedInputTokens');
+  });
+
   it('times a line by when it was written, across polls, and ignores what is not a run', async () => {
     const t = setup();
     fs.mkdirSync(path.join(t.runsDir, '..weird name'), { recursive: true });
