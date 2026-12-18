@@ -127,14 +127,15 @@ describe('validation inputs', () => {
     expect(validationTargetOf(undefined)).toBeUndefined();
   });
 
-  it('gives one job per spec and pair of commits', () => {
-    const a = validationJobIds(42, hiddenTests, { base: BASE, reference: REFERENCE });
+  it('gives one job per repository issue, spec and pair of commits', () => {
+    const a = validationJobIds(42, 1, 17, hiddenTests, { base: BASE, reference: REFERENCE });
+    expect(validationJobIds(42, 2, 17, hiddenTests, { base: BASE, reference: REFERENCE }).jobId).not.toBe(a.jobId);
     expect(a.jobId).toMatch(/^job_[A-Za-z0-9_-]{16}$/);
     expect(a.validationId).toBe(`val_${a.jobId.slice(4)}`);
     expect(a.deliveryId).toMatch(/^bench-validate-[0-9a-f]{40}$/);
-    expect(validationJobIds(42, hiddenTests, { base: BASE, reference: REFERENCE })).toEqual(a);
-    expect(validationJobIds(42, { ...hiddenTests, sha: 'd'.repeat(40) }, { base: BASE, reference: REFERENCE }).jobId).not.toBe(a.jobId);
-    expect(validationJobIds(42, hiddenTests, { base: REFERENCE, reference: BASE }).jobId).not.toBe(a.jobId);
+    expect(validationJobIds(42, 1, 17, hiddenTests, { base: BASE, reference: REFERENCE })).toEqual(a);
+    expect(validationJobIds(42, 1, 17, { ...hiddenTests, sha: 'd'.repeat(40) }, { base: BASE, reference: REFERENCE }).jobId).not.toBe(a.jobId);
+    expect(validationJobIds(42, 1, 17, hiddenTests, { base: REFERENCE, reference: BASE }).jobId).not.toBe(a.jobId);
   });
 });
 
@@ -142,7 +143,7 @@ describe('requesting a validation', () => {
   it('launches a benchmark job with no agent key, pinned to the resolved commits', async () => {
     const { validation, launch, github } = setup();
     const result = await validation.request(body());
-    const ids = validationJobIds(42, hiddenTests, { base: BASE, reference: REFERENCE });
+    const ids = validationJobIds(42, 1, 17, hiddenTests, { base: BASE, reference: REFERENCE });
     expect(result).toEqual({ status: 202, disposition: 'launched', jobId: ids.jobId, validationId: ids.validationId });
     expect(github.commitSha).toHaveBeenCalledWith('owner/sandbox', 'main');
     const [req] = launch.mock.calls[0]!;
@@ -155,6 +156,24 @@ describe('requesting a validation', () => {
     expect(Object.keys(parse(req.benchmark!.configYaml).agents)).toEqual(['fast']);
   });
 
+  it('reuses a successful validation only for the issue that requested it', async () => {
+    const target = { base: BASE, reference: REFERENCE };
+    const first = validationJobIds(42, 1, 17, hiddenTests, target);
+    const second = validationJobIds(42, 1, 18, hiddenTests, target);
+    const { validation, launch } = setup({ jobs: {
+      [first.jobId]: {
+        job: { installationId: 42, repositoryId: 1, jobId: first.jobId, repository: 'owner/sandbox', issue: 17,
+          status: 'finished', benchmarkValidation: target, benchmarkHiddenTests: hiddenTests },
+        summary: { status: 'finished', detail: { validation: { status: 'valid', base: { status: 'failed' }, reference: { status: 'passed' } } } },
+      },
+    } });
+
+    expect(await validation.request(body())).toMatchObject({ status: 200, validationId: first.validationId, result: { status: 'valid' } });
+    expect(await validation.request(body({ issue: 18, retry: true }))).toMatchObject({ status: 202, validationId: second.validationId });
+    expect(second.validationId).not.toBe(first.validationId);
+    expect(launch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ jobId: second.jobId, deliveryId: second.deliveryId }));
+  });
+
   it('answers the job already there for the same spec and commits', async () => {
     const { validation, launch } = setup({ job: { installationId: 42, jobId: 'job_x', repository: 'owner/sandbox', issue: 17, status: 'launched', benchmarkValidation: { base: BASE, reference: REFERENCE } } });
     const result = await validation.request(body());
@@ -164,7 +183,7 @@ describe('requesting a validation', () => {
 
   describe('after an error', () => {
     const target = { base: BASE, reference: REFERENCE };
-    const attempt = (n: number) => validationJobIds(42, hiddenTests, target, n);
+    const attempt = (n: number) => validationJobIds(42, 1, 17, hiddenTests, target, n);
     const finished = (n: number, result: unknown, outcome = 'succeeded') => ({
       [attempt(n).jobId]: {
         job: { installationId: 42, jobId: attempt(n).jobId, repository: 'owner/sandbox', issue: 17, status: 'finished' as const, outcome, benchmarkValidation: target },
@@ -174,7 +193,7 @@ describe('requesting a validation', () => {
     const errored = { status: 'error', base: { status: 'error' }, reference: { status: 'error' } };
 
     it('keeps the first attempt\'s id, and gives each retry its own', () => {
-      expect(attempt(1)).toEqual(validationJobIds(42, hiddenTests, target));
+      expect(attempt(1)).toEqual(validationJobIds(42, 1, 17, hiddenTests, target));
       expect(new Set([1, 2, 3].map((n) => attempt(n).jobId)).size).toBe(3);
     });
 
