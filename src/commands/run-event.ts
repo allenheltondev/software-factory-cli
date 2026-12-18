@@ -137,6 +137,7 @@ export interface RunEventJobSummary {
   /** The worker's own reason when the job did not succeed (or its publication failed). */
   error: string | null;
   branch: string | null;
+  issueFingerprint?: string;
   baseSha: string | null;
   headSha: string | null;
   commitCount: number | null;
@@ -488,6 +489,7 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
     error,
     branch: run?.summary?.branch ?? pub?.branch ?? null,
     baseSha: run?.summary?.baseSha ?? null,
+    ...(run?.summary?.issueFingerprint ? { issueFingerprint: run.summary.issueFingerprint } : {}),
     headSha: run?.summary?.headSha ?? pub?.headSha ?? null,
     commitCount: run?.summary?.commitCount ?? null,
     verification: summarizeVerification(run?.summary?.verification),

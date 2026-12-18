@@ -45,10 +45,10 @@ describe('finished job enrichment', () => {
   });
 
   it('carries a benchmark job\'s hidden tests as quality.hiddenTests, and no quality without them (#224)', async () => {
-    const hiddenTests = { M: { status: { S: 'passed' }, passed: { N: '10' }, failed: { N: '0' }, total: { N: '10' }, durationMs: { N: '41000' }, output: { S: 'never sent' } } };
+    const hiddenTests = { M: { status: { S: 'passed' }, expectedTotal: { N: '10' }, passed: { N: '10' }, failed: { N: '0' }, total: { N: '10' }, durationMs: { N: '41000' }, output: { S: 'never sent' } } };
     const image = { ...row, detail: { M: { ...row.detail.M, hiddenTests } } };
     const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true);
-    expect(event?.quality).toEqual({ hiddenTests: { status: 'passed', passed: 10, failed: 0, total: 10, durationMs: 41000 } });
+    expect(event?.quality).toEqual({ hiddenTests: { status: 'passed', expectedTotal: 10, passed: 10, failed: 0, total: 10, durationMs: 41000 } });
     expect(JSON.stringify(event)).not.toContain('never sent');
     const [plain] = await enrichFinishedJobs([record], 'test', async () => true);
     expect(JSON.parse(JSON.stringify(plain))).not.toHaveProperty('quality');
@@ -102,6 +102,12 @@ describe('finished job enrichment', () => {
 });
 
 describe('quality signals', () => {
+  it('keeps only a digest and bounded rubric scores', () => {
+    const rubric = { implementation: 4, tests: 2, security: 3, conventions: 0 };
+    const caseFingerprint = 'b'.repeat(64);
+    expect(qualityOf({ caseFingerprint, rubric: { ...rubric, evidence: 'private' } })).toEqual({ caseFingerprint, rubric });
+    expect(qualityOf({ caseFingerprint: 'bad', rubric: { ...rubric, security: 5 } })).toBeUndefined();
+  });
   const n = (v: number) => ({ N: String(v) });
   const counts = (o: Record<string, number>): Attribute => ({ M: Object.fromEntries(Object.entries(o).map(([k, v]) => [k, n(v)])) });
   const acceptance = { total: 5, met: 4, unmet: 0, unverified: 1, needsClarification: 0, optionalTotal: 2, optionalMet: 1 };

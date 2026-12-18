@@ -39,7 +39,7 @@ import { baseCheckSection, renderPrompt, renderRevisionPrompt, type BaseCheckPro
 import { dependencyMergedSection, dependencyProtocolSection, MAX_DEPENDENCY_WAITS, readDependency } from '../agents/dependency.js';
 import type { DeclaredDependency } from '../db/dependency-waits.js';
 import { renderReviewPrompt } from '../agents/review-prompt.js';
-import { extractCriteria, readAcceptanceReport } from '../agents/acceptance.js';
+import { issueFingerprint, extractCriteria, readAcceptanceReport } from '../agents/acceptance.js';
 import { coderAcceptanceSection } from '../agents/acceptance-prompt.js';
 import {
   acceptancePolicy,
@@ -711,6 +711,9 @@ export class LiveExecutor implements Executor {
     // it: for the reviewer to assess, and for the coding agent to implement and report on.
     const policy = acceptancePolicy(found.repo);
     const acceptance: AcceptanceSnapshot | null = policy ? extractCriteria(issue, policy) : null;
+    if (acceptance && typeof found.repo.review === 'object' && found.repo.review?.pool === 'benchmark-judge') {
+      acceptance.benchmark = true;
+    }
     // A reviewer's prompt names the base commit, which is only known once the clone was fetched (step 3).
     const reviewPrompt = (r: ReviewRunState, target: { baseBranch: string | null; baseSha: string | null }, baseCheck: BaseCheckPrompt | null = null) =>
       renderReviewPrompt(actionPrompt, issue, r.request, { headSha: r.request.headSha, baseBranch: target.baseBranch, baseSha: target.baseSha }, acceptance, baseCheck);
@@ -1278,6 +1281,7 @@ export class LiveExecutor implements Executor {
         untrustedWorktree: Boolean(box),
       });
       summary = detail.summary;
+      summary.issueFingerprint = issueFingerprint(issue);
       if (observedModel) summary.observedModel = observedModel;
       if (verification) summary.verification = verification;
       if (reviewResult) summary.review = reviewResult;

@@ -20,12 +20,14 @@ export interface HiddenTestsSpec {
   paths: string[];
   /** Run in the job's sandbox, in the overlaid checkout. */
   command: string;
+  expectedTotal?: number;
 }
 
 export const HIDDEN_TESTS_STATUSES = ['passed', 'failed', 'error', 'not-run'] as const;
 export type HiddenTestsStatus = (typeof HIDDEN_TESTS_STATUSES)[number];
 
 export interface HiddenTestsResult {
+  expectedTotal?: number;
   status: HiddenTestsStatus;
   passed?: number;
   failed?: number;
@@ -63,13 +65,14 @@ export function hiddenTestsPathOk(raw: unknown): raw is string {
 export function hiddenTestsSpecOf(raw: unknown): HiddenTestsSpec | undefined | null {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const { ref, sha, paths, command, ...rest } = raw as Record<string, unknown>;
+  const { ref, sha, paths, command, expectedTotal, ...rest } = raw as Record<string, unknown>;
   if (Object.keys(rest).length) return null;
   if (!refOk(ref) || typeof sha !== 'string' || !SHA.test(sha)) return null;
   if (!Array.isArray(paths) || paths.length < 1 || paths.length > MAX_PATHS || !paths.every(hiddenTestsPathOk)) return null;
   // eslint-disable-next-line no-control-regex
   if (typeof command !== 'string' || command.trim() === '' || command.length > 1000 || /[\u0000-\u001f\u007f]/.test(command)) return null;
-  return { ref, sha, paths: [...paths], command };
+  if (expectedTotal !== undefined && (typeof expectedTotal !== 'number' || !Number.isSafeInteger(expectedTotal) || expectedTotal < 1 || expectedTotal > 10_000_000)) return null;
+  return { ref, sha, paths: [...paths], command, ...(expectedTotal === undefined ? {} : { expectedTotal }) };
 }
 
 const count = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 && v <= 10_000_000 ? v : undefined);
@@ -84,6 +87,8 @@ export function hiddenTestsResultOf(raw: unknown): HiddenTestsResult | undefined
     const n = count(r[name]);
     if (n !== undefined) out[name] = n;
   }
+  const expected = count(r.expectedTotal);
+  if (expected) out.expectedTotal = expected;
   const duration = count(r.durationMs);
   if (duration !== undefined && duration <= 24 * 3600 * 1000) out.durationMs = duration;
   return out;

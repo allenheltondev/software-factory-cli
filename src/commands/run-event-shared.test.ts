@@ -157,7 +157,7 @@ function vm(w: World, name: string, o: VmOptions = {}) {
       claude: { command: process.execPath, args: ['--mode', o.agentMode ?? 'success', '--received', w.received], env },
       codex: { command: process.execPath, args: o.reviewerArgs ?? ['--mode', 'review'], env },
     },
-    pools: { general: { agents: ['claude'] }, reviewers: { agents: ['codex'] } },
+    pools: { general: { agents: ['claude'] }, reviewers: { agents: ['codex'] }, 'benchmark-judge': { agents: ['codex'] } },
     actions: { 'implement-issue': { prompt: './prompts/implement.md', revisePrompt: './prompts/revise.md', reviewPrompt: './prompts/review.md', timeoutMinutes: 2 } },
     dispatch: { allowedActors: ['allen'] },
     repositories: {
@@ -427,7 +427,7 @@ describe('updraft run-event: the whole review loop in one run', { timeout: 180_0
 describe('updraft run-event: a benchmark arm with a fixed judge (#228)', { timeout: 180_000 }, () => {
   // What Updraft Cloud's pinBenchmarkConfig sets for a dispatch with `judge` (cloud/server/src/benchmarks/config.ts):
   // one reviewer in a pool of its own, acceptance criteria on, and nothing that acts on the verdict.
-  const JUDGED = { revise: false, review: { pool: 'reviewers', allowSameAgent: false, acceptance: 'enforce', suggestions: 'ignore' } };
+  const JUDGED = { revise: false, review: { pool: 'benchmark-judge', allowSameAgent: false, acceptance: 'enforce', suggestions: 'ignore' } };
   const CRITERIA = ['Please add a widget.', '', '## Acceptance', '- [ ] The widget exists', '- [ ] The widget is documented', '- [ ] The widget has a test', '- [ ] The widget is in the changelog'].join('\n');
 
   it.each([
@@ -473,6 +473,8 @@ describe('updraft run-event: a benchmark arm with a fixed judge (#228)', { timeo
       { kind: 'review', agent: 'codex', runId: reviewRun, adapter: 'codex', model: 'judge-model', effort: 'high', outcome: 'succeeded' },
     ]);
     expect(detail.steps).toHaveLength(2);
+    expect(r.summary.loop?.finalReview?.issueFingerprint).toBe(r.summary.issueFingerprint);
+    expect(r.summary.issueFingerprint).toMatch(/^[a-f0-9]{16}$/);
     expect(detail.quality).toMatchObject(finalReview);
     expect(detail.loop).toMatchObject({ rounds: 0, reviews: 1, verdict, merged: false });
 

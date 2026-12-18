@@ -5,6 +5,7 @@
 // operating system's process table comes in through `deps`, so this file is tested with
 // stand-ins (see ../../test/runner-job.test.mjs).
 /* global AbortController */
+import { createHash } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -509,6 +510,7 @@ export async function runJob(request, deps) {
   }
   // A benchmark case's hidden tests (#224, hidden-tests.mjs): only now that run-event, and every
   // agent step in it, has exited. A job that never got to a pull request head reports not-run.
+  if (payload.benchmark) result.caseFingerprint = caseFingerprint(result.summary, payload.hiddenTests);
   if (payload.hiddenTests) {
     result.hiddenTests = await timed('hidden_tests', {}, async (step) => {
       const ran = await runHiddenTests(
@@ -839,6 +841,10 @@ export function finishDetail(result) {
 export function qualityOf(result) {
   const quality = {};
   const review = result.summary?.loop?.finalReview;
+  if (result.benchmark && result.caseFingerprint) {
+    quality.caseFingerprint = result.caseFingerprint;
+    if (review?.rubric) quality.rubric = review.rubric;
+  }
   if (review?.acceptance && typeof review.acceptance === 'object') quality.acceptance = review.acceptance;
   if (review?.findings && typeof review.findings === 'object') quality.findings = review.findings;
   const verify = (result.telemetry?.runs ?? []).map((run) => run?.verify).filter((v) => v && typeof v === 'object').pop();
@@ -1251,4 +1257,15 @@ async function retry(operation, deps, attempts = 3) {
       await new Promise((resolve) => setTimeout(resolve, delayMs * attempt));
     }
   }
+}
+
+/** Bind the shared inputs without exposing issue text or the hidden command. */
+export function caseFingerprint(summary, hidden) {
+  if (!summary?.baseSha || !summary.issueFingerprint) return undefined;
+  const { workflowId, baseSha, issueFingerprint, loop } = summary;
+  const reviewed = loop?.finalReview?.issueFingerprint;
+  if (reviewed && reviewed !== issueFingerprint) return undefined;
+  return createHash('sha256').update(JSON.stringify([
+    'v1', workflowId, baseSha, issueFingerprint, hidden?.sha, hidden?.paths, hidden?.command, hidden?.expectedTotal,
+  ])).digest('hex');
 }

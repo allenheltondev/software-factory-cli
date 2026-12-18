@@ -110,3 +110,46 @@ share the platform concurrency limit. Benchmark state stays out of ordinary
 tenant Insights. The saved job summary and Job Finished event both carry
 `benchmark.runId`, `benchmark.caseId`, and `benchmark.arm`, and `benchmark.trial`
 when the request had one.
+
+## Comparable grades (v1)
+
+Give every arm an identical issue checklist, base commit, published configuration,
+workflow, judge and hidden suite. Use one explicit mandatory item per behavior.
+Reserve the pool name `benchmark-judge` for these reviews. The reviewer receives
+no builder acceptance report. It cannot add or waive scored items. A live check
+remains unverified until a person supplies evidence. Only use locally verifiable
+mandatory items for fully automated comparisons.
+
+Use a pinned entry point from the hidden ref and include its configuration in
+`paths`. For example, set `command` to `sh tests/hidden/run.sh` and
+`expectedTotal` to the known positive test count inside `hiddenTests`.
+An empty, unrecognized or partially skipped zero-exit summary returns `error`.
+Ranked comparisons require `expectedTotal` (an integer from 1 through 10,000,000).
+A shorter passing suite returns `error`. The broker takes the expected count
+from the stored dispatch and publishes it in `quality.hiddenTests.expectedTotal`.
+Without it, observed results are descriptive only.
+For pinned runs the launcher must write the test summary to file descriptor 3.
+Ordinary stdout and stderr are diagnostic only. Use a trusted launcher from
+the hidden ref. Close descriptor 3 on submission processes and derive the
+summary from the launcher's own checks. For example, a hidden shell script
+testing two exit statuses can use the following pattern.
+
+```sh
+passed=0
+for scenario in empty populated; do
+  if ./app "$scenario" 3>&-; then passed=$((passed + 1)); fi
+done
+printf 'Tests: %s failed, %s passed, 2 total\n' "$((2 - passed))" "$passed" >&3
+test "$passed" -eq 2
+```
+
+Descriptor separation prevents accidental log matches. It does not isolate
+a malicious process from a grader running under the same user.
+
+The reviewer scores implementation, tests, security and conventions from 0 to 4.
+Each dimension needs a recognized evidence reference. The event carries only
+these scores in `quality.rubric` and a SHA-256 digest in `quality.caseFingerprint`
+covering the grading version, base commit, issue fingerprint and hidden suite
+settings. The runner withholds both fields if builder and reviewer saw different
+issue revisions. Review text stays in the review. Redeploy the CLI, runner
+image and Cloud handlers together before starting a new graded run.

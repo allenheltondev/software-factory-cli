@@ -51,11 +51,12 @@ function pathOk(raw) {
 /** The spec the broker handed over, or null when it is not one this runner will run. */
 export function hiddenTestsSpecOf(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const { repository, ref, sha, paths, command } = raw;
+  const { repository, ref, sha, paths, command, expectedTotal } = raw;
   if (typeof repository !== 'string' || !REPOSITORY.test(repository) || !refOk(ref) || typeof sha !== 'string' || !SHA.test(sha)) return null;
   if (!Array.isArray(paths) || paths.length < 1 || paths.length > 50 || !paths.every(pathOk)) return null;
   if (typeof command !== 'string' || command.trim() === '' || command.length > 1000 || /[\u0000-\u001f\u007f]/.test(command)) return null;
-  return { repository, ref, sha, paths: [...paths], command };
+  if (expectedTotal !== undefined && (!Number.isSafeInteger(expectedTotal) || expectedTotal < 1 || expectedTotal > 10_000_000)) return null;
+  return { repository, ref, sha, paths: [...paths], command, ...(expectedTotal === undefined ? {} : { expectedTotal }) };
 }
 
 /**
@@ -80,13 +81,18 @@ export function finalPullRequest(summary) {
  * How a run of the command reads: `error` when it never ran as a test (killed at the time limit,
  * the sandbox could not start it, not found), or it exited non-zero with every counted test
  * passing; `failed` when it exited non-zero otherwise (a failing test, or code that does not
- * build), or printed a failing count; `passed` otherwise. Counts only when the output had a summary.
+ * build), or printed a failing count. A pass requires positive counts covering the suite.
  */
-export function hiddenTestsOutcome({ code, output }) {
+export function hiddenTestsOutcome({ code, output, expectedTotal }) {
   const parsed = parseTestOutput(output);
   const counts = parsed ? { passed: parsed.passed, failed: parsed.failed, total: parsed.total } : {};
   if (code === null || code === undefined || code === 125 || code === 126 || code === 127) return { status: 'error', ...counts };
-  if (code === 0) return { status: parsed?.failed > 0 ? 'failed' : 'passed', ...counts };
+  if (code === 0) {
+    if (parsed?.failed > 0) return { status: 'failed', ...counts };
+    if (expectedTotal !== undefined && parsed?.total !== expectedTotal) return { status: 'error', ...counts };
+    // Without a pinned total, a positive summary is descriptive only.
+    return { status: parsed?.passed > 0 && parsed.passed === parsed.total ? 'passed' : 'error', ...counts };
+  }
   return { status: parsed && parsed.failed === 0 ? 'error' : 'failed', ...counts };
 }
 
@@ -177,11 +183,13 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
     await fs.mkdir(dir, { mode: 0o700 });
     const { uid, gid } = deps.jobUser;
     if (uid !== undefined && gid !== undefined) await fs.chown(dir, uid, gid);
+    const head = summary.loop?.headSha ?? summary.headSha;
     const steps = [
       ['init', '-q', dir],
       ['-C', dir, 'fetch', '--no-tags', '--depth=1', '--quiet', `${base}/${spec.repository}.git`, `+refs/pull/${pr}/head:refs/updraft-hidden/head`, `+${spec.ref}:refs/updraft-hidden/tests`],
       // The grader revision is pinned: the ref must still point at the commit the dispatcher named.
       ['-C', dir, 'rev-parse', '--verify', '--quiet', 'refs/updraft-hidden/tests^{commit}'],
+      ...(head ? [['-C', dir, 'rev-parse', '--verify', '--quiet', 'refs/updraft-hidden/head^{commit}']] : []),
       ['-C', dir, 'checkout', '-q', '--detach', 'refs/updraft-hidden/head'],
       ['-C', dir, 'checkout', '-q', spec.sha, '--', ...spec.paths],
     ];
@@ -193,6 +201,10 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
       if (remaining < MIN_RUN_MS) return fail(`the time limit was reached before git ${name}`);
       const done = await runAs(tracked, git, args, { env: gitEnv, cwd: dir, timeoutMs: Math.min(GIT_TIMEOUT_MS, remaining) });
       if (done.code !== 0) return fail(`git ${name} failed (${done.code === null ? 'no exit code' : `exit ${done.code}`}): ${lastLine(done.stderr)}`);
+      if (name === 'rev-parse' && args.at(-1) === 'refs/updraft-hidden/head^{commit}') {
+        if (done.stdout.trim() !== head) return fail('the pull request changed after the benchmark finished');
+        continue;
+      }
       if (name === 'rev-parse' && done.stdout.trim() !== spec.sha) return fail(`${spec.ref} is at ${done.stdout.trim().slice(0, 12)}, not the pinned ${spec.sha.slice(0, 12)}`);
     }
 
@@ -200,12 +212,16 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
     if (stopped) return fail('the microVM is terminating');
     if (left < MIN_RUN_MS) return fail('not enough time is left before the watchdog');
     const user = deps.jobUser.uid !== undefined && deps.jobUser.gid !== undefined ? `${deps.jobUser.uid}:${deps.jobUser.gid}` : undefined;
-    const args = probeRunArgs({ name: `updraft-hidden-tests-${tag}`, image: iso.image, user, workdir: dir, command: ['/bin/sh', '-c', spec.command] });
+    // Reserve the captured stdout for the pinned grader's report. The trusted
+    // launcher closes fd 3 on submission processes, whose logs go to stderr.
+    const pinned = spec.expectedTotal !== undefined;
+    const command = pinned ? `exec 3>&1 1>&2\n${spec.command}` : spec.command;
+    const args = probeRunArgs({ name: `updraft-hidden-tests-${tag}`, image: iso.image, user, workdir: dir, command: ['/bin/sh', '-c', command] });
     const ranAt = now();
     const ran = await runAs(tracked, iso.runtime, args, { env: plainEnv(deps, { ...iso.runtimeEnv }), cwd: dir, timeoutMs: left });
     const durationMs = Math.max(0, now() - ranAt);
     const output = `${ran.stdout}\n${ran.stderr}`;
-    const result = { ...hiddenTestsOutcome({ code: ran.code, output }), durationMs };
+    const result = { ...hiddenTestsOutcome({ code: ran.code, output: pinned ? ran.stdout : output, expectedTotal: spec.expectedTotal }), durationMs };
     const counts = result.total !== undefined ? `, ${result.passed} passed, ${result.failed} failed of ${result.total}` : '';
     deps.log(`hidden tests: ${result.status} (${ran.code === null ? 'no exit code: stopped at the time limit or could not start' : `exit ${ran.code}`}${counts}) in ${Math.round(durationMs / 1000)} s`);
     if (stopped) return fail('stopped: the microVM is terminating');

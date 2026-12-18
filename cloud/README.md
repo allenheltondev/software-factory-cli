@@ -318,7 +318,7 @@ exactly `paths` from that commit over it. Every git step runs within the same 10
 checkout bound, `HOME` and nothing else in its environment, with a 10-minute limit (run-event's deadline leaves that
 much). Its output goes only to the runner's log, redacted; the scratch checkout is deleted. Nothing is pushed.
 `error` is a harness failure (a missing ref, a ref no longer at `sha`, isolation not enforced, no sandbox, a command not found, the time limit, a non-zero exit with
-every counted test passing); `failed` is a failing test or a non-zero exit without a summary (code that does not build);
+every counted test passing, a changed PR head, or a zero exit without a complete passing summary); `failed` is a failing test or a non-zero exit without a summary (code that does not build);
 `not-run` is a job that reached no pull request head.
 
 #### Replaying Job Finished events (backfill)

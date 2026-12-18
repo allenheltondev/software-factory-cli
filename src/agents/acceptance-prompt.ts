@@ -101,8 +101,10 @@ export function reviewerAcceptanceInstructions(snapshot: AcceptanceSnapshot | nu
     '```' + FINDINGS_BLOCK,
     '{"findings": [], "checks": [],',
     ' "criteria": [{"criterion": "AC-1a2b3c4d", "status": "verified", "evidence": ["file: src/pool.ts:40-48", "test: npm test -- pool (ran it: 12 passed)"],',
-    '               "note": "What you checked, on this commit."},',
-    '              {"criterion": "I1", "text": "A requirement the issue states that is not in the list.", "status": "unmet", "note": "..."}]}',
+    ...(snapshot.benchmark
+      ? ['               "note": "What you checked, on this commit."}]}']
+      : ['               "note": "What you checked, on this commit."},',
+         '              {"criterion": "I1", "text": "A requirement the issue states that is not in the list.", "status": "unmet", "note": "..."}]}']),
     '```',
     '',
     '- `status`: `verified` (you checked it on the commit under review, and cite evidence), `unmet` (the change does not do it: also list a ' +
@@ -111,11 +113,11 @@ export function reviewerAcceptanceInstructions(snapshot: AcceptanceSnapshot | nu
     '- `evidence`: references to what you read or ran in this review: `file: path[:line[-line]]`, `test: <test or command, and its result>`, ' +
       '`check: <CI check>`, `commit: <sha>`, or an https link. Never cite a test run, screenshot or deployment you did not see. `verified` without ' +
       'a reference counts as unverified.',
-    '- A listed item that is about the issue report itself rather than the change (an issue template\'s "I searched existing issues", ' +
+    snapshot.benchmark ? 'No criterion may be waived. Mark uncertain items unverified.' : '- A listed item that is about the issue report itself rather than the change (an issue template\'s "I searched existing issues", ' +
       '"I read the contributing guide") is `not-applicable`, with that reason in `note`. Never use this for anything the change could do.',
     '- The coding agent\'s report and ticked boxes in the issue are claims, not evidence. A criterion that needs live validation stays unverified ' +
       'whatever you write: say what a person must check.',
-    `- Add, as \`I1\`, \`I2\`, ... (from the issue) or \`S1\`, \`S2\`, ... (from a change request below), at most ${MAX_INFERRED} concrete requirements ` +
+    snapshot.benchmark ? 'Only assess the supplied IDs. Report additional concerns as findings.' : `- Add, as \`I1\`, \`I2\`, ... (from the issue) or \`S1\`, \`S2\`, ... (from a change request below), at most ${MAX_INFERRED} concrete requirements ` +
       'the issue or an authorized change request clearly asks for that are not in the list, each with its `text`; `"optional": true` for one that is only a suggestion.',
     '- Write changes-requested when a mandatory criterion is unmet. When the only open criteria are ones a person has to settle (unverified for ' +
       'want of live evidence, or needing clarification) and the code is otherwise ready, write ready-to-merge: the worker holds the pull request ' +
@@ -127,10 +129,11 @@ export function reviewerAcceptanceInstructions(snapshot: AcceptanceSnapshot | nu
 /** The criteria, and the coding agent's claims about them, for the reviewer. */
 export function reviewerAcceptanceSection(snapshot: AcceptanceSnapshot | null, review: Pick<ReviewRunRequest, 'acceptanceClaims'>): string[] {
   if (!snapshot) return [];
-  const claims = review.acceptanceClaims;
+  const claims = snapshot.benchmark ? null : review.acceptanceClaims;
   const current = claims && claims.fingerprint === snapshot.fingerprint ? claims : null;
   const byId = new Map((current?.claims ?? []).map((c) => [c.criterion, c]));
   const head =
+    snapshot.benchmark && snapshot.source === 'none' ? 'No scored checklist. Return an empty criteria list.' :
     snapshot.source === 'none'
       ? 'The issue has no task list and no requirements list. Identify the concrete requirements its text states and add them as `I1`, `I2`, ...; ' +
         'use `needs-clarification` where it does not say clearly what is wanted.'
@@ -147,7 +150,7 @@ export function reviewerAcceptanceSection(snapshot: AcceptanceSnapshot | null, r
     ...(claims && !current
       ? ['The coding agent reported on an earlier revision of the issue; its report is not shown. Criteria that changed since are new.', '']
       : []),
-    ...(snapshot.omitted ? [`${snapshot.omitted} more criteria are in the issue but not listed here; assess them as \`I<n>\` if they matter.`, ''] : []),
+    ...(snapshot.omitted && !snapshot.benchmark ? [`${snapshot.omitted} more criteria are in the issue but not listed here; assess them as \`I<n>\` if they matter.`, ''] : []),
     'Earlier reviews\' assessments do not carry over: assess each criterion again on this commit.',
     '',
     ...snapshot.criteria.flatMap((c, i) => {
