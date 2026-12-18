@@ -102,13 +102,14 @@ const lastLine = (text) => String(text ?? '').trim().split('\n').filter(Boolean)
  * Runs the hidden tests once; never throws. Returns the result for the Job Finished event:
  * `{ status, passed?, failed?, total?, durationMs? }`.
  *
- * @param {{ spec: unknown, summary: object | null, stateDir?: string, timeoutMs: number, registerStop?: (stop: () => void) => void, isolationEnforced?: boolean }} input
+ * @param {{ spec: unknown, summary: object | null, commit?: string, stateDir?: string, timeoutMs: number, registerStop?: (stop: () => void) => void, isolationEnforced?: boolean }} input
+ *   commit: a case validation's (#236) commit to run them at, in place of the job's pull request head
  *   isolationEnforced: the job's agents ran inside the proven sandbox boundary (result.isolation.enforced); anything else is `error`
  *   registerStop: hands over what stops them (the microVM is terminating): every process killed, nothing more started
  * @param {object} deps runJob's: jobUser, baseEnv, isolation (runtime, image, runtimeEnv),
  *   githubToken, log, now, spawn; `git` and `githubUrl` (tests) default to git and https://github.com
  */
-export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, registerStop, isolationEnforced }, deps) {
+export async function runHiddenTests({ spec: raw, summary, commit, stateDir, timeoutMs, registerStop, isolationEnforced }, deps) {
   const now = deps.now ?? Date.now;
   // Every process started here, so that a terminating microVM can stop them (runAs starts each in its own group).
   const children = new Set();
@@ -144,8 +145,12 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
     deps.log('hidden tests: error: agent isolation was not enforced for this job, so the agents could have read the hidden ref; not fetched, not run');
     return { status: 'error' };
   }
-  const pr = finalPullRequest(summary);
-  if (!pr || !stateDir) {
+  if (commit !== undefined && !SHA.test(commit)) {
+    deps.log('hidden tests: error: the commit to run them at is not a sha');
+    return { status: 'error' };
+  }
+  const pr = commit ? undefined : finalPullRequest(summary);
+  if ((!pr && !commit) || !stateDir) {
     deps.log('hidden tests: not run, the job reached no pull request head');
     return { status: 'not-run' };
   }
@@ -183,10 +188,10 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
     await fs.mkdir(dir, { mode: 0o700 });
     const { uid, gid } = deps.jobUser;
     if (uid !== undefined && gid !== undefined) await fs.chown(dir, uid, gid);
-    const head = summary.loop?.headSha ?? summary.headSha;
+    const head = commit ?? summary.loop?.headSha ?? summary.headSha;
     const steps = [
       ['init', '-q', dir],
-      ['-C', dir, 'fetch', '--no-tags', '--depth=1', '--quiet', `${base}/${spec.repository}.git`, `+refs/pull/${pr}/head:refs/updraft-hidden/head`, `+${spec.ref}:refs/updraft-hidden/tests`],
+      ['-C', dir, 'fetch', '--no-tags', '--depth=1', '--quiet', `${base}/${spec.repository}.git`, commit ? `+${commit}:refs/updraft-hidden/head` : `+refs/pull/${pr}/head:refs/updraft-hidden/head`, `+${spec.ref}:refs/updraft-hidden/tests`],
       // The grader revision is pinned: the ref must still point at the commit the dispatcher named.
       ['-C', dir, 'rev-parse', '--verify', '--quiet', 'refs/updraft-hidden/tests^{commit}'],
       ...(head ? [['-C', dir, 'rev-parse', '--verify', '--quiet', 'refs/updraft-hidden/head^{commit}']] : []),
@@ -202,7 +207,7 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
       const done = await runAs(tracked, git, args, { env: gitEnv, cwd: dir, timeoutMs: Math.min(GIT_TIMEOUT_MS, remaining) });
       if (done.code !== 0) return fail(`git ${name} failed (${done.code === null ? 'no exit code' : `exit ${done.code}`}): ${lastLine(done.stderr)}`);
       if (name === 'rev-parse' && args.at(-1) === 'refs/updraft-hidden/head^{commit}') {
-        if (done.stdout.trim() !== head) return fail('the pull request changed after the benchmark finished');
+        if (done.stdout.trim() !== head) return fail(commit ? `fetched ${done.stdout.trim().slice(0, 12)}, not ${head.slice(0, 12)}` : 'the pull request changed after the benchmark finished');
         continue;
       }
       if (name === 'rev-parse' && done.stdout.trim() !== spec.sha) return fail(`${spec.ref} is at ${done.stdout.trim().slice(0, 12)}, not the pinned ${spec.sha.slice(0, 12)}`);
@@ -232,4 +237,30 @@ export async function runHiddenTests({ spec: raw, summary, stateDir, timeoutMs, 
   } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/**
+ * A benchmark case validation (#236): the hidden tests at the base commit, where they must fail,
+ * then at the reference commit, where they must pass with every expected test. No agent ran in
+ * this job; the same sandbox and rules as grading apply to both runs. Never throws. Returns
+ * `{ base, reference }`, each as runHiddenTests reports it; the broker works out the status.
+ *
+ * @param {{ spec: unknown, validation: unknown, stateDir?: string, timeoutMs: number, registerStop?: (stop: () => void) => void, isolationEnforced?: boolean }} input
+ */
+export async function runValidation({ spec, validation, stateDir, timeoutMs, registerStop, isolationEnforced }, deps) {
+  const now = deps.now ?? Date.now;
+  const target = validation && typeof validation === 'object' ? validation : {};
+  if (!SHA.test(target.base ?? '') || !SHA.test(target.reference ?? '')) {
+    deps.log('validation: error: the base and reference commits are not shas');
+    return { base: { status: 'error' }, reference: { status: 'error' } };
+  }
+  const started = now();
+  const at = async (name, commit) => {
+    const left = timeoutMs - (now() - started);
+    deps.log(`validation: running the hidden tests at the ${name} commit ${commit.slice(0, 12)}`);
+    return runHiddenTests({ spec, summary: null, commit, stateDir, timeoutMs: Math.min(HIDDEN_TESTS_TIMEOUT_MS, left), registerStop, isolationEnforced }, deps);
+  };
+  const base = await at('base', target.base);
+  const reference = await at('reference', target.reference);
+  return { base, reference };
 }

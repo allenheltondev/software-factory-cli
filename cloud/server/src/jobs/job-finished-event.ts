@@ -1,6 +1,7 @@
 import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
 import { benchmarkIdentityOf } from '../benchmarks/config.js';
 import { hiddenTestsResultOf } from '../benchmarks/hidden-tests.js';
+import { storedValidationOf } from '../benchmarks/validation.js';
 
 /**
  * Job Finished events (v1, cloud/README.md): what a finished tenant job summary is sent as.
@@ -38,7 +39,8 @@ export function value(raw: Attribute | undefined): unknown {
  * Who has opted in is not decided here.
  */
 export function jobFinishedDetail(row: SummaryItem, stack: string) {
-  if (row.status?.S !== 'finished') return undefined;
+  // A case validation (#236) is no job of a benchmark arm: it has its own event (caseValidatedDetail).
+  if (row.status?.S !== 'finished' || row.benchmarkValidation?.BOOL === true) return undefined;
   const tenant = /^TENANT#([1-9]\d*)$/.exec(row.pk?.S ?? '')?.[1];
   const jobId = row.jobId?.S;
   const createdAt = row.createdAt?.S;
@@ -85,3 +87,34 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
 }
 
 export type JobFinishedDetail = NonNullable<ReturnType<typeof jobFinishedDetail>>;
+
+/**
+ * The `Benchmark Case Validated` event (#236) of a finished validation's summary, or undefined for
+ * anything else. `validationId` is the one `POST /api/benchmark/validations` answered; `result`
+ * is absent when the job reported none (it never ran, or the runner failed: `outcome` says).
+ */
+export function caseValidatedDetail(row: SummaryItem, stack: string) {
+  if (row.status?.S !== 'finished' || row.benchmarkValidation?.BOOL !== true) return undefined;
+  const tenant = /^TENANT#([1-9]\d*)$/.exec(row.pk?.S ?? '')?.[1];
+  const jobId = row.jobId?.S;
+  const createdAt = row.createdAt?.S;
+  const finishedAt = row.finishedAt?.S;
+  const repository = row.repository?.S;
+  if (!tenant || !jobId?.startsWith('job_') || !createdAt || !finishedAt || !repository || row.sk?.S !== `JOB#${createdAt}#${jobId}`) return undefined;
+  const result = storedValidationOf(value(row.detail?.M?.validation));
+  return {
+    schemaVersion: 1,
+    stack,
+    tenantId: tenant,
+    validationId: `val_${jobId.slice('job_'.length)}`,
+    jobId,
+    repository,
+    issue: value(row.issue),
+    createdAt,
+    finishedAt,
+    outcome: row.outcome?.S,
+    ...(result ? { result } : {}),
+  };
+}
+
+export type CaseValidatedDetail = NonNullable<ReturnType<typeof caseValidatedDetail>>;

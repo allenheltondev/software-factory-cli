@@ -1,6 +1,7 @@
 import { destinationOf, jobTelemetrySnapshotOf, loopOf, routingOf, stepsOf, telemetryOf } from '../jobs/lifecycle.js';
 import { benchmarkIdentityOf } from '../benchmarks/config.js';
 import { hiddenTestsSpecOf } from '../benchmarks/hidden-tests.js';
+import { storedValidationOf, validationTargetOf } from '../benchmarks/validation.js';
 import { nativePartition } from '../native/store.js';
 import { NATIVE_SLOT_HOLD_UNTIL } from '../native/route.js';
 import { jobLogins, managedWorkerId } from '../native/provider.js';
@@ -141,11 +142,14 @@ function toJobSummary(i: Record<string, unknown>): JobSummary {
     if (routing) detail.routing = routing;
     const telemetry = telemetryOf(d.telemetry);
     if (telemetry) detail.telemetry = telemetry;
+    const validation = storedValidationOf(d.validation);
+    if (validation) detail.validation = validation;
   }
   return {
     jobId: String(i.jobId),
     ...(i.stop && typeof i.stop === 'object' ? { stop: i.stop as JobStop } : {}),
     ...(benchmarkIdentityOf(i.benchmark) ? { benchmark: benchmarkIdentityOf(i.benchmark) } : {}),
+    ...(i.benchmarkValidation === true ? { benchmarkValidation: true as const } : {}),
     ...(i.executionMode === 'subscription' || i.executionMode === 'standard' ? { executionMode: i.executionMode } : {}),
     repository: String(i.repository),
     ...(typeof i.issue === 'number' ? { issue: i.issue } : {}),
@@ -678,6 +682,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                     executionMode: job.native ? 'subscription' : 'standard',
                     jobId: job.jobId,
                     ...(job.benchmark ? { benchmark: job.benchmark } : {}),
+                    ...(job.benchmarkValidation ? { benchmarkValidation: true } : {}),
                     repository: job.repository,
                     ...(job.issue !== undefined ? { issue: job.issue } : {}),
                     ...(job.pullRequest !== undefined ? { pullRequest: job.pullRequest } : {}),
@@ -782,6 +787,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(typeof i.benchmarkWorkflow === 'string' ? { benchmarkWorkflow: i.benchmarkWorkflow } : {}),
         ...(hiddenTestsSpecOf(i.benchmarkHiddenTests) ? { benchmarkHiddenTests: hiddenTestsSpecOf(i.benchmarkHiddenTests)! } : {}),
         ...(typeof i.benchmarkJudge === 'string' ? { benchmarkJudge: i.benchmarkJudge } : {}),
+        ...(validationTargetOf(i.benchmarkValidation) ? { benchmarkValidation: validationTargetOf(i.benchmarkValidation)! } : {}),
         tokenHash: String(i.tokenHash),
         ...(i.native ? { native: i.native as Job['native'] } : {}),
         installationId: Number(i.installationId),

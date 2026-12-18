@@ -134,6 +134,8 @@ export interface Usage {
 export interface JobSummary {
   stop?: JobStop;
   benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
+  /** A benchmark case validation (#236): published as Benchmark Case Validated, never Job Finished. */
+  benchmarkValidation?: true;
   executionMode?: 'subscription' | 'standard';
   jobId: string;
   repository: string;
@@ -185,6 +187,8 @@ export interface JobFinishDetail {
   adapters?: string[];
   /** A benchmark job's hidden tests (#224): status and counts only. */
   hiddenTests?: import('../benchmarks/hidden-tests.js').HiddenTestsResult;
+  /** A benchmark case validation's result (#236). */
+  validation?: import('../benchmarks/validation.js').BenchmarkValidationResult;
 }
 
 /**
@@ -378,6 +382,8 @@ export interface Job {
   benchmarkHiddenTests?: import('../benchmarks/hidden-tests.js').HiddenTestsSpec;
   /** The agent profile that judges the benchmark arm (#228): its one reviewer. */
   benchmarkJudge?: string;
+  /** A benchmark case validation (#236): no agent runs; the hidden tests run at these two commits. */
+  benchmarkValidation?: import('../benchmarks/validation.js').ValidationTarget;
   /** Opt-in persistent subscription worker; never dispatched to RunMicrovm. */
   native?: {
     workerId: string; generation?: string; routingVersion?: number; notBefore?: number; retry?: boolean;
@@ -1373,6 +1379,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
         installationId: job.installationId,
         jobId: job.jobId,
         ...(job.benchmark ? { benchmark: job.benchmark } : {}),
+        ...(job.benchmarkValidation ? { benchmarkValidation: true as const } : {}),
         repository: job.repository,
         ...(job.issue !== undefined ? { issue: job.issue } : {}),
         ...(job.pullRequest !== undefined ? { pullRequest: job.pullRequest } : {}),

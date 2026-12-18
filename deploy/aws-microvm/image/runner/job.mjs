@@ -27,7 +27,7 @@ import {
 import { claudeTelemetryEnv, createOtlpRelay } from './otlp-relay.mjs';
 import { HONEYCOMB_ENDPOINTS, createAgentTracer, createExporter, createLocalExporter } from './telemetry.mjs';
 import { headerNameOk, parseOtlpEndpoint, publicOnlyFetch, resolvesPublic } from './otlp-endpoint.mjs';
-import { HIDDEN_TESTS_TIMEOUT_MS, runHiddenTests } from './hidden-tests.mjs';
+import { HIDDEN_TESTS_TIMEOUT_MS, runHiddenTests, runValidation } from './hidden-tests.mjs';
 
 /** File names the runner writes into the state directory. Config objects may not use them. */
 const KEY_FILE = 'github-app.pem';
@@ -384,116 +384,123 @@ export async function runJob(request, deps) {
       );
     }
     if (stopRequested) throw new Error('the microVM was terminated before the job started');
-    const budgetMs = watchdogBudgetMs(payload, now());
-    // A benchmark case's hidden tests run after run-event, within the same watchdog budget.
-    const hiddenTestsReserveMs = payload.hiddenTests ? HIDDEN_TESTS_TIMEOUT_MS : 0;
-    const deadline = deps.deadlineMinutes ?? deadlineMinutes(budgetMs - hiddenTestsReserveMs);
-    if (budgetMs <= 0 || deadline < 1) throw new Error('no time left before the microVM reaches its maximum duration');
-    log(`running updraft run-event for delivery ${payload.deliveryId}; its deadline is ${deadline} min, the watchdog fires in ${Math.round(budgetMs / 1000)} s`);
-
-    stateDirForLogs = stateDir;
-    let current = state;
-    let budget = budgetMs;
-    let deadlineNow = deadline;
-    let run;
-    const pending = { tries: 0, waitedMs: 0, resolved: null };
-    const pendingWaitMs = (payload.statePendingWaitSeconds ?? DEFAULT_STATE_PENDING_WAIT_SECONDS) * 1000;
-    const checkpointMs = (payload.stateCheckpointSeconds ?? DEFAULT_CHECKPOINT_SECONDS) * 1000;
-    const checkpoints = [];
-    // Version 2: the token in the token file lasts an hour; replace it well before that, for as
-    // long as the job runs (Updraft reads the file again for every token it needs).
-    if (payload.version === 2) stopTokenRefresh = startTokenRefresh(stateDir, deps);
-    // The agents' keys, read once for every try. From here, nothing the runner forwards or
-    // keeps (the log stream, the uploaded logs, the result) carries a value of them.
-    const agentEnv = payload.version === 2 ? await brokerAgentEnv(payload, deps) : parseAgentEnv(await deps.getSecret(payload.secrets.agentEnv));
-    redact = createRedactor([...secretValues(payload, agentEnv), ...(telemetry ? telemetrySecrets(telemetry) : [])]);
-    // Claude Code's own events only go somewhere with a destination.
-    if (sending) ({ relay, env: agentTelemetryEnv } = await startAgentEventRelay(tracer, log));
-    for (;;) {
-      // Checkpoints: what the run records (the pull request it opened, above all) reaches the
-      // shared database while it runs, not only at its end. Stopped before anything else
-      // touches the run's database or the shared one.
-      const checkpointer =
-        current !== undefined && checkpointMs > 0
-          ? createCheckpointer(
-              { bucket: payload.bucket, key: payload.stateKey, stateDir, baseFile: current.baseFile, intervalMs: deps.checkpointIntervalMs ?? checkpointMs, intervalSeconds: checkpointMs / 1000, timeLeftMs: () => stateSyncBudgetMs(payload, now()) },
-              deps,
-            )
-          : undefined;
-      checkpointer?.start();
-      try {
-        run = await timed('run_event', { 'updraft.run_event.try': pending.tries + 1, 'updraft.run_event.deadline_minutes': deadlineNow }, async (step) => {
-          const done = await runUpdraft(payload, stateDir, budget, deadlineNow, { ...deps, log, traceId: sending ? tracer?.traceId : undefined, agentTelemetryEnv, installationId }, { agentEnv, redact }, (stop) => {
-            stopChild = stop;
-            if (stopRequested) stop();
-          });
-          Object.assign(step.attributes, { 'updraft.run_event.exit_code': done.exitCode ?? undefined, 'updraft.run_event.signal': done.signal ?? undefined, 'updraft.run_event.timed_out': done.timedOut || undefined, 'updraft.run_event.state_pending': done.exitCode === STATE_PENDING_EXIT || undefined });
-          if (done.exitCode !== 0 && done.exitCode !== STATE_PENDING_EXIT) step.error = done.signal ? `killed by ${done.signal}` : `exited ${done.exitCode}`;
-          return done;
-        });
-      } finally {
-        const made = await checkpointer?.stop();
-        if (made) checkpoints.push(made);
-      }
-      if (current) stateToSync = { stateDir, baseFile: current.baseFile };
-      if (run.exitCode !== STATE_PENDING_EXIT) {
-        if (pending.tries > 0) pending.resolved = true;
-        break;
-      }
-      // The pull request of this event is Updraft's, and the snapshot this run started from
-      // does not know it: the run that opened it has not saved its state yet. Wait for the
-      // shared object to change, take a fresh snapshot, and run the same event again, a
-      // bounded number of times; after that the job has failed, and says why.
-      pending.tries += 1;
-      pending.resolved = false;
-      if (!current || stopRequested || run.timedOut || pending.tries >= MAX_STATE_PENDING_TRIES) break;
-      const waitStarted = now();
-      const mayWaitMs = Math.min(pendingWaitMs - pending.waitedMs, watchdogBudgetMs(payload, now()) - DEADLINE_MARGIN_MS - 60_000);
-      if (mayWaitMs <= 0) break;
-      log(`the shared state does not know this event's pull request yet; waiting up to ${Math.round(mayWaitMs / 1000)} s for it to change (try ${pending.tries})`);
-      const waiting = new AbortController();
-      stopWaiting = () => waiting.abort();
-      const changed = await timed('state_wait', { 'updraft.wait.planned_ms': mayWaitMs, 'updraft.state_pending.try': pending.tries }, async (step) => {
-        const found = await waitForStateChange({ bucket: payload.bucket, key: payload.stateKey, etag: current.snapshot.etag ?? undefined, timeoutMs: mayWaitMs, signal: waiting.signal }, deps);
-        step.attributes['updraft.state.changed'] = Boolean(found);
-        return found;
-      });
-      stopWaiting = () => {};
-      pending.waitedMs += Math.max(0, now() - waitStarted);
-      if (!changed || stopRequested) break;
-      budget = watchdogBudgetMs(payload, now());
-      deadlineNow = deps.deadlineMinutes ?? deadlineMinutes(budget - hiddenTestsReserveMs);
-      if (budget <= 0 || deadlineNow < 1) break;
-      // The database of the try that found nothing is replaced by the newer snapshot.
-      stateToSync = undefined;
-      current = await refreshState(payload, stateDir, current, deps);
-      result.state.snapshot = current.snapshot;
-      log(`running updraft run-event again on the newer shared state (try ${pending.tries + 1})`);
-    }
-    if (result.state) {
-      result.state.checkpoints = checkpoints.length ? summarizeCheckpoints(checkpoints) : null;
-      result.state.pending = pending.tries > 0 ? pending : null;
-    }
-    result.exitCode = run.exitCode;
-    result.signal = run.signal;
-    result.stderrTail = run.stderrTail;
-    result.summary = run.summary;
-    result.summaryMissing = run.summary === null;
-    result.updraftOutcome = typeof run.summary?.outcome === 'string' ? run.summary.outcome : null;
-    if (run.timedOut) {
-      result.outcome = 'timed_out';
-      result.error = `stopped by the watchdog after ${Math.round(budgetMs / 1000)} s, before the microVM's maximum duration`;
-    } else if (stopRequested) {
-      result.outcome = 'terminated';
-      result.error = 'the microVM was terminated while the job was running';
-    } else if (run.exitCode === 0) {
+    if (payload.validation) {
+      // A benchmark case validation (#236): no agent runs, so no run-event; the hidden tests
+      // run at its two commits below, once the sandbox above is proven.
+      stateDirForLogs = stateDir;
       result.outcome = 'succeeded';
-      if (run.summary === null) result.error = `updraft exited 0 without a JSON summary on its last stdout line${run.summaryProblem}`;
     } else {
-      result.outcome = 'failed';
-      result.error = run.signal ? `updraft was killed by ${run.signal}` : describeExitCode(run.exitCode);
-      if (run.exitCode === STATE_PENDING_EXIT && pending.tries > 0) {
-        result.error += ` (tried ${pending.tries} time(s), waited ${Math.round(pending.waitedMs / 1000)} s for newer state)`;
+      const budgetMs = watchdogBudgetMs(payload, now());
+      // A benchmark case's hidden tests run after run-event, within the same watchdog budget.
+      const hiddenTestsReserveMs = payload.hiddenTests ? HIDDEN_TESTS_TIMEOUT_MS : 0;
+      const deadline = deps.deadlineMinutes ?? deadlineMinutes(budgetMs - hiddenTestsReserveMs);
+      if (budgetMs <= 0 || deadline < 1) throw new Error('no time left before the microVM reaches its maximum duration');
+      log(`running updraft run-event for delivery ${payload.deliveryId}; its deadline is ${deadline} min, the watchdog fires in ${Math.round(budgetMs / 1000)} s`);
+
+      stateDirForLogs = stateDir;
+      let current = state;
+      let budget = budgetMs;
+      let deadlineNow = deadline;
+      let run;
+      const pending = { tries: 0, waitedMs: 0, resolved: null };
+      const pendingWaitMs = (payload.statePendingWaitSeconds ?? DEFAULT_STATE_PENDING_WAIT_SECONDS) * 1000;
+      const checkpointMs = (payload.stateCheckpointSeconds ?? DEFAULT_CHECKPOINT_SECONDS) * 1000;
+      const checkpoints = [];
+      // Version 2: the token in the token file lasts an hour; replace it well before that, for as
+      // long as the job runs (Updraft reads the file again for every token it needs).
+      if (payload.version === 2) stopTokenRefresh = startTokenRefresh(stateDir, deps);
+      // The agents' keys, read once for every try. From here, nothing the runner forwards or
+      // keeps (the log stream, the uploaded logs, the result) carries a value of them.
+      const agentEnv = payload.version === 2 ? await brokerAgentEnv(payload, deps) : parseAgentEnv(await deps.getSecret(payload.secrets.agentEnv));
+      redact = createRedactor([...secretValues(payload, agentEnv), ...(telemetry ? telemetrySecrets(telemetry) : [])]);
+      // Claude Code's own events only go somewhere with a destination.
+      if (sending) ({ relay, env: agentTelemetryEnv } = await startAgentEventRelay(tracer, log));
+      for (;;) {
+        // Checkpoints: what the run records (the pull request it opened, above all) reaches the
+        // shared database while it runs, not only at its end. Stopped before anything else
+        // touches the run's database or the shared one.
+        const checkpointer =
+          current !== undefined && checkpointMs > 0
+            ? createCheckpointer(
+                { bucket: payload.bucket, key: payload.stateKey, stateDir, baseFile: current.baseFile, intervalMs: deps.checkpointIntervalMs ?? checkpointMs, intervalSeconds: checkpointMs / 1000, timeLeftMs: () => stateSyncBudgetMs(payload, now()) },
+                deps,
+              )
+            : undefined;
+        checkpointer?.start();
+        try {
+          run = await timed('run_event', { 'updraft.run_event.try': pending.tries + 1, 'updraft.run_event.deadline_minutes': deadlineNow }, async (step) => {
+            const done = await runUpdraft(payload, stateDir, budget, deadlineNow, { ...deps, log, traceId: sending ? tracer?.traceId : undefined, agentTelemetryEnv, installationId }, { agentEnv, redact }, (stop) => {
+              stopChild = stop;
+              if (stopRequested) stop();
+            });
+            Object.assign(step.attributes, { 'updraft.run_event.exit_code': done.exitCode ?? undefined, 'updraft.run_event.signal': done.signal ?? undefined, 'updraft.run_event.timed_out': done.timedOut || undefined, 'updraft.run_event.state_pending': done.exitCode === STATE_PENDING_EXIT || undefined });
+            if (done.exitCode !== 0 && done.exitCode !== STATE_PENDING_EXIT) step.error = done.signal ? `killed by ${done.signal}` : `exited ${done.exitCode}`;
+            return done;
+          });
+        } finally {
+          const made = await checkpointer?.stop();
+          if (made) checkpoints.push(made);
+        }
+        if (current) stateToSync = { stateDir, baseFile: current.baseFile };
+        if (run.exitCode !== STATE_PENDING_EXIT) {
+          if (pending.tries > 0) pending.resolved = true;
+          break;
+        }
+        // The pull request of this event is Updraft's, and the snapshot this run started from
+        // does not know it: the run that opened it has not saved its state yet. Wait for the
+        // shared object to change, take a fresh snapshot, and run the same event again, a
+        // bounded number of times; after that the job has failed, and says why.
+        pending.tries += 1;
+        pending.resolved = false;
+        if (!current || stopRequested || run.timedOut || pending.tries >= MAX_STATE_PENDING_TRIES) break;
+        const waitStarted = now();
+        const mayWaitMs = Math.min(pendingWaitMs - pending.waitedMs, watchdogBudgetMs(payload, now()) - DEADLINE_MARGIN_MS - 60_000);
+        if (mayWaitMs <= 0) break;
+        log(`the shared state does not know this event's pull request yet; waiting up to ${Math.round(mayWaitMs / 1000)} s for it to change (try ${pending.tries})`);
+        const waiting = new AbortController();
+        stopWaiting = () => waiting.abort();
+        const changed = await timed('state_wait', { 'updraft.wait.planned_ms': mayWaitMs, 'updraft.state_pending.try': pending.tries }, async (step) => {
+          const found = await waitForStateChange({ bucket: payload.bucket, key: payload.stateKey, etag: current.snapshot.etag ?? undefined, timeoutMs: mayWaitMs, signal: waiting.signal }, deps);
+          step.attributes['updraft.state.changed'] = Boolean(found);
+          return found;
+        });
+        stopWaiting = () => {};
+        pending.waitedMs += Math.max(0, now() - waitStarted);
+        if (!changed || stopRequested) break;
+        budget = watchdogBudgetMs(payload, now());
+        deadlineNow = deps.deadlineMinutes ?? deadlineMinutes(budget - hiddenTestsReserveMs);
+        if (budget <= 0 || deadlineNow < 1) break;
+        // The database of the try that found nothing is replaced by the newer snapshot.
+        stateToSync = undefined;
+        current = await refreshState(payload, stateDir, current, deps);
+        result.state.snapshot = current.snapshot;
+        log(`running updraft run-event again on the newer shared state (try ${pending.tries + 1})`);
+      }
+      if (result.state) {
+        result.state.checkpoints = checkpoints.length ? summarizeCheckpoints(checkpoints) : null;
+        result.state.pending = pending.tries > 0 ? pending : null;
+      }
+      result.exitCode = run.exitCode;
+      result.signal = run.signal;
+      result.stderrTail = run.stderrTail;
+      result.summary = run.summary;
+      result.summaryMissing = run.summary === null;
+      result.updraftOutcome = typeof run.summary?.outcome === 'string' ? run.summary.outcome : null;
+      if (run.timedOut) {
+        result.outcome = 'timed_out';
+        result.error = `stopped by the watchdog after ${Math.round(budgetMs / 1000)} s, before the microVM's maximum duration`;
+      } else if (stopRequested) {
+        result.outcome = 'terminated';
+        result.error = 'the microVM was terminated while the job was running';
+      } else if (run.exitCode === 0) {
+        result.outcome = 'succeeded';
+        if (run.summary === null) result.error = `updraft exited 0 without a JSON summary on its last stdout line${run.summaryProblem}`;
+      } else {
+        result.outcome = 'failed';
+        result.error = run.signal ? `updraft was killed by ${run.signal}` : describeExitCode(run.exitCode);
+        if (run.exitCode === STATE_PENDING_EXIT && pending.tries > 0) {
+          result.error += ` (tried ${pending.tries} time(s), waited ${Math.round(pending.waitedMs / 1000)} s for newer state)`;
+        }
       }
     }
   } catch (error) {
@@ -511,7 +518,20 @@ export async function runJob(request, deps) {
   // A benchmark case's hidden tests (#224, hidden-tests.mjs): only now that run-event, and every
   // agent step in it, has exited. A job that never got to a pull request head reports not-run.
   if (payload.benchmark) result.caseFingerprint = caseFingerprint(result.summary, payload.hiddenTests);
-  if (payload.hiddenTests) {
+  if (payload.validation) {
+    result.validation = await timed('validation', {}, async (step) => {
+      const ran = await runValidation(
+        { spec: payload.hiddenTests, validation: payload.validation, stateDir: stateDirForLogs, isolationEnforced: result.isolation?.enforced === true, timeoutMs: watchdogBudgetMs(payload, now()),
+          registerStop: (stop) => {
+            stopChild = stop;
+            if (stopRequested) stop();
+          } },
+        { ...deps, log, now },
+      );
+      step.attributes = { 'updraft.validation.base': ran.base.status, 'updraft.validation.reference': ran.reference.status };
+      return ran;
+    });
+  } else if (payload.hiddenTests) {
     result.hiddenTests = await timed('hidden_tests', {}, async (step) => {
       const ran = await runHiddenTests(
         { spec: payload.hiddenTests, summary: stopRequested ? null : result.summary, stateDir: stateDirForLogs, isolationEnforced: result.isolation?.enforced === true, timeoutMs: Math.min(HIDDEN_TESTS_TIMEOUT_MS, watchdogBudgetMs(payload, now())),
@@ -784,6 +804,7 @@ export function finishDetail(result) {
   }
   else if (result.summary?.routing) detail.routing = result.summary.routing;
   if (result.hiddenTests) detail.hiddenTests = result.hiddenTests;
+  if (result.validation) detail.validation = result.validation;
   const logs = (result.logs ?? []).map((key) => String(key).split('/').pop());
   if (logs.length) detail.logs = logs;
   // Agent telemetry: the trace, for a link to it, and whether it got there.

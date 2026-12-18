@@ -135,6 +135,8 @@ export interface GitHubApi {
    * (GET /repos/{owner}/{repo}/git/matching-refs/{prefix}). `truncated`: there were more.
    */
   matchingRefs?(installationToken: string, repository: string, prefix: string, limit: number): Promise<{ refs: { ref: string; sha: string }[]; truncated: boolean }>;
+  /** The commit a branch, tag or sha names (GET /repos/{owner}/{repo}/commits/{ref}); null when it names none. */
+  commitSha?(installationToken: string, repository: string, ref: string): Promise<string | null>;
   /** A pull request's state and head (GET /repos/{owner}/{repo}/pulls/{n}). For the workflow reconciler. */
   pullRequestHead?(installationToken: string, repository: string, pullRequest: number): Promise<PullRequestHead>;
   /**
@@ -321,6 +323,15 @@ export function createGitHubApi(fetchImpl: typeof fetch = (...a) => fetch(...a))
         return typeof item.ref === 'string' && typeof object.sha === 'string' ? [{ ref: item.ref, sha: object.sha }] : [];
       });
       return { refs: refs.slice(0, limit), truncated: refs.length > limit };
+    },
+
+    async commitSha(token, repository, ref) {
+      const [owner = '', repo = ''] = repository.split('/');
+      const path = ref.split('/').map(encodeURIComponent).join('/');
+      const res = await call(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${path}`, token);
+      if (res.status === 404 || res.status === 422) return null;
+      const out = await json<Json>(res, 'GET /repos/commits');
+      return typeof out.sha === 'string' && /^[0-9a-f]{40}$/.test(out.sha) ? out.sha : null;
     },
 
     async repositoryPermission(token, repository, login) {

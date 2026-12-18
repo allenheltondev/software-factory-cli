@@ -6,6 +6,7 @@ import { jobBranchName } from '../../../../src/git/worktree.js';
 import { eventJobId } from '../../../../src/poller/webhook.js';
 import { BENCHMARK_LABEL } from '../benchmarks/config.js';
 import { createBenchmarkDispatch } from '../benchmarks/dispatch.js';
+import { createBenchmarkValidation } from '../benchmarks/validation.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBroker, hashToken } from '../broker/broker.js';
 import { createMemoryStore, type DispatchRules, type Tenant } from '../store/store.js';
@@ -542,6 +543,54 @@ describe('the launcher', () => {
       }
     }
     expect(handed).toEqual({ fast: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'], deep: ['CODEX_API_KEY'] });
+  });
+
+  it('runs a case validation through the real launcher and broker with no agent key, and keeps its result (#236)', async () => {
+    const published = {
+      version: 1, dispatch: { allowedActors: ['pat'] },
+      agents: { fast: { adapter: 'claude', model: 'fast-1' } },
+      pools: { build: { agents: ['fast'] } }, actions: { build: { prompt: 'prompts/build.md' } },
+      repositories: { 'acme/web': { id: 9,
+        workflows: [{ id: 'build', action: 'build', pool: 'build', trigger: { event: 'issue.labeled', label: BENCHMARK_LABEL } }] } },
+    };
+    const version = await store.createConfigVersion(55, { sha256: 'validate', files: ['config.yaml'], publishedAt: '', publishedBy: 's',
+      dispatch: dispatchRules(published, { keysFor: () => ['ANTHROPIC_API_KEY'] }) });
+    await store.markConfigReady(55, version as number);
+    await store.activateConfig(55, version as number);
+    // No agent key is set: a validation needs none.
+    const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
+    const [base, reference] = ['b'.repeat(40), 'c'.repeat(40)];
+    const validation = createBenchmarkValidation({ installationId: 55, repositoryId: 9, store, launch,
+      readConfig: async () => stringify(published),
+      github: { repositoryIsPrivate: async () => true, commitSha: async (_r, ref) => (ref === 'main' ? base : reference) } });
+    const hiddenTests = { ref: 'refs/updraft/hidden/case', sha: '0123456789abcdef0123456789abcdef01234567', paths: ['tests/hidden/'], command: 'npm test', expectedTotal: 4 };
+    const asked = await validation.request({ repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', hiddenTests, base: 'main', reference: 'fix' });
+    expect(asked).toMatchObject({ status: 202, disposition: 'launched' });
+    const validationId = (asked as { validationId: string }).validationId;
+    expect(await validation.request({ repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', hiddenTests, base: 'main', reference: 'fix' }))
+      .toMatchObject({ status: 200, validationId, state: 'pending' });
+    expect(runs).toHaveLength(1);
+    const job = await store.getJob(`job_${validationId.slice(4)}`);
+    expect(job).toMatchObject({ agentKeys: [], benchmarkValidation: { base, reference }, benchmarkHiddenTests: hiddenTests });
+    expect((await store.getJobSummary(55, job!.jobId))?.benchmarkValidation).toBe(true);
+
+    const broker = createBroker({
+      store, loadSettings: async () => null, github: { createInstallationToken: vi.fn(), getBotUser: vi.fn() },
+      assumeRole: async () => ({ accessKeyId: 'ASIA', secretAccessKey: 's', sessionToken: 't', expiration: new Date(NOW + 3600_000).toISOString() }),
+      terminateMicrovm: async () => {}, microvmState: async () => 'RUNNING',
+      policy: { bucket: 'tenant-bucket', partition: 'aws', region: 'us-east-1', accountId: '123456789012' },
+      now: () => NOW,
+    });
+    const { jobId, jobToken } = JSON.parse(runs[0]!.runHookPayload).broker;
+    const response = await broker({ action: 'start', jobId, token: jobToken, benchmarkProtocol: 1 });
+    if (!response.ok || !('descriptor' in response)) throw new Error('Expected a benchmark descriptor');
+    expect(response.descriptor.agentKeySecrets).toEqual({});
+    expect(response.descriptor.hiddenTests).toEqual({ ...hiddenTests, repository: 'acme/web' });
+    expect(response.descriptor.validation).toEqual({ base, reference });
+    // The runner's status is not taken: the broker works it out from the two runs.
+    await broker({ action: 'finish', jobId, token: jobToken, outcome: 'succeeded', detail: { validation: {
+      status: 'valid', base: { status: 'failed', passed: 0, failed: 4, total: 4 }, reference: { status: 'error', passed: 3, failed: 0, total: 3 } } } });
+    expect(await validation.view(validationId)).toMatchObject({ state: 'finished', result: { status: 'count_mismatch', reference: { total: 3 } } });
   });
 
   describe('bring your own key (#70)', () => {
