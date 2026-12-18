@@ -178,7 +178,7 @@ describe('benchmark dispatch preparation', () => {
     const arm = { repository: 'owner/sandbox', issue: 17, workflow: 'build', agent: 'fast', actor: 'alice',
       benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' }, hiddenTests };
     for (const bad of [
-      { ...hiddenTests, paths: ['../src'] }, { ...hiddenTests, paths: ['/tmp/x'] }, { ...hiddenTests, paths: [] },
+      { ...hiddenTests, expectedTotal: 0 }, { ...hiddenTests, paths: ['../src'] }, { ...hiddenTests, paths: ['/tmp/x'] }, { ...hiddenTests, paths: [] },
       { ...hiddenTests, ref: 'refs/heads/main' }, { ...hiddenTests, ref: 'other/repo:refs/x' }, { ...hiddenTests, command: '' },
       { ...hiddenTests, sha: undefined }, { ...hiddenTests, sha: 'main' }, { ...hiddenTests, sha: 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' },
       { ...hiddenTests, repository: 'other/repo' }, 'npm test',

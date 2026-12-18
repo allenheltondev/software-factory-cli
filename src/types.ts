@@ -357,6 +357,7 @@ export interface RunContainer {
 
 /** Recorded after a live agent run, in run.log and the state DB (`updraft status`). */
 export interface RunSummary {
+  issueFingerprint?: string;
   branch: string;
   baseSha: string;
   /**
@@ -430,6 +431,7 @@ export interface AcceptanceCriterion {
 
 /** The acceptance criteria a run was given, and the issue revision they came from. */
 export interface AcceptanceSnapshot {
+  benchmark?: boolean;
   /** sha256 (first 16 hex) of the issue title and body the criteria were read from. */
   fingerprint: string;
   source: AcceptanceSourceKind;

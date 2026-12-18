@@ -144,6 +144,8 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
  * criterion, a finding or a test name. Each part is there only when the job produced it.
  */
 export interface JobQuality {
+  caseFingerprint?: string;
+  rubric?: { implementation: number; tests: number; security: number; conventions: number };
   /** The final review's mandatory criteria by status, and its optional ones (not-applicable in none). */
   acceptance?: { total: number; met: number; unmet: number; unverified: number; needsClarification: number; optionalTotal: number; optionalMet: number };
   /** The final review's structured findings, by severity. */
@@ -170,6 +172,11 @@ function countsOf<K extends string>(raw: unknown, keys: readonly K[]): Record<K,
 
 /** One builder per part of what the runner reports under `detail.quality`. */
 const QUALITY_PARTS = {
+  caseFingerprint: (raw: unknown) => typeof raw === 'string' && /^[a-f0-9]{64}$/.test(raw) ? raw : undefined,
+  rubric: (raw: unknown) => {
+    const scores = countsOf(raw, ['implementation', 'tests', 'security', 'conventions']);
+    return scores && Object.values(scores).every((score) => score <= 4) ? scores : undefined;
+  },
   acceptance: (raw: unknown) => countsOf(raw, ['total', 'met', 'unmet', 'unverified', 'needsClarification', 'optionalTotal', 'optionalMet']),
   findings: (raw: unknown) => countsOf(raw, ['blocker', 'suggestion']),
   tests: (raw: unknown) => countsOf(raw, ['passed', 'failed', 'skipped', 'total']),

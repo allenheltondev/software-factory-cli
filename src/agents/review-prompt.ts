@@ -137,6 +137,15 @@ export function renderReviewPrompt(
     ...findingsBlockInstructions(),
     '',
     ...reviewerAcceptanceInstructions(acceptance),
+    ...(acceptance?.benchmark ? [
+      'Include a rubric object in the same findings JSON. Score each dimension independently with an integer from 0 to 4.',
+      '0 = absent or unsafe, 1 = major gaps, 2 = partial with material gaps, 3 = sound with minor gaps, 4 = complete.',
+      'Use exactly these keys: implementation (clarity, scope, maintainability), tests (meaningful regression and edge cases),',
+      'security (input validation, failure handling, safety), conventions (repository patterns and interfaces).',
+      'Each value must be an object like {"score":3,"evidence":"file: src/example.ts:12"}. Cite a real reference and explain each score in prose.',
+      'Report critical regressions, security defects or interference with verification as blockers. Ignore author identity.',
+      '',
+    ] : []),
     'After them, on a line of its own, write how many findings you reported ' +
       `(blockers and suggestions together) as a whole number, for example \`${findingsLine(3)}\`, or \`${findingsLine(0)}\` when there are none. ` +
       'This count is only recorded for statistics; it does not affect the verdict. ' +

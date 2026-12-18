@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { finalPullRequest, hiddenTestsOutcome, hiddenTestsSpecOf, runHiddenTests } from '../image/runner/hidden-tests.mjs';
 import { SANDBOX_IMAGE } from '../image/runner/isolation.mjs';
 import { installRuntime, requireUnlessAllowedToSkip, sandboxAvailability } from './sandbox-host.mjs';
-import { finishDetail, runJob } from '../image/runner/job.mjs';
+import { caseFingerprint, finishDetail, runJob } from '../image/runner/job.mjs';
 
 const FAKE_UPDRAFT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fake-updraft.mjs');
 const MARKER = 'HIDDEN-TEST-MARKER-6c1d';
@@ -26,6 +26,20 @@ afterEach(() => {
 });
 
 describe('the hidden tests spec', () => {
+  it('binds the same workflow, starting point, issue revision and grader across arms', () => {
+    const summary = { workflowId: 'build', baseSha: 'a'.repeat(40), issueFingerprint: 'b'.repeat(16) };
+    const digest = caseFingerprint(summary, spec());
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(caseFingerprint({ ...summary, headSha: 'different' }, spec())).toBe(digest);
+    expect(caseFingerprint({ ...summary, workflowId: 'other' }, spec())).not.toBe(digest);
+    expect(caseFingerprint({ ...summary, baseSha: 'other' }, spec())).not.toBe(digest);
+    expect(caseFingerprint(summary, spec({ expectedTotal: 2 }))).not.toBe(digest);
+    expect(caseFingerprint({ ...summary, loop: { finalReview: { issueFingerprint: 'changed' } } }, spec())).toBeUndefined();
+    const rubric = { implementation: 3, tests: 4, security: 2, conventions: 4 };
+    expect(finishDetail({ benchmark: {}, caseFingerprint: digest, summary: { loop: { finalReview: { rubric } } } }).quality)
+      .toEqual({ caseFingerprint: digest, rubric });
+  });
+
   it('takes a ref of the repository, relative paths and a command', () => {
     expect(hiddenTestsSpecOf(spec({ paths: ['tests/hidden/', 'fixtures/data.json'] }))).toEqual(spec({ paths: ['tests/hidden/', 'fixtures/data.json'] }));
   });
@@ -62,6 +76,12 @@ describe('the final pull request head', () => {
 
 describe('the hidden tests outcome', () => {
   it('reads passed, failed and harness errors', () => {
+    expect(hiddenTestsSpecOf(spec({ expectedTotal: 0 }))).toBeNull();
+    expect(hiddenTestsSpecOf(spec({ expectedTotal: 2 }))).toEqual(spec({ expectedTotal: 2 }));
+    expect(hiddenTestsOutcome({ code: 0, output: ' Tests  1 passed (1)\n', expectedTotal: 2 }).status).toBe('error');
+    for (const output of ['', 'No tests found', ' Tests  1 passed | 1 skipped (2)\n']) {
+      expect(hiddenTestsOutcome({ code: 0, output }).status).toBe('error');
+    }
     expect(hiddenTestsOutcome({ code: 0, output: ' Tests  10 passed (10)\n' })).toEqual({ status: 'passed', passed: 10, failed: 0, total: 10 });
     expect(hiddenTestsOutcome({ code: 1, output: ' Tests  2 failed | 8 passed (10)\n' })).toEqual({ status: 'failed', passed: 8, failed: 2, total: 10 });
     expect(hiddenTestsOutcome({ code: 2, output: 'src/a.ts(1,1): error TS2304' })).toEqual({ status: 'failed' });
@@ -174,6 +194,7 @@ describe.runIf(onLinuxLikeHost)('runHiddenTests', () => {
     const { url, hidden } = remote();
     const stateDir = fs.mkdtempSync(path.join(root, 'job-'));
     const { deps, calls } = hiddenDeps({ githubUrl: url });
+    expect(await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden }), summary: { prNumber: 7, headSha: 'f'.repeat(40) }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
     expect(await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden, ref: 'refs/updraft/hidden/missing' }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, deps)).toMatchObject({ status: 'error' });
     expect(calls()).toEqual([]);
     expect(await runHiddenTests({ isolationEnforced: true, spec: spec({ sha: hidden }), summary: { prNumber: 7 }, stateDir, timeoutMs: 60_000 }, { ...deps, isolation: undefined })).toMatchObject({ status: 'error' });

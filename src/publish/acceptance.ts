@@ -5,6 +5,7 @@
 // agent's: all of it is flattened to one line and made inert (no mentions, HTML, comments or
 // closing keywords). Nothing here is read back to decide anything.
 import {
+  readEvidence,
   acceptanceChanges,
   acceptanceCounts,
   assessAcceptance,
@@ -16,7 +17,7 @@ import {
   type CriterionStatus,
   type EvidenceRef,
 } from '../agents/acceptance.js';
-import { readStructuredFindings, type FindingSeverity } from '../agents/findings.js';
+import { readFindingsBlock, readStructuredFindings, type FindingSeverity } from '../agents/findings.js';
 import type { Db } from '../db/database.js';
 import { getRun } from '../db/queue.js';
 import { code } from './failure-comment.js';
@@ -171,6 +172,8 @@ export function previousAssessment(db: Db, o: { repoId: number; prNumber: number
 
 /** What the newest review of a pull request left, as counts only: never a criterion or a finding's text. */
 export interface FinalReviewCounts {
+  issueFingerprint?: string;
+  rubric?: Record<'implementation' | 'tests' | 'security' | 'conventions', number>;
   /** Its acceptance criteria (acceptanceCounts); absent when it was given none, or acceptance is off. */
   acceptance?: AcceptanceCounts;
   /** Its structured findings by severity; absent for a review without a findings block that reads. */
@@ -192,6 +195,11 @@ export function finalReviewCounts(db: Db, repoId: number, prNumber: number, head
   const review = last ? getRun(db, last.run_id)?.summary?.review : undefined;
   if (!review) return null;
   const out: FinalReviewCounts = {};
+  if (review.acceptance?.benchmark) {
+    out.issueFingerprint = review.acceptance.fingerprint;
+    const rubric = benchmarkRubric(review.findings);
+    if (rubric) out.rubric = rubric;
+  }
   const acceptance = review.acceptance ? acceptanceCounts(assessAcceptance(review.acceptance, review.findings)) : null;
   if (acceptance) out.acceptance = acceptance;
   const structured = readStructuredFindings(review.findings).structured;
@@ -200,4 +208,18 @@ export function finalReviewCounts(db: Db, repoId: number, prNumber: number, head
     out.findings = { blocker: n('blocker'), suggestion: n('suggestion') };
   }
   return Object.keys(out).length ? out : null;
+}
+
+export function benchmarkRubric(text: string): FinalReviewCounts['rubric'] {
+  const raw = readFindingsBlock(text).data?.rubric;
+  if (!raw || typeof raw !== 'object') return;
+  const out = { implementation: 0, tests: 0, security: 0, conventions: 0 };
+  for (const key of Object.keys(out) as (keyof typeof out)[]) {
+    const entry = (raw as Record<string, unknown>)[key];
+    if (!entry || typeof entry !== 'object') return;
+    const { score, evidence } = entry as Record<string, unknown>;
+    if (typeof score !== 'number' || !Number.isInteger(score) || score < 0 || score > 4 || !readEvidence(evidence)) return;
+    out[key] = score;
+  }
+  return out;
 }

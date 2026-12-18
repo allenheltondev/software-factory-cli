@@ -110,3 +110,28 @@ share the platform concurrency limit. Benchmark state stays out of ordinary
 tenant Insights. The saved job summary and Job Finished event both carry
 `benchmark.runId`, `benchmark.caseId`, and `benchmark.arm`, and `benchmark.trial`
 when the request had one.
+
+## Comparable grades (v1)
+
+Give every arm an identical issue checklist, base commit, published configuration,
+workflow, judge and hidden suite. Use one explicit mandatory item per behavior.
+Reserve the pool name `benchmark-judge` for these reviews. The reviewer receives
+no builder acceptance report. It cannot add or waive scored items. A live check
+remains unverified until a person supplies evidence. Only use locally verifiable
+mandatory items for fully automated comparisons.
+
+Use a pinned entry point from the hidden ref and include its configuration in
+`paths`. For example, set `command` to `sh tests/hidden/run.sh` and
+`expectedTotal` to the known positive test count inside `hiddenTests`.
+An empty, unrecognized or partially skipped zero-exit summary returns `error`.
+With the optional count, a shorter passing suite also returns `error`.
+Counts come from command output, so use a trusted test launcher and avoid
+delegating test selection to scripts controlled by the submission.
+
+The reviewer scores implementation, tests, security and conventions from 0 to 4.
+Each dimension needs a recognized evidence reference. The event carries only
+these scores in `quality.rubric` and a SHA-256 digest in `quality.caseFingerprint`
+covering the grading version, base commit, issue fingerprint and hidden suite
+settings. The runner withholds both fields if builder and reviewer saw different
+issue revisions. Review text stays in the review. Redeploy the CLI, runner
+image and Cloud handlers together before starting a new graded run.
