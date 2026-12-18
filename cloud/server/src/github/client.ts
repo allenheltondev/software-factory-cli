@@ -125,6 +125,16 @@ export interface GitHubApi {
    * from `private` when GitHub sends no `visibility`; undefined when it says neither.
    */
   repositoryVisibility?(installationToken: string, repository: string): Promise<{ id: number; visibility?: 'private' | 'public' | 'internal' | string }>;
+  /**
+   * Open issues (not pull requests) carrying `label`, newest first, at most `limit`
+   * (GET /repos/{owner}/{repo}/issues?labels=&state=open). `truncated`: more were open.
+   */
+  openIssuesWithLabel?(installationToken: string, repository: string, label: string, limit: number): Promise<{ issues: { number: number; title: string }[]; truncated: boolean }>;
+  /**
+   * The refs under `prefix` (e.g. `updraft/hidden/`) with the commit each points at, at most `limit`
+   * (GET /repos/{owner}/{repo}/git/matching-refs/{prefix}). `truncated`: there were more.
+   */
+  matchingRefs?(installationToken: string, repository: string, prefix: string, limit: number): Promise<{ refs: { ref: string; sha: string }[]; truncated: boolean }>;
   /** A pull request's state and head (GET /repos/{owner}/{repo}/pulls/{n}). For the workflow reconciler. */
   pullRequestHead?(installationToken: string, repository: string, pullRequest: number): Promise<PullRequestHead>;
   /**
@@ -282,6 +292,35 @@ export function createGitHubApi(fetchImpl: typeof fetch = (...a) => fetch(...a))
       const out = await json<Json>(await call(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, token), 'GET /repos');
       const visibility = typeof out.visibility === 'string' ? out.visibility : typeof out.private === 'boolean' ? (out.private ? 'private' : 'public') : undefined;
       return { id: Number(out.id), ...(visibility ? { visibility } : {}) };
+    },
+
+    async openIssuesWithLabel(token, repository, label, limit) {
+      const [owner = '', repo = ''] = repository.split('/');
+      const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=open&labels=${encodeURIComponent(label)}&sort=created&direction=desc&per_page=100`;
+      const issues: { number: number; title: string }[] = [];
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const batch = await json<Json[]>(await call(`${base}&page=${page}`, token), 'GET /repos/issues');
+        for (const item of batch) {
+          // The issues listing includes pull requests; a benchmark case is an issue.
+          if (item.pull_request || typeof item.number !== 'number') continue;
+          if (issues.length === limit) return { issues, truncated: true };
+          issues.push({ number: item.number, title: typeof item.title === 'string' ? item.title : '' });
+        }
+        if (batch.length < 100) return { issues, truncated: false };
+      }
+      return { issues, truncated: true };
+    },
+
+    async matchingRefs(token, repository, prefix, limit) {
+      const [owner = '', repo = ''] = repository.split('/');
+      const path = prefix.split('/').map(encodeURIComponent).join('/');
+      const res = await call(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/matching-refs/${path}`, token);
+      const batch = await json<Json[]>(res, 'GET /repos/git/matching-refs');
+      const refs = batch.flatMap((item) => {
+        const object = (item.object ?? {}) as Json;
+        return typeof item.ref === 'string' && typeof object.sha === 'string' ? [{ ref: item.ref, sha: object.sha }] : [];
+      });
+      return { refs: refs.slice(0, limit), truncated: refs.length > limit };
     },
 
     async repositoryPermission(token, repository, login) {

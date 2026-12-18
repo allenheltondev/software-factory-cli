@@ -836,6 +836,15 @@ Resources:
             Method: post
             Auth:
               Authorizer: AWS_IAM
+        # What a benchmark can be built from (server/src/benchmarks/catalog.ts, #235).
+        BenchmarkCatalog:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /api/benchmark/catalog
+            Method: get
+            Auth:
+              Authorizer: AWS_IAM
         GitHub:
           Type: Api
           Properties:

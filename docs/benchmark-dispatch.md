@@ -4,6 +4,21 @@ The benchmark harness sends a SigV4-signed POST to `<ApiUrl>/api/benchmark/jobs`
 using the stack's execute-api URL. Give the harness role in the stack's AWS account
 `execute-api:Invoke` on `<api-id>/<stage>/POST/api/benchmark/jobs`.
 
+A tool that builds benchmarks can first ask what there is to build from:
+`GET <ApiUrl>/api/benchmark/catalog`, signed the same way (`execute-api:Invoke` on
+`<api-id>/<stage>/GET/api/benchmark/catalog`). It answers with:
+- the benchmark repository and whether GitHub reports it `private`;
+- the active `configVersion`, which is the one to pin;
+- each workflow the `updraft:benchmark` label triggers. For each workflow:
+  - `builders`: agents that can be an arm, with adapter, model and effort;
+  - `judges`: agents that can review it, none when the action has no `reviewPrompt`;
+  - `actors`: logins allowed to dispatch it;
+- the open `updraft:benchmark` issues, up to 300;
+- the `refs/updraft/hidden/*` refs, each with its commit to pin `hiddenTests.sha` to, up to 500.
+
+`issuesTruncated` and `hiddenRefsTruncated` say whether either list was cut short. Reading it
+starts nothing. It uses a token scoped to the benchmark repository that can only read.
+
 1. Onboard a dedicated benchmark GitHub App installation and publish the sandbox
    repository's workflow with an explicit ID, an `issue.labeled` trigger on
    `updraft:benchmark`, and the allowed GitHub actors. Give each candidate builder
