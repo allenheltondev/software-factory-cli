@@ -250,6 +250,29 @@ describe('quality signals', () => {
   });
 });
 
+describe('pr.headSha (#244)', () => {
+  const head = '0123456789abcdef0123456789abcdef01234567';
+  const prUrl = 'https://github.com/example/repo/pull/9';
+  const withPr = (d: Record<string, Attribute>): SummaryItem => ({ ...row, detail: { M: { ...row.detail.M, prUrl: { S: prUrl }, prNumber: { N: '9' }, ...d } } });
+
+  it.each(['implement', 'revision', 'review'])('carries the head a %s job recorded', (kind) => {
+    const image = withPr({ prHeadSha: { S: head }, steps: { L: [{ M: { kind: { S: kind } } }] } });
+    expect(jobFinishedDetail(image, 'test')).toMatchObject({ kind, pr: { url: prUrl, number: 9, headSha: head } });
+  });
+
+  it('omits it when the job recorded no head', () => {
+    expect(jobFinishedDetail(withPr({}), 'test')?.pr).toEqual({ url: prUrl, number: 9 });
+  });
+
+  it('is kept by the broker only as 40 lowercase hex, and only with the pull request', () => {
+    const job = { repository: 'example/repo' };
+    expect(brokerFinishDetail(job, { prUrl, prHeadSha: head })).toEqual({ prUrl, prNumber: 9, prHeadSha: head });
+    for (const bad of [head.toUpperCase(), head.slice(1), 'main', 42]) expect(brokerFinishDetail(job, { prUrl, prHeadSha: bad })).not.toHaveProperty('prHeadSha');
+    expect(brokerFinishDetail(job, { updraftOutcome: 'succeeded', prHeadSha: head })).not.toHaveProperty('prHeadSha');
+    expect(brokerFinishDetail(job, { prUrl: 'https://github.com/other/repo/pull/9', prHeadSha: head })).toBeUndefined();
+  });
+});
+
 it('bounds step metadata while keeping old step shapes', () => {
   expect(stepsOf([{ kind: 'implement' }, {
     kind: 'review', adapter: 'claude', model: 'invalid model', modelSource: 'response',

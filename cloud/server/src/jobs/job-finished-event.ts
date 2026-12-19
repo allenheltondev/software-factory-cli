@@ -73,7 +73,7 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
     outcome: row.outcome?.S,
     updraftOutcome: detail.updraftOutcome?.S,
     verificationPassed: detail.verificationPassed?.BOOL,
-    pr: detail.prUrl?.S || detail.prNumber?.N ? { url: detail.prUrl?.S, number: value(detail.prNumber) } : undefined,
+    pr: detail.prUrl?.S || detail.prNumber?.N ? { url: detail.prUrl?.S, number: value(detail.prNumber), ...(detail.prHeadSha?.S ? { headSha: detail.prHeadSha.S } : {}) } : undefined,
     loop: loopOf(value(detail.loop)),
     steps,
     routing: routingOf(value(detail.routing)),
