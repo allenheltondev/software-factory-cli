@@ -17,7 +17,7 @@ import { eventJobId } from '../poller/webhook.js';
 import { createLogger } from '../util/log.js';
 import { fakeContext, type MemoryOutput } from './fakes.js';
 import { buildProgram } from './program.js';
-import { runEventCommand, type RunEventDeps, type RunEventOptions, type RunEventSummary } from './run-event.js';
+import { ownRubric, runEventCommand, type RunEventDeps, type RunEventOptions, type RunEventSummary } from './run-event.js';
 import type { CommandContext } from './context.js';
 
 const REPO_ID = 42;
@@ -247,6 +247,7 @@ describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
     // The branch on the remote is the commit the run ended on, one commit on top of main.
     const head = remoteHead(w.f, BRANCH);
     expect(head).toBe(s.headSha);
+    expect(s.pushedSha).toBe(head);
     expect(s.baseSha).toBe(remoteHead(w.f, 'main'));
     // The assignment comment, then the pull request and the comment that links it.
     expect(w.gh.writes).toEqual([`comment #${ISSUE}`, `open draft PR ${BRANCH} -> main`, `comment #${ISSUE}`]);
@@ -295,9 +296,25 @@ describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
     expect(w.tokenReads).toBe(0);
   });
 
+  it('reports the head its push put on the pull request when the publication then fails (#244)', async () => {
+    const w = world();
+    // The pull request is opened; the issue comment after it is refused.
+    const open = w.gh.createPullRequest.bind(w.gh);
+    w.gh.createPullRequest = async (...args) => {
+      const pr = await open(...args);
+      w.gh.failAlways.createIssueComment = new GitHubError('Validation Failed', 422);
+      return pr;
+    };
+    const { code, summary } = await vm(w, 'vm').run();
+    expect(code).toBe(1);
+    expect(summary).toMatchObject({ outcome: 'publish-failed', publication: 'failed', prNumber: 100 });
+    expect(summary.pushedSha).toBe(remoteHead(w.f, BRANCH));
+  });
+
   it('exits non-zero with the worker\'s reason when the agent fails, and comments on the issue', async () => {
     const w = world();
     const r = await vm(w, 'vm', { agentMode: 'fail' }).run();
+    expect(r.summary).not.toHaveProperty('pushedSha');
     expect(r.code).toBe(1);
     expect(r.summary).toMatchObject({ dispatched: true, outcome: 'failed', status: 'failed', runOutcome: 'failed', publication: null, prUrl: null, exitCode: 1 });
     expect(r.summary.error).toMatch(/exit(ed)? (with )?(code )?3/);
@@ -472,6 +489,20 @@ describe('updraft run-event: nothing to do', { timeout: 60_000 }, () => {
     const v = vm(w, 'vm', { payload: payloadOf({ action: 'closed' }) });
     expect(await runEventCommand(v.ctx, { eventFile: v.eventFile }, v.deps)).toBe(0);
     expect(v.ctx.out.text).toMatch(/^Nothing to do: issues events with action "closed" are not handled \(handled: issues\.labeled, pull_request_review\.submitted, .*\)\n$/);
+  });
+});
+
+describe("a review's own rubric (#244)", () => {
+  const entry = (score: number) => ({ score, evidence: 'file: src/main.ts:4' });
+  const findings = (rubric: unknown) => ['Fine.', '', '```updraft-findings', JSON.stringify({ rubric }), '```'].join('\n');
+  const scored = findings({ implementation: entry(4), tests: entry(2), security: entry(3), conventions: entry(0) });
+
+  it("is a benchmark review's own scores, and nothing for any other review", () => {
+    expect(ownRubric({ acceptance: { benchmark: true }, findings: scored })).toEqual({ rubric: { implementation: 4, tests: 2, security: 3, conventions: 0 } });
+    expect(ownRubric({ acceptance: { benchmark: false }, findings: scored })).toEqual({});
+    expect(ownRubric({ acceptance: null, findings: scored })).toEqual({});
+    expect(ownRubric({ acceptance: { benchmark: true }, findings: findings({ implementation: entry(5) }) })).toEqual({});
+    expect(ownRubric(undefined)).toEqual({});
   });
 });
 

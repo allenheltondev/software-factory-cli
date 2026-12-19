@@ -40,14 +40,14 @@ import { decideWebhook, type WebhookDeps, type WebhookEventInfo } from '../polle
 import { consoleContextFromEnv, createAssignmentCommenter, type AssignmentCommenter } from '../publish/assignment-comment.js';
 import { createFailureCommenter, failureCommentsEnabled } from '../publish/failure-comment.js';
 import { createPublisher, publicationEnabled, type PublishDeps } from '../publish/publish.js';
-import { finalReviewCounts, type FinalReviewCounts } from '../publish/acceptance.js';
+import { benchmarkRubric, finalReviewCounts, type FinalReviewCounts } from '../publish/acceptance.js';
 import { evaluateCiAll, postCiNotices } from '../publish/ci.js';
 import { evaluateAutoMerges } from '../publish/merge.js';
 import { evaluateSuggestionsAll } from '../publish/suggestions.js';
 import { resolveVerifiedThreadsAll } from '../publish/thread-resolve.js';
 import { createReviewLoopPublisher, reviewsEnabled } from '../publish/review.js';
 import { createRevisionPublisher, findRevisionClaims, revisionsEnabled, SUPERSEDED_PREFIX } from '../publish/revision.js';
-import { reviewOf, revisionOf, type Job, type RepoRef, type VerificationSummary } from '../types.js';
+import { reviewOf, revisionOf, type Job, type RepoRef, type ReviewVerdict, type VerificationSummary } from '../types.js';
 import { createLogger, type Logger, type LoggerOptions } from '../util/log.js';
 import type { DaemonDeps } from '../worker/daemon.js';
 import { drainQueue, type DrainEnd, type DrainOptions, type DrainResult } from '../worker/drain.js';
@@ -144,6 +144,18 @@ export interface RunEventJobSummary {
   issueFingerprint?: string;
   baseSha: string | null;
   headSha: string | null;
+  /**
+   * The commit this job's push put on the remote, once that push was confirmed (its record's
+   * `pushed_at`), whatever became of the rest of its publication (a PR, a comment). Absent when it
+   * pushed nothing; reviewer runs push nothing.
+   */
+  pushedSha?: string;
+  /**
+   * A reviewer run's own verdict, from its own record: the pull request and the commit it reviewed,
+   * and what it said of them, with its benchmark rubric scores when it gave them (`rubric`, as
+   * `loop.finalReview.rubric`). Absent when the run recorded no verdict.
+   */
+  review?: { pullRequest: number; headSha: string; verdict: ReviewVerdict; rubric?: FinalReviewCounts['rubric'] };
   commitCount: number | null;
   verification: { passed: boolean; commands: Array<{ command: string; status: string }> } | null;
   /** The publication's state (published, skipped, failed, publishing); null when nothing was published or publish is off. */
@@ -456,7 +468,11 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
   const loopPr = revision?.pullRequest ?? review?.pullRequest;
   if (loopPr) {
     const table = revision ? 'revisions' : 'pr_reviews';
-    const step = run ? (db.prepare(`SELECT state, error, head_sha FROM ${table} WHERE run_id = ?`).get(run.id) as { state: string; error: string | null; head_sha: string | null } | undefined) : undefined;
+    const step = run
+      ? (db.prepare(`SELECT state, error, head_sha${revision ? ', pushed_at' : ', pr_number, verdict'} FROM ${table} WHERE run_id = ?`).get(run.id) as
+          | { state: string; error: string | null; head_sha: string | null; pushed_at?: string | null; pr_number?: number; verdict?: ReviewVerdict }
+          | undefined)
+      : undefined;
     const failed = job.status === 'succeeded' && step?.state === 'failed';
     return {
       jobId,
@@ -471,6 +487,8 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
       branch: run?.summary?.branch ?? null,
       baseSha: run?.summary?.baseSha ?? null,
       headSha: step?.head_sha ?? run?.summary?.headSha ?? null,
+      ...(step?.pushed_at && step.head_sha ? { pushedSha: step.head_sha } : {}),
+      ...(step?.verdict && step.pr_number !== undefined && step.head_sha ? { review: { pullRequest: step.pr_number, headSha: step.head_sha, verdict: step.verdict, ...(run?.summary?.review?.headSha === step.head_sha ? ownRubric(run.summary.review) : {}) } } : {}),
       commitCount: run?.summary?.commitCount ?? null,
       verification: summarizeVerification(run?.summary?.verification),
       publication: step?.state ?? null,
@@ -502,6 +520,7 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
     baseSha: run?.summary?.baseSha ?? null,
     ...(run?.summary?.issueFingerprint ? { issueFingerprint: run.summary.issueFingerprint } : {}),
     headSha: run?.summary?.headSha ?? pub?.headSha ?? null,
+    ...(pub?.pushedAt && pub.headSha ? { pushedSha: pub.headSha } : {}),
     commitCount: run?.summary?.commitCount ?? null,
     verification: summarizeVerification(run?.summary?.verification),
     publication: pub?.state ?? null,
@@ -511,6 +530,12 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
     failureCommentUrl: comment?.commentUrl ?? null,
     logPath: run?.logPath ?? null,
   };
+}
+
+/** A reviewer run's own benchmark rubric, as finalReviewCounts reads it: only from a benchmark review's own result. */
+export function ownRubric(review: { acceptance?: { benchmark?: unknown } | null; findings: string } | undefined): { rubric?: FinalReviewCounts['rubric'] } {
+  const rubric = review?.acceptance?.benchmark ? benchmarkRubric(review.findings) : undefined;
+  return rubric ? { rubric } : {};
 }
 
 type JobOutcome = Exclude<RunEventSummary['outcome'], 'nothing-to-do' | 'error' | 'state-pending'>;

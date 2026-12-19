@@ -52,6 +52,8 @@ export interface JobStep {
   verificationPassed?: boolean;
   /** published, skipped, failed: its pull request, push or review posting. */
   publication?: string;
+  /** A review step's own verdict, from its own record: the pull request and commit it reviewed, and its verdict. */
+  review?: { pullRequest: number; headSha: string; verdict: 'ready-to-merge' | 'changes-requested'; rubric?: JobQuality['rubric'] };
 }
 
 /** The most steps a job keeps: a loop with maxRevisions 10 is 21. */
@@ -142,6 +144,13 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
     if (typeof r.outcome === 'string' && CODE.test(r.outcome)) step.outcome = r.outcome;
     if (typeof r.verificationPassed === 'boolean') step.verificationPassed = r.verificationPassed;
     if (typeof r.publication === 'string' && CODE.test(r.publication)) step.publication = r.publication;
+    // Whole or not at all: a verdict is never kept apart from the commit it is for.
+    const v = step.kind === 'review' && r.review && typeof r.review === 'object' ? (r.review as Record<string, unknown>) : undefined;
+    if (v && Number.isSafeInteger(v.pullRequest) && (v.pullRequest as number) >= 1 && (v.pullRequest as number) < 1e10 && typeof v.headSha === 'string' && /^[0-9a-f]{40}$/.test(v.headSha)
+      && (v.verdict === 'ready-to-merge' || v.verdict === 'changes-requested')) {
+      const rubric = QUALITY_PARTS.rubric(v.rubric);
+      step.review = { pullRequest: v.pullRequest as number, headSha: v.headSha, verdict: v.verdict, ...(rubric ? { rubric } : {}) };
+    }
     out.push(step);
   }
   return out.length ? out : undefined;

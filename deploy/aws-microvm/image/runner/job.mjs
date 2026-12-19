@@ -792,6 +792,8 @@ export function finishDetail(result) {
   if (verdicts.length) detail.verificationPassed = !verdicts.includes(false);
   if (typeof result.summary?.prUrl === 'string') detail.prUrl = result.summary.prUrl;
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
+  const prHeadSha = prHeadOf(result.summary);
+  if (prHeadSha) detail.prHeadSha = prHeadSha;
   if (result.benchmark) {
     // The arm's agent is fixed, but the issue's assessed difficulty is kept: results by tier.
     const r = result.summary?.routing;
@@ -851,6 +853,8 @@ export function finishDetail(result) {
         outcome: j.jobOutcome ?? j.outcome ?? j.runOutcome ?? j.status ?? undefined,
         verificationPassed: typeof j.verification?.passed === 'boolean' ? j.verification.passed : undefined,
         publication: j.publication ?? undefined,
+        // A review's own verdict, of its own pull request and head: from its run's record, never the loop's.
+        ...(kind === 'review' && reviewOf(j.review) ? { review: reviewOf(j.review) } : {}),
         ...(run ? { runId: run.runId, adapter: run.adapter, model: run.model, modelSource: run.modelSource, effort: run.effort, usage: run.usage } : {}),
       };
     };
@@ -864,6 +868,61 @@ export function finishDetail(result) {
 }
 
 /**
+ * The head commit of the job's pull request as the job's last step on it left it (the Job Finished
+ * event's `pr.headSha`): a review's the head it reviewed (its recorded verdict is for that commit),
+ * an implement's or revision's the head its confirmed push put there (run-event's `pushedSha`, kept
+ * when a comment after the push failed; a run-event from before it: a published step's head).
+ * Undefined when no step of the job's pull request did either: a head the job did not push or
+ * review is never reported.
+ */
+export function prHeadOf(summary) {
+  let head;
+  for (const [j, kind] of prSteps(summary)) {
+    // A review's record exists only with its verdict, whatever became of posting it.
+    const sha = kind === 'review' ? (typeof j.publication === 'string' ? j.headSha : undefined)
+      : kind === 'implement' || kind === 'revision' ? (j.pushedSha ?? (j.publication === 'published' ? j.headSha : undefined))
+        : undefined;
+    if (/^[0-9a-f]{40}$/.test(sha ?? '')) head = sha;
+  }
+  return head;
+}
+
+/** Each step of the job on its pull request (`summary.prNumber`), in order: its own job(s), then what followed. */
+function prSteps(summary) {
+  if (!summary || typeof summary !== 'object' || !Number.isSafeInteger(summary.prNumber)) return [];
+  const ownKind = summary.event?.name === 'issues' ? 'implement' : null;
+  const own = Array.isArray(summary.jobs) && summary.jobs.length ? summary.jobs : summary.jobId ? [summary] : [];
+  const follow = Array.isArray(summary.followOnJobs) ? summary.followOnJobs : [];
+  return [
+    ...own.map((j) => [j, j?.kind === 'review' || j?.kind === 'revision' || j?.kind === 'implement' ? j.kind : ownKind]),
+    ...follow.map((j) => [j, j?.kind]),
+  ].filter(([j]) => j?.prNumber === summary.prNumber);
+}
+
+/** run-event's `review` of a reviewer run (its own pr_reviews record), whole or not at all. */
+function reviewOf(r) {
+  if (!r || typeof r !== 'object' || !Number.isSafeInteger(r.pullRequest) || r.pullRequest < 1) return undefined;
+  if (!/^[0-9a-f]{40}$/.test(r.headSha ?? '') || (r.verdict !== 'ready-to-merge' && r.verdict !== 'changes-requested')) return undefined;
+  const keys = ['implementation', 'tests', 'security', 'conventions'];
+  const rubric = r.rubric && typeof r.rubric === 'object' && keys.every((k) => Number.isInteger(r.rubric[k]) && r.rubric[k] >= 0 && r.rubric[k] <= 4)
+    ? Object.fromEntries(keys.map((k) => [k, r.rubric[k]])) : undefined;
+  return { pullRequest: r.pullRequest, headSha: r.headSha, verdict: r.verdict, ...(rubric ? { rubric } : {}) };
+}
+
+/**
+ * run-event's `loop.finalReview`, only when it is of the pull request and head the event reports
+ * (`pr`, `pr.headSha`): `loop` is the event's first pull request in scope and its counts are of that
+ * one's newest head, which need not be the job's.
+ */
+function finalReviewOf(summary) {
+  const loop = summary?.loop;
+  if (!loop?.finalReview) return undefined;
+  if (Number.isSafeInteger(summary.prNumber) && loop.pullRequest !== summary.prNumber) return undefined;
+  const head = prHeadOf(summary);
+  return head && loop.headSha !== head ? undefined : loop.finalReview;
+}
+
+/**
  * The job's quality signals, counts only (the Job Finished event's `quality`): the final review's
  * acceptance criteria and findings (run-event's `loop.finalReview`), and the tests and checks of
  * the last verification any run of the job did (the tracer's `verify` of each run). A part the
@@ -871,7 +930,7 @@ export function finishDetail(result) {
  */
 export function qualityOf(result) {
   const quality = {};
-  const review = result.summary?.loop?.finalReview;
+  const review = finalReviewOf(result.summary);
   if (result.benchmark && /^[a-f0-9]{40}$/.test(result.summary?.baseSha)) quality.startingSha = result.summary.baseSha;
   if (result.benchmark && result.caseFingerprint) {
     quality.caseFingerprint = result.caseFingerprint;
