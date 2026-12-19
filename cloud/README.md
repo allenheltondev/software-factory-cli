@@ -247,6 +247,13 @@ Payloads include `schemaVersion: 1`, the stack, tenant and job IDs, repository,
 timestamps, status and outcome, and available verification, PR, step, routing and usage
 metadata. They exclude log contents and trace payloads. Changes within v1 are additive.
 
+`pr` is `{ url, number, headSha }`. `headSha` (40 lowercase hex) is the pull request's head as the
+job's last step on it left it: for a review step, the commit it reviewed (its verdict, and the
+`quality` review counts when present, are for that commit); for an implement or revision step, the
+commit it pushed. It is absent when no step of the job pushed or reviewed a head of that pull
+request (nothing published, a failed review), and for jobs that finished before it existed. It is
+never a head read from GitHub afterwards.
+
 An optional `quality` object carries counts of how good the result was, never a criterion, a
 finding or a test name. Each part is present only when the job produced it, never as zeros for
 "unknown", and a job without any (an older one) has no `quality` key at all:

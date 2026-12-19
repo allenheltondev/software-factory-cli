@@ -174,6 +174,8 @@ export interface JobFinishDetail {
   /** The pull request it opened or updated: a URL of the job's own repository. */
   prUrl?: string;
   prNumber?: number;
+  /** That pull request's head as the job left it (40 lowercase hex): the head its last review reviewed or its last push pushed. */
+  prHeadSha?: string;
   /** The logs it uploaded: updraft.log, run.log. */
   logs?: string[];
   /** Where the review loop left its pull request (jobs/lifecycle.ts). */

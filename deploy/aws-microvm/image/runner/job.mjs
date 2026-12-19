@@ -792,6 +792,8 @@ export function finishDetail(result) {
   if (verdicts.length) detail.verificationPassed = !verdicts.includes(false);
   if (typeof result.summary?.prUrl === 'string') detail.prUrl = result.summary.prUrl;
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
+  const prHeadSha = prHeadOf(result.summary);
+  if (prHeadSha) detail.prHeadSha = prHeadSha;
   if (result.benchmark) {
     // The arm's agent is fixed, but the issue's assessed difficulty is kept: results by tier.
     const r = result.summary?.routing;
@@ -861,6 +863,29 @@ export function finishDetail(result) {
     if (steps.length) detail.steps = steps;
   }
   return detail;
+}
+
+/**
+ * The head commit of the job's pull request as the job's last step on it left it (the Job Finished
+ * event's `pr.headSha`): a review's the head it reviewed (its recorded verdict is for that commit),
+ * an implement's or revision's the head it pushed (published). Undefined when no step of the job's
+ * pull request did either: a head the job did not push or review is never reported.
+ */
+export function prHeadOf(summary) {
+  if (!summary || typeof summary !== 'object' || !Number.isSafeInteger(summary.prNumber)) return undefined;
+  const ownKind = summary.event?.name === 'issues' ? 'implement' : null;
+  const own = Array.isArray(summary.jobs) && summary.jobs.length ? summary.jobs : summary.jobId ? [summary] : [];
+  const follow = Array.isArray(summary.followOnJobs) ? summary.followOnJobs : [];
+  let head;
+  for (const [j, kind] of [
+    ...own.map((j) => [j, j?.kind === 'review' || j?.kind === 'revision' || j?.kind === 'implement' ? j.kind : ownKind]),
+    ...follow.map((j) => [j, j?.kind]),
+  ]) {
+    if (j?.prNumber !== summary.prNumber || !/^[0-9a-f]{40}$/.test(j.headSha ?? '')) continue;
+    // A review's record exists only with its verdict, whatever became of posting it.
+    if (kind === 'review' ? typeof j.publication === 'string' : (kind === 'implement' || kind === 'revision') && j.publication === 'published') head = j.headSha;
+  }
+  return head;
 }
 
 /**

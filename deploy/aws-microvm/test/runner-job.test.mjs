@@ -957,6 +957,55 @@ describe('finishDetail (#71)', () => {
     expect(detail.steps[0]).toMatchObject({ outcome: 'succeeded', verificationPassed: true, publication: 'published' });
   });
 
+  describe("the pull request's head (#244)", () => {
+    const sha = (c) => c.repeat(40);
+    const pr = { prNumber: 7, prUrl: 'https://github.com/o/r/pull/7' };
+
+    it('is the head an implement job pushed', async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      const summary = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), publication: 'published' };
+      expect(finishDetail({ summary, logs: [] })).toMatchObject({ prNumber: 7, prHeadSha: sha('a') });
+      // Not pushed (publication failed or off): no head, though the run ended on one.
+      expect(finishDetail({ summary: { ...summary, publication: 'failed' }, logs: [] })).not.toHaveProperty('prHeadSha');
+      expect(finishDetail({ summary: { ...summary, publication: null }, logs: [] })).not.toHaveProperty('prHeadSha');
+    });
+
+    it('is the head a revision job pushed', async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      const summary = { event: { name: 'pull_request_review' }, jobId: 'job_1', kind: 'revision', ...pr, headSha: sha('b'), publication: 'published' };
+      expect(finishDetail({ summary, logs: [] }).prHeadSha).toBe(sha('b'));
+      expect(finishDetail({ summary: { ...summary, publication: 'skipped' }, logs: [] })).not.toHaveProperty('prHeadSha');
+    });
+
+    it('is the head a review job reviewed, whether or not posting its review worked', async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      const summary = { event: { name: 'pull_request' }, jobId: 'job_1', kind: 'review', ...pr, headSha: sha('c'), publication: 'failed' };
+      expect(finishDetail({ summary, logs: [] }).prHeadSha).toBe(sha('c'));
+      // No verdict recorded: it reviewed nothing, whatever its checkout was at.
+      expect(finishDetail({ summary: { ...summary, publication: null }, logs: [] })).not.toHaveProperty('prHeadSha');
+    });
+
+    it("is the last step's: the judge's review of the pushed head, or a revision no review has seen", async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      const implement = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), publication: 'published' };
+      const review = (h) => ({ kind: 'review', ...pr, headSha: h, publication: 'published' });
+      const revision = { kind: 'revision', ...pr, headSha: sha('b'), publication: 'published' };
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a'))] }, logs: [] }).prHeadSha).toBe(sha('a'));
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision] }, logs: [] }).prHeadSha).toBe(sha('b'));
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision, review(sha('b'))] }, logs: [] }).prHeadSha).toBe(sha('b'));
+      // A step that reviewed nothing, or one of another pull request, does not move it.
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [{ ...review(sha('d')), publication: null }, { ...review(sha('e')), prNumber: 8 }] }, logs: [] }).prHeadSha).toBe(sha('a'));
+    });
+
+    it('is absent without a pull request or a well-formed head', async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      const summary = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), publication: 'published' };
+      expect(finishDetail({ summary: { ...summary, prNumber: null, prUrl: null }, logs: [] })).not.toHaveProperty('prHeadSha');
+      expect(finishDetail({ summary: { ...summary, headSha: 'A'.repeat(40) }, logs: [] })).not.toHaveProperty('prHeadSha');
+      expect(finishDetail({ summary: { ...summary, headSha: null }, logs: [] })).not.toHaveProperty('prHeadSha');
+    });
+  });
+
   it("gives each step its own job's outcome, not the event's worst", async () => {
     const { finishDetail } = await import('../image/runner/job.mjs');
     // The implement job succeeded and its reviewer run failed: the event is "failed".
