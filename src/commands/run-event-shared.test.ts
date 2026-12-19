@@ -269,6 +269,13 @@ describe('updraft run-event: the whole review loop in one run', { timeout: 180_0
       },
     });
     expect(r.summary.message).toContain(`pull request #${PR} is merged after 1 revision round(s)`);
+    // Each reviewer run carries its own verdict and the commit it is for, from its own record (#244).
+    expect(r.summary.followOnJobs?.map((j) => [j.kind, j.review])).toEqual([
+      ['review', { pullRequest: PR, headSha: head1, verdict: 'changes-requested' }],
+      ['revision', undefined],
+      ['review', { pullRequest: PR, headSha: head2, verdict: 'ready-to-merge' }],
+    ]);
+    expect(r.summary).not.toHaveProperty('review');
     // A review with no findings block and no acceptance criteria produced no counts.
     expect(r.summary.loop).not.toHaveProperty('finalReview');
 
@@ -473,6 +480,7 @@ describe('updraft run-event: a benchmark arm with a fixed judge (#228)', { timeo
       { kind: 'review', agent: 'codex', runId: reviewRun, adapter: 'codex', model: 'judge-model', effort: 'high', outcome: 'succeeded' },
     ]);
     expect(detail.steps).toHaveLength(2);
+    expect(detail.steps[1].review).toEqual({ pullRequest: PR, headSha: head, verdict });
     expect(r.summary.loop?.finalReview?.issueFingerprint).toBe(r.summary.issueFingerprint);
     expect(r.summary.issueFingerprint).toMatch(/^[a-f0-9]{16}$/);
     expect(detail.quality).toMatchObject(finalReview);
@@ -1027,6 +1035,8 @@ describe('updraft run-event: review findings', { timeout: 180_000 }, () => {
     expect(r.code).toBe(1);
     expect(r.summary.followOnJobs).toHaveLength(1);
     expect(r.summary.followOnJobs![0]).toMatchObject({ status: 'failed', agent: 'codex', kind: 'review', outcome: 'failed', jobOutcome: 'failed' });
+    // It recorded no verdict: no review (#244).
+    expect(r.summary.followOnJobs![0]).not.toHaveProperty('review');
     // Each job's own outcome, beside the event's worst: the implement job succeeded.
     expect(r.summary.jobOutcome).toBe('succeeded');
     expect(r.summary.message).toContain('failed');

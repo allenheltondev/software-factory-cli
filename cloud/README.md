@@ -247,7 +247,7 @@ Payloads include `schemaVersion: 1`, the stack, tenant and job IDs, repository,
 timestamps, status and outcome, and available verification, PR, step, routing and usage
 metadata. They exclude log contents and trace payloads. Changes within v1 are additive.
 
-`pr` is `{ url, number, headSha, reviewedHeadSha }`. `headSha` (40 lowercase hex) is the pull request's head as the
+`pr` is `{ url, number, headSha }`. `headSha` (40 lowercase hex) is the pull request's head as the
 job's last step on it left it: for a review step, the commit it reviewed (its verdict, and the
 `quality` review counts when present, are for that commit); for an implement or revision step, the
 commit its confirmed push put there, even when what follows the push (a comment) failed. It is
@@ -256,10 +256,15 @@ verdict), and for jobs that finished before it existed. It is never a head read 
 afterwards. `quality`'s review counts (`acceptance`, `findings`, `rubric`) are left out when the
 final review they come from is of another pull request or another head than `pr` reports.
 
-`reviewedHeadSha` (40 lowercase hex) is the commit reviewed by the job's **last review of that
-pull request that recorded a verdict** (its verdict is for that commit). It is never a pushed head:
-after a revision no review has seen, it is the reviewed commit and `headSha` is the revision's. It
-is absent when no review of the pull request in the job recorded a verdict.
+Each `review` step in `steps` carries what **that** reviewer run recorded, from its own record:
+`review: { pullRequest, headSha, verdict, rubric }`, the pull request it reviewed, the commit it
+reviewed (40 lowercase hex), its verdict (`ready-to-merge` or `changes-requested`, as
+`loop.verdict`) and, when that run scored a benchmark rubric, its own scores (`rubric`, as
+`quality.rubric`: `implementation`, `tests`, `security`, `conventions`, integers 0 to 4).
+It is never taken from `loop` or from another review: a step whose run recorded no verdict has no
+`review`, and a review of another pull request of the event keeps its own. To pair a verdict with
+the commit it is for, read both from the same step. `loop.verdict` is the newest verdict the loop
+holds for its pull request, which need not be that step's.
 
 An optional `quality` object carries counts of how good the result was, never a criterion, a
 finding or a test name. Each part is present only when the job produced it, never as zeros for

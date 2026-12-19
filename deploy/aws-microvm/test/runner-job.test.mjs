@@ -1024,24 +1024,40 @@ describe('finishDetail (#71)', () => {
       expect(finishDetail({ summary: { ...implement, loop: { ...loop, headSha: sha('f') } }, logs: [] }).prHeadSha).toBe(sha('a'));
     });
 
-    it("reports the head the last review with a verdict reviewed, never a pushed one (pr.reviewedHeadSha)", async () => {
+    it("gives each review step its own run's verdict, pull request and head, never the loop's or another review's", async () => {
       const { finishDetail } = await import('../image/runner/job.mjs');
+      const own = (n, h, verdict) => ({ pullRequest: n, headSha: h, verdict });
       const implement = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), pushedSha: sha('a'), publication: 'published' };
-      const review = (h, more = {}) => ({ kind: 'review', ...pr, headSha: h, publication: 'published', ...more });
+      const review = (h, verdict, more = {}) => ({ kind: 'review', ...pr, headSha: h, publication: 'published', review: own(more.prNumber ?? 7, h, verdict), ...more });
       const revision = { kind: 'revision', ...pr, headSha: sha('b'), pushedSha: sha('b'), publication: 'published' };
-      // implement → review: the reviewed head is the head.
-      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a'))] }, logs: [] })).toMatchObject({ prHeadSha: sha('a'), prReviewedHeadSha: sha('a') });
-      // implement → review → revision: the reviewed commit, and the revision's head beside it.
-      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision] }, logs: [] })).toMatchObject({ prHeadSha: sha('b'), prReviewedHeadSha: sha('a') });
-      // A review job of its own.
-      expect(finishDetail({ summary: { event: { name: 'pull_request' }, jobId: 'job_1', ...review(sha('c'), { publication: 'failed' }) }, logs: [] }).prReviewedHeadSha).toBe(sha('c'));
-      // No verdict: no reviewed head, and no pushed head in its place.
-      expect(finishDetail({ summary: implement, logs: [] })).not.toHaveProperty('prReviewedHeadSha');
-      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a'), { publication: null })] }, logs: [] })).not.toHaveProperty('prReviewedHeadSha');
-      // The last review with a verdict counts; a later one without, or one of another pull request, does not.
-      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision, review(sha('b'), { publication: null }), review(sha('e'), { prNumber: 8 })] }, logs: [] }).prReviewedHeadSha).toBe(sha('a'));
-      // That review's head not a commit id: unknown, not an earlier review's.
-      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision, review('B'.repeat(40))] }, logs: [] })).not.toHaveProperty('prReviewedHeadSha');
+      const reviews = (summary) => finishDetail({ summary, logs: [] }).steps.map((step) => step.review);
+      // implement → review: the review is of the head pushed.
+      expect(reviews({ ...implement, followOnJobs: [review(sha('a'), 'ready-to-merge')] })).toEqual([undefined, own(7, sha('a'), 'ready-to-merge')]);
+      // implement → review → revision: the review keeps the commit it reviewed; the head moved on.
+      const revised = finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a'), 'changes-requested'), revision] }, logs: [] });
+      expect(revised.prHeadSha).toBe(sha('b'));
+      expect(revised.steps.map((step) => step.review)).toEqual([undefined, own(7, sha('a'), 'changes-requested'), undefined]);
+      // A stale review whose verdict the loop did not keep (a newer one of the current head did):
+      // the step carries its own, whatever the loop says.
+      const loop = { pullRequest: 7, headSha: sha('b'), verdict: 'ready-to-merge', rounds: 1, reviews: 2 };
+      expect(reviews({ ...implement, loop, followOnJobs: [revision, review(sha('a'), 'changes-requested')] })).toEqual([undefined, undefined, own(7, sha('a'), 'changes-requested')]);
+      // Another pull request of the event: its own pull request and head, never the job's.
+      expect(reviews({ ...implement, followOnJobs: [review(sha('e'), 'ready-to-merge', { prNumber: 8 })] })).toEqual([undefined, own(8, sha('e'), 'ready-to-merge')]);
+      // No verdict recorded, or one not whole: no review at all.
+      expect(reviews({ ...implement, followOnJobs: [{ ...review(sha('a'), 'ready-to-merge'), review: undefined, publication: null }] })).toEqual([undefined, undefined]);
+      for (const bad of [own(7, 'A'.repeat(40), 'ready-to-merge'), own(7, sha('a'), 'approved'), own(0, sha('a'), 'ready-to-merge'), { headSha: sha('a'), verdict: 'ready-to-merge' }]) {
+        expect(reviews({ ...implement, followOnJobs: [{ ...review(sha('a'), 'ready-to-merge'), review: bad }] })).toEqual([undefined, undefined]);
+      }
+      // Its own rubric, whole or not at all.
+      const rubric = { implementation: 4, tests: 2, security: 3, conventions: 0 };
+      expect(reviews({ ...implement, followOnJobs: [{ ...review(sha('a'), 'ready-to-merge'), review: { ...own(7, sha('a'), 'ready-to-merge'), rubric } }] }))
+        .toEqual([undefined, { ...own(7, sha('a'), 'ready-to-merge'), rubric }]);
+      for (const bad of [{ ...rubric, tests: 5 }, { ...rubric, tests: 2.5 }, { implementation: 4 }]) {
+        expect(reviews({ ...implement, followOnJobs: [{ ...review(sha('a'), 'ready-to-merge'), review: { ...own(7, sha('a'), 'ready-to-merge'), rubric: bad } }] }))
+          .toEqual([undefined, own(7, sha('a'), 'ready-to-merge')]);
+      }
+      // Only a review step carries one.
+      expect(reviews({ ...implement, review: own(7, sha('a'), 'ready-to-merge') })).toEqual([undefined]);
     });
 
     it('is absent without a pull request or a well-formed head', async () => {

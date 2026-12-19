@@ -17,7 +17,7 @@ import { eventJobId } from '../poller/webhook.js';
 import { createLogger } from '../util/log.js';
 import { fakeContext, type MemoryOutput } from './fakes.js';
 import { buildProgram } from './program.js';
-import { runEventCommand, type RunEventDeps, type RunEventOptions, type RunEventSummary } from './run-event.js';
+import { ownRubric, runEventCommand, type RunEventDeps, type RunEventOptions, type RunEventSummary } from './run-event.js';
 import type { CommandContext } from './context.js';
 
 const REPO_ID = 42;
@@ -489,6 +489,20 @@ describe('updraft run-event: nothing to do', { timeout: 60_000 }, () => {
     const v = vm(w, 'vm', { payload: payloadOf({ action: 'closed' }) });
     expect(await runEventCommand(v.ctx, { eventFile: v.eventFile }, v.deps)).toBe(0);
     expect(v.ctx.out.text).toMatch(/^Nothing to do: issues events with action "closed" are not handled \(handled: issues\.labeled, pull_request_review\.submitted, .*\)\n$/);
+  });
+});
+
+describe("a review's own rubric (#244)", () => {
+  const entry = (score: number) => ({ score, evidence: 'file: src/main.ts:4' });
+  const findings = (rubric: unknown) => ['Fine.', '', '```updraft-findings', JSON.stringify({ rubric }), '```'].join('\n');
+  const scored = findings({ implementation: entry(4), tests: entry(2), security: entry(3), conventions: entry(0) });
+
+  it("is a benchmark review's own scores, and nothing for any other review", () => {
+    expect(ownRubric({ acceptance: { benchmark: true }, findings: scored })).toEqual({ rubric: { implementation: 4, tests: 2, security: 3, conventions: 0 } });
+    expect(ownRubric({ acceptance: { benchmark: false }, findings: scored })).toEqual({});
+    expect(ownRubric({ acceptance: null, findings: scored })).toEqual({});
+    expect(ownRubric({ acceptance: { benchmark: true }, findings: findings({ implementation: entry(5) }) })).toEqual({});
+    expect(ownRubric(undefined)).toEqual({});
   });
 });
 

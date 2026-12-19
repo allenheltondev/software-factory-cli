@@ -264,22 +264,52 @@ describe('pr.headSha (#244)', () => {
     expect(jobFinishedDetail(withPr({}), 'test')?.pr).toEqual({ url: prUrl, number: 9 });
   });
 
-  it('carries the reviewed head beside it, and neither stands in for the other', () => {
-    const reviewed = 'fedcba9876543210fedcba9876543210fedcba98';
-    expect(jobFinishedDetail(withPr({ prHeadSha: { S: head }, prReviewedHeadSha: { S: reviewed } }), 'test')?.pr).toEqual({ url: prUrl, number: 9, headSha: head, reviewedHeadSha: reviewed });
-    expect(jobFinishedDetail(withPr({ prHeadSha: { S: head } }), 'test')?.pr).toEqual({ url: prUrl, number: 9, headSha: head });
-  });
-
   it('is kept by the broker only as 40 lowercase hex, and only with the pull request', () => {
     const job = { repository: 'example/repo' };
     expect(brokerFinishDetail(job, { prUrl, prHeadSha: head })).toEqual({ prUrl, prNumber: 9, prHeadSha: head });
     for (const bad of [head.toUpperCase(), head.slice(1), 'main', 42]) expect(brokerFinishDetail(job, { prUrl, prHeadSha: bad })).not.toHaveProperty('prHeadSha');
-    expect(brokerFinishDetail(job, { prUrl, prReviewedHeadSha: head })).toEqual({ prUrl, prNumber: 9, prReviewedHeadSha: head });
-    for (const bad of [head.toUpperCase(), head.slice(1), 'main', 42]) expect(brokerFinishDetail(job, { prUrl, prReviewedHeadSha: bad })).not.toHaveProperty('prReviewedHeadSha');
-    expect(brokerFinishDetail(job, { updraftOutcome: 'succeeded', prReviewedHeadSha: head })).not.toHaveProperty('prReviewedHeadSha');
-    expect(brokerFinishDetail(job, { prUrl: 'https://github.com/other/repo/pull/9', prReviewedHeadSha: head })).toBeUndefined();
     expect(brokerFinishDetail(job, { updraftOutcome: 'succeeded', prHeadSha: head })).not.toHaveProperty('prHeadSha');
     expect(brokerFinishDetail(job, { prUrl: 'https://github.com/other/repo/pull/9', prHeadSha: head })).toBeUndefined();
+  });
+});
+
+describe("a review step's own verdict (#244)", () => {
+  const head = '0123456789abcdef0123456789abcdef01234567';
+  const prUrl = 'https://github.com/example/repo/pull/9';
+  const own = (pullRequest: number, headSha: string, verdict: string) => ({ pullRequest, headSha, verdict });
+
+  it('is kept whole on review steps only, each with its own pull request', () => {
+    expect(stepsOf([
+      { kind: 'implement', review: own(9, head, 'ready-to-merge') },
+      { kind: 'review', review: own(9, head, 'changes-requested') },
+      { kind: 'review', review: own(12, 'f'.repeat(40), 'ready-to-merge') },
+      { kind: 'review' },
+    ])).toEqual([
+      { kind: 'implement' },
+      { kind: 'review', review: own(9, head, 'changes-requested') },
+      { kind: 'review', review: own(12, 'f'.repeat(40), 'ready-to-merge') },
+      { kind: 'review' },
+    ]);
+    const rubric = { implementation: 4, tests: 2, security: 3, conventions: 0 };
+    expect(stepsOf([{ kind: 'review', review: { ...own(9, head, 'ready-to-merge'), rubric } }])).toEqual([{ kind: 'review', review: { ...own(9, head, 'ready-to-merge'), rubric } }]);
+    expect(stepsOf([{ kind: 'review', review: { ...own(9, head, 'ready-to-merge'), rubric: { ...rubric, tests: 5 } } }])).toEqual([{ kind: 'review', review: own(9, head, 'ready-to-merge') }]);
+    for (const bad of [own(9, head.toUpperCase(), 'ready-to-merge'), own(9, head, 'approved'), own(0, head, 'ready-to-merge'), own(1.5, head, 'ready-to-merge'), { headSha: head, verdict: 'ready-to-merge' }, 'x']) {
+      expect(stepsOf([{ kind: 'review', review: bad }])).toEqual([{ kind: 'review' }]);
+    }
+  });
+
+  it("is kept by the broker only beside the job's accepted pull request, and published on its step", () => {
+    const job = { repository: 'example/repo' };
+    const steps = [{ kind: 'review', review: own(9, head, 'ready-to-merge') }];
+    expect(brokerFinishDetail(job, { prUrl, steps })?.steps).toEqual(steps);
+    expect(brokerFinishDetail(job, { steps })?.steps).toEqual([{ kind: 'review' }]);
+    expect(brokerFinishDetail(job, { prUrl: 'https://github.com/other/repo/pull/9', steps })?.steps).toEqual([{ kind: 'review' }]);
+    const S = (v: string) => ({ S: v });
+    const image: SummaryItem = { ...row, detail: { M: { prUrl: S(prUrl), prNumber: { N: '9' }, steps: { L: [
+      { M: { kind: S('implement') } },
+      { M: { kind: S('review'), review: { M: { pullRequest: { N: '9' }, headSha: S(head), verdict: S('changes-requested') } } } },
+    ] } } } };
+    expect(jobFinishedDetail(image, 'test')?.steps).toEqual([{ kind: 'implement' }, { kind: 'review', review: own(9, head, 'changes-requested') }]);
   });
 });
 

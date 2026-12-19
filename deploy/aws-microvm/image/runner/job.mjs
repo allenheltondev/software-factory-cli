@@ -794,8 +794,6 @@ export function finishDetail(result) {
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
   const prHeadSha = prHeadOf(result.summary);
   if (prHeadSha) detail.prHeadSha = prHeadSha;
-  const prReviewedHeadSha = reviewedHeadOf(result.summary);
-  if (prReviewedHeadSha) detail.prReviewedHeadSha = prReviewedHeadSha;
   if (result.benchmark) {
     // The arm's agent is fixed, but the issue's assessed difficulty is kept: results by tier.
     const r = result.summary?.routing;
@@ -855,6 +853,8 @@ export function finishDetail(result) {
         outcome: j.jobOutcome ?? j.outcome ?? j.runOutcome ?? j.status ?? undefined,
         verificationPassed: typeof j.verification?.passed === 'boolean' ? j.verification.passed : undefined,
         publication: j.publication ?? undefined,
+        // A review's own verdict, of its own pull request and head: from its run's record, never the loop's.
+        ...(kind === 'review' && reviewOf(j.review) ? { review: reviewOf(j.review) } : {}),
         ...(run ? { runId: run.runId, adapter: run.adapter, model: run.model, modelSource: run.modelSource, effort: run.effort, usage: run.usage } : {}),
       };
     };
@@ -887,16 +887,6 @@ export function prHeadOf(summary) {
   return head;
 }
 
-/**
- * The commit the job's last review of its pull request with a recorded verdict reviewed (the Job
- * Finished event's `pr.reviewedHeadSha`), never a pushed head. Undefined when no review of it
- * recorded a verdict, or that review's head is not a commit id.
- */
-export function reviewedHeadOf(summary) {
-  const last = prSteps(summary).filter(([j, kind]) => kind === 'review' && typeof j.publication === 'string').pop()?.[0];
-  return /^[0-9a-f]{40}$/.test(last?.headSha ?? '') ? last.headSha : undefined;
-}
-
 /** Each step of the job on its pull request (`summary.prNumber`), in order: its own job(s), then what followed. */
 function prSteps(summary) {
   if (!summary || typeof summary !== 'object' || !Number.isSafeInteger(summary.prNumber)) return [];
@@ -907,6 +897,16 @@ function prSteps(summary) {
     ...own.map((j) => [j, j?.kind === 'review' || j?.kind === 'revision' || j?.kind === 'implement' ? j.kind : ownKind]),
     ...follow.map((j) => [j, j?.kind]),
   ].filter(([j]) => j?.prNumber === summary.prNumber);
+}
+
+/** run-event's `review` of a reviewer run (its own pr_reviews record), whole or not at all. */
+function reviewOf(r) {
+  if (!r || typeof r !== 'object' || !Number.isSafeInteger(r.pullRequest) || r.pullRequest < 1) return undefined;
+  if (!/^[0-9a-f]{40}$/.test(r.headSha ?? '') || (r.verdict !== 'ready-to-merge' && r.verdict !== 'changes-requested')) return undefined;
+  const keys = ['implementation', 'tests', 'security', 'conventions'];
+  const rubric = r.rubric && typeof r.rubric === 'object' && keys.every((k) => Number.isInteger(r.rubric[k]) && r.rubric[k] >= 0 && r.rubric[k] <= 4)
+    ? Object.fromEntries(keys.map((k) => [k, r.rubric[k]])) : undefined;
+  return { pullRequest: r.pullRequest, headSha: r.headSha, verdict: r.verdict, ...(rubric ? { rubric } : {}) };
 }
 
 /**
