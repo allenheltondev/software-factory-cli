@@ -264,10 +264,20 @@ describe('pr.headSha (#244)', () => {
     expect(jobFinishedDetail(withPr({}), 'test')?.pr).toEqual({ url: prUrl, number: 9 });
   });
 
+  it('carries the reviewed head beside it, and neither stands in for the other', () => {
+    const reviewed = 'fedcba9876543210fedcba9876543210fedcba98';
+    expect(jobFinishedDetail(withPr({ prHeadSha: { S: head }, prReviewedHeadSha: { S: reviewed } }), 'test')?.pr).toEqual({ url: prUrl, number: 9, headSha: head, reviewedHeadSha: reviewed });
+    expect(jobFinishedDetail(withPr({ prHeadSha: { S: head } }), 'test')?.pr).toEqual({ url: prUrl, number: 9, headSha: head });
+  });
+
   it('is kept by the broker only as 40 lowercase hex, and only with the pull request', () => {
     const job = { repository: 'example/repo' };
     expect(brokerFinishDetail(job, { prUrl, prHeadSha: head })).toEqual({ prUrl, prNumber: 9, prHeadSha: head });
     for (const bad of [head.toUpperCase(), head.slice(1), 'main', 42]) expect(brokerFinishDetail(job, { prUrl, prHeadSha: bad })).not.toHaveProperty('prHeadSha');
+    expect(brokerFinishDetail(job, { prUrl, prReviewedHeadSha: head })).toEqual({ prUrl, prNumber: 9, prReviewedHeadSha: head });
+    for (const bad of [head.toUpperCase(), head.slice(1), 'main', 42]) expect(brokerFinishDetail(job, { prUrl, prReviewedHeadSha: bad })).not.toHaveProperty('prReviewedHeadSha');
+    expect(brokerFinishDetail(job, { updraftOutcome: 'succeeded', prReviewedHeadSha: head })).not.toHaveProperty('prReviewedHeadSha');
+    expect(brokerFinishDetail(job, { prUrl: 'https://github.com/other/repo/pull/9', prReviewedHeadSha: head })).toBeUndefined();
     expect(brokerFinishDetail(job, { updraftOutcome: 'succeeded', prHeadSha: head })).not.toHaveProperty('prHeadSha');
     expect(brokerFinishDetail(job, { prUrl: 'https://github.com/other/repo/pull/9', prHeadSha: head })).toBeUndefined();
   });

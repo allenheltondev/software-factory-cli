@@ -1024,6 +1024,26 @@ describe('finishDetail (#71)', () => {
       expect(finishDetail({ summary: { ...implement, loop: { ...loop, headSha: sha('f') } }, logs: [] }).prHeadSha).toBe(sha('a'));
     });
 
+    it("reports the head the last review with a verdict reviewed, never a pushed one (pr.reviewedHeadSha)", async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      const implement = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), pushedSha: sha('a'), publication: 'published' };
+      const review = (h, more = {}) => ({ kind: 'review', ...pr, headSha: h, publication: 'published', ...more });
+      const revision = { kind: 'revision', ...pr, headSha: sha('b'), pushedSha: sha('b'), publication: 'published' };
+      // implement → review: the reviewed head is the head.
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a'))] }, logs: [] })).toMatchObject({ prHeadSha: sha('a'), prReviewedHeadSha: sha('a') });
+      // implement → review → revision: the reviewed commit, and the revision's head beside it.
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision] }, logs: [] })).toMatchObject({ prHeadSha: sha('b'), prReviewedHeadSha: sha('a') });
+      // A review job of its own.
+      expect(finishDetail({ summary: { event: { name: 'pull_request' }, jobId: 'job_1', ...review(sha('c'), { publication: 'failed' }) }, logs: [] }).prReviewedHeadSha).toBe(sha('c'));
+      // No verdict: no reviewed head, and no pushed head in its place.
+      expect(finishDetail({ summary: implement, logs: [] })).not.toHaveProperty('prReviewedHeadSha');
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a'), { publication: null })] }, logs: [] })).not.toHaveProperty('prReviewedHeadSha');
+      // The last review with a verdict counts; a later one without, or one of another pull request, does not.
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision, review(sha('b'), { publication: null }), review(sha('e'), { prNumber: 8 })] }, logs: [] }).prReviewedHeadSha).toBe(sha('a'));
+      // That review's head not a commit id: unknown, not an earlier review's.
+      expect(finishDetail({ summary: { ...implement, followOnJobs: [review(sha('a')), revision, review('B'.repeat(40))] }, logs: [] })).not.toHaveProperty('prReviewedHeadSha');
+    });
+
     it('is absent without a pull request or a well-formed head', async () => {
       const { finishDetail } = await import('../image/runner/job.mjs');
       const summary = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), publication: 'published' };

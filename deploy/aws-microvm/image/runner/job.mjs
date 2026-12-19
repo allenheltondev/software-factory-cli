@@ -794,6 +794,8 @@ export function finishDetail(result) {
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
   const prHeadSha = prHeadOf(result.summary);
   if (prHeadSha) detail.prHeadSha = prHeadSha;
+  const prReviewedHeadSha = reviewedHeadOf(result.summary);
+  if (prReviewedHeadSha) detail.prReviewedHeadSha = prReviewedHeadSha;
   if (result.benchmark) {
     // The arm's agent is fixed, but the issue's assessed difficulty is kept: results by tier.
     const r = result.summary?.routing;
@@ -874,16 +876,8 @@ export function finishDetail(result) {
  * review is never reported.
  */
 export function prHeadOf(summary) {
-  if (!summary || typeof summary !== 'object' || !Number.isSafeInteger(summary.prNumber)) return undefined;
-  const ownKind = summary.event?.name === 'issues' ? 'implement' : null;
-  const own = Array.isArray(summary.jobs) && summary.jobs.length ? summary.jobs : summary.jobId ? [summary] : [];
-  const follow = Array.isArray(summary.followOnJobs) ? summary.followOnJobs : [];
   let head;
-  for (const [j, kind] of [
-    ...own.map((j) => [j, j?.kind === 'review' || j?.kind === 'revision' || j?.kind === 'implement' ? j.kind : ownKind]),
-    ...follow.map((j) => [j, j?.kind]),
-  ]) {
-    if (j?.prNumber !== summary.prNumber) continue;
+  for (const [j, kind] of prSteps(summary)) {
     // A review's record exists only with its verdict, whatever became of posting it.
     const sha = kind === 'review' ? (typeof j.publication === 'string' ? j.headSha : undefined)
       : kind === 'implement' || kind === 'revision' ? (j.pushedSha ?? (j.publication === 'published' ? j.headSha : undefined))
@@ -891,6 +885,28 @@ export function prHeadOf(summary) {
     if (/^[0-9a-f]{40}$/.test(sha ?? '')) head = sha;
   }
   return head;
+}
+
+/**
+ * The commit the job's last review of its pull request with a recorded verdict reviewed (the Job
+ * Finished event's `pr.reviewedHeadSha`), never a pushed head. Undefined when no review of it
+ * recorded a verdict, or that review's head is not a commit id.
+ */
+export function reviewedHeadOf(summary) {
+  const last = prSteps(summary).filter(([j, kind]) => kind === 'review' && typeof j.publication === 'string').pop()?.[0];
+  return /^[0-9a-f]{40}$/.test(last?.headSha ?? '') ? last.headSha : undefined;
+}
+
+/** Each step of the job on its pull request (`summary.prNumber`), in order: its own job(s), then what followed. */
+function prSteps(summary) {
+  if (!summary || typeof summary !== 'object' || !Number.isSafeInteger(summary.prNumber)) return [];
+  const ownKind = summary.event?.name === 'issues' ? 'implement' : null;
+  const own = Array.isArray(summary.jobs) && summary.jobs.length ? summary.jobs : summary.jobId ? [summary] : [];
+  const follow = Array.isArray(summary.followOnJobs) ? summary.followOnJobs : [];
+  return [
+    ...own.map((j) => [j, j?.kind === 'review' || j?.kind === 'revision' || j?.kind === 'implement' ? j.kind : ownKind]),
+    ...follow.map((j) => [j, j?.kind]),
+  ].filter(([j]) => j?.prNumber === summary.prNumber);
 }
 
 /**

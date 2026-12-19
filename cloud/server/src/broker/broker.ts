@@ -547,6 +547,7 @@ export function finishDetail(job: Pick<Job, 'repository' | 'benchmarkHiddenTests
       out.prUrl = d.prUrl;
       out.prNumber = Number(m[2]);
       if (typeof d.prHeadSha === 'string' && /^[0-9a-f]{40}$/.test(d.prHeadSha)) out.prHeadSha = d.prHeadSha;
+      if (typeof d.prReviewedHeadSha === 'string' && /^[0-9a-f]{40}$/.test(d.prReviewedHeadSha)) out.prReviewedHeadSha = d.prReviewedHeadSha;
     }
   }
   if (Array.isArray(d.logs)) {
