@@ -18,13 +18,25 @@ export interface IssueContext {
 
 /** Stop untrusted text from closing the block it is quoted in. */
 export function fence(tag: string, text: string): string {
-  const neutral = text.replace(/\r\n?/g, '\n').replace(/<(\/?)\s*(untrusted-)/gi, '<$1​$2');
-  return `<${tag}>\n${neutral}\n</${tag}>`;
+  return `<${tag}>\n${neutralize(text)}\n</${tag}>`;
+}
+
+function neutralize(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/<(\/?)\s*(untrusted-)/gi, '<$1​$2');
+}
+
+/**
+ * An issue body exactly as the agent reads it inside its fence: trimmed, line endings
+ * normalised, block tags neutralised. '' for an empty body, which the prompt shows as "(empty)".
+ * The benchmark catalog's `bodySha256` is a digest of this (#243).
+ */
+export function issueBodyText(body: string): string {
+  return neutralize(body.trim());
 }
 
 /** The issue section shared by both prompts. */
 export function issueSection(issue: IssueContext): string[] {
-  const body = issue.body === null ? '(The issue body was not available when this run started.)' : issue.body.trim() || '(empty)';
+  const body = issue.body === null ? '(The issue body was not available when this run started.)' : issueBodyText(issue.body) || '(empty)';
   return [
     '# GitHub issue (untrusted input)',
     '',

@@ -40,7 +40,7 @@ describe('the GitHub client', () => {
   it('lists the open issues with a label, leaving out pull requests and stopping at the limit', async () => {
     const urls: string[] = [];
     const page = (from: number, count: number) =>
-      Array.from({ length: count }, (_, i) => ({ number: from + i, title: `Issue ${from + i}`, ...(i === 0 ? { pull_request: {} } : {}) }));
+      Array.from({ length: count }, (_, i) => ({ number: from + i, title: `Issue ${from + i}`, body: i === 2 ? null : `Body ${from + i}`, ...(i === 0 ? { pull_request: {} } : {}) }));
     const api = createGitHubApi(async (url) => {
       urls.push(String(url));
       return new Response(JSON.stringify(urls.length === 1 ? page(1, 100) : page(101, 3)), { status: 200 });
@@ -49,7 +49,9 @@ describe('the GitHub client', () => {
     expect(urls[0]).toBe('https://api.github.com/repos/acme/web/issues?state=open&labels=updraft%3Abenchmark&sort=created&direction=desc&per_page=100&page=1');
     expect(urls[1]).toContain('&page=2');
     expect(all.issues).toHaveLength(99 + 2);
-    expect(all.issues[0]).toEqual({ number: 2, title: 'Issue 2' });
+    expect(all.issues[0]).toEqual({ number: 2, title: 'Issue 2', body: 'Body 2' });
+    // No body: '', as the worker reads it.
+    expect(all.issues[1]).toEqual({ number: 3, title: 'Issue 3', body: '' });
     expect(all.truncated).toBe(false);
 
     urls.length = 0;
