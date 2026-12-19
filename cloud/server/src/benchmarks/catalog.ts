@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { parse } from 'yaml';
+import { issueBodyText } from '../../../../src/agents/prompt.js';
 import { allowedActorsFor, configSchema, workflowId, type UpdraftConfig } from '../../../../src/config/schema.js';
 import type { Store } from '../store/store.js';
 import { BENCHMARK_LABEL, builderPools } from './config.js';
@@ -36,7 +38,11 @@ export interface BenchmarkCatalog {
   /** The active published config version: what a new benchmark should pin. */
   configVersion: number;
   workflows: CatalogWorkflow[];
-  issues: { number: number; title: string }[];
+  /**
+   * `bodySha256`: lowercase hex SHA-256 of the issue body as the implementing agent is given it
+   * (issueBodyText: trimmed, line endings normalised); an empty body is the digest of "".
+   */
+  issues: { number: number; title: string; bodySha256: string }[];
   issuesTruncated: boolean;
   hiddenRefs: { ref: string; sha: string }[];
   hiddenRefsTruncated: boolean;
@@ -50,7 +56,7 @@ export interface BenchmarkCatalogDeps {
   /** GitHub, read with a token scoped to the benchmark repository. */
   github: {
     repositoryIsPrivate(repository: string): Promise<boolean>;
-    openIssuesWithLabel(repository: string, label: string, limit: number): Promise<{ issues: { number: number; title: string }[]; truncated: boolean }>;
+    openIssuesWithLabel(repository: string, label: string, limit: number): Promise<{ issues: { number: number; title: string; body: string }[]; truncated: boolean }>;
     matchingRefs(repository: string, prefix: string, limit: number): Promise<{ refs: { ref: string; sha: string }[]; truncated: boolean }>;
   };
 }
@@ -85,12 +91,17 @@ export function createBenchmarkCatalog(deps: BenchmarkCatalogDeps) {
       private: isPrivate,
       configVersion: version,
       workflows: benchmarkWorkflows(config, repository),
-      issues: issues.issues,
+      issues: issues.issues.map(({ number, title, body }) => ({ number, title, bodySha256: bodySha256(body) })),
       issuesTruncated: issues.truncated,
       hiddenRefs: refs.refs,
       hiddenRefsTruncated: refs.truncated,
     };
   };
+}
+
+/** The digest a benchmark tool compares to tell whether a case's task text changed (#243). */
+export function bodySha256(body: string): string {
+  return createHash('sha256').update(issueBodyText(body)).digest('hex');
 }
 
 function describe(config: UpdraftConfig, name: string): CatalogAgent | null {

@@ -61,7 +61,12 @@ A tool that builds benchmarks can first ask what there is to build from:
   - `builders`: agents that can be an arm, with adapter, model and effort;
   - `judges`: agents that can review it, none when the action has no `reviewPrompt`;
   - `actors`: logins allowed to dispatch it;
-- the open `updraft:benchmark` issues, up to 300;
+- the open `updraft:benchmark` issues, up to 300, each with `number`, `title` and `bodySha256`:
+  the lowercase hex SHA-256 of the issue body (UTF-8) as the implementing agent is given it,
+  that is trimmed, with `\r\n` and `\r` as `\n` and `<untrusted-` tags neutralised as the prompt
+  quotes it. An empty body is the digest of `""` (the prompt shows it as `(empty)`). It changes when
+  the body is edited in a way the agent would see, so a tool can tell whether a case's task text
+  changed since it was captured. The body itself is not returned;
 - the `refs/updraft/hidden/*` refs, each with its commit to pin `hiddenTests.sha` to, up to 500.
 
 `issuesTruncated` and `hiddenRefsTruncated` say whether either list was cut short. Reading it
