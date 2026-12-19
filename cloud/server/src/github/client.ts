@@ -129,7 +129,7 @@ export interface GitHubApi {
    * Open issues (not pull requests) carrying `label`, newest first, at most `limit`
    * (GET /repos/{owner}/{repo}/issues?labels=&state=open). `truncated`: more were open.
    */
-  openIssuesWithLabel?(installationToken: string, repository: string, label: string, limit: number): Promise<{ issues: { number: number; title: string }[]; truncated: boolean }>;
+  openIssuesWithLabel?(installationToken: string, repository: string, label: string, limit: number): Promise<{ issues: { number: number; title: string; body: string }[]; truncated: boolean }>;
   /**
    * The refs under `prefix` (e.g. `updraft/hidden/`) with the commit each points at, at most `limit`
    * (GET /repos/{owner}/{repo}/git/matching-refs/{prefix}). `truncated`: there were more.
@@ -299,14 +299,15 @@ export function createGitHubApi(fetchImpl: typeof fetch = (...a) => fetch(...a))
     async openIssuesWithLabel(token, repository, label, limit) {
       const [owner = '', repo = ''] = repository.split('/');
       const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues?state=open&labels=${encodeURIComponent(label)}&sort=created&direction=desc&per_page=100`;
-      const issues: { number: number; title: string }[] = [];
+      const issues: { number: number; title: string; body: string }[] = [];
       for (let page = 1; page <= MAX_PAGES; page++) {
         const batch = await json<Json[]>(await call(`${base}&page=${page}`, token), 'GET /repos/issues');
         for (const item of batch) {
           // The issues listing includes pull requests; a benchmark case is an issue.
           if (item.pull_request || typeof item.number !== 'number') continue;
           if (issues.length === limit) return { issues, truncated: true };
-          issues.push({ number: item.number, title: typeof item.title === 'string' ? item.title : '' });
+          // A missing body is '', as the worker reads it (src/github/client.ts).
+          issues.push({ number: item.number, title: typeof item.title === 'string' ? item.title : '', body: typeof item.body === 'string' ? item.body : '' });
         }
         if (batch.length < 100) return { issues, truncated: false };
       }
