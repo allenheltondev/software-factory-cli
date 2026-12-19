@@ -19,7 +19,7 @@ import { mergeState } from '../db/merge.js';
 import { getLoopPr, HEAD_LAG_LIMIT_MS } from '../db/pr-reviews.js';
 import { countRevisions } from '../db/revisions.js';
 import { claimNextJob, getJob } from '../db/queue.js';
-import type { GitHubIssue, GitHubPullRequest } from '../github/api.js';
+import { GitHubError, type GitHubIssue, type GitHubPullRequest } from '../github/api.js';
 import { createUserCredentials } from '../github/credentials.js';
 import { eventJobId } from '../poller/webhook.js';
 import { createLogger } from '../util/log.js';
@@ -1057,6 +1057,35 @@ describe('updraft run-event: review findings', { timeout: 180_000 }, () => {
     const done = await retry.run({ eventName: 'pull_request_review' });
     expect(done.summary).toMatchObject({ outcome: 'succeeded', dispatched: true, agent: 'claude', exitCode: 0, loop: { rounds: 1 } });
     expect(w.gh.writes.length).toBeGreaterThan(writes);
+  });
+
+  it("reports a revision's confirmed push as its pushedSha when its reply after the push fails (#244)", async () => {
+    const w = world();
+    const open = w.gh.createPullRequest.bind(w.gh);
+    w.gh.createPullRequest = async (...args) => {
+      const pr = await open(...args);
+      w.gh.humanReview('allen', 'CHANGES_REQUESTED', 'Please add a second line.');
+      return pr;
+    };
+    // Every comment on the pull request once the revision's commit is on its branch is refused.
+    const pushed = () => w.f.git(w.f.root, '--git-dir', w.f.remoteDir, 'rev-list', '--count', `main..${remoteHead(w.f, BRANCH)}`) === '2';
+    const refused = () => new GitHubError('Validation Failed', 422);
+    const create = w.gh.createIssueComment.bind(w.gh);
+    w.gh.createIssueComment = async (repo, issue, body) => {
+      if (issue === PR && pushed()) throw refused();
+      return create(repo, issue, body);
+    };
+    const update = w.gh.updateIssueComment.bind(w.gh);
+    w.gh.updateIssueComment = async (repo, id, body) => {
+      if (pushed()) throw refused();
+      return update(repo, id, body);
+    };
+    const r = await vm(w, 'vm one', { repo: { revise: true } }).run();
+    expect(r.summary.followOnJobs).toMatchObject([{ kind: 'revision', publication: 'failed', prNumber: PR }]);
+    expect(pushed()).toBe(true);
+    expect(r.summary.followOnJobs![0]!.pushedSha).toBe(remoteHead(w.f, BRANCH));
+    // The implement job's own push is the head before it.
+    expect(r.summary.pushedSha).toBe(w.f.git(w.f.root, '--git-dir', w.f.remoteDir, 'rev-parse', `${BRANCH}^`));
   });
 
   it('finding 2: the run that opened the pull request looks at it once more before it ends, and handles a review submitted meanwhile', async () => {

@@ -247,6 +247,7 @@ describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
     // The branch on the remote is the commit the run ended on, one commit on top of main.
     const head = remoteHead(w.f, BRANCH);
     expect(head).toBe(s.headSha);
+    expect(s.pushedSha).toBe(head);
     expect(s.baseSha).toBe(remoteHead(w.f, 'main'));
     // The assignment comment, then the pull request and the comment that links it.
     expect(w.gh.writes).toEqual([`comment #${ISSUE}`, `open draft PR ${BRANCH} -> main`, `comment #${ISSUE}`]);
@@ -295,9 +296,25 @@ describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
     expect(w.tokenReads).toBe(0);
   });
 
+  it('reports the head its push put on the pull request when the publication then fails (#244)', async () => {
+    const w = world();
+    // The pull request is opened; the issue comment after it is refused.
+    const open = w.gh.createPullRequest.bind(w.gh);
+    w.gh.createPullRequest = async (...args) => {
+      const pr = await open(...args);
+      w.gh.failAlways.createIssueComment = new GitHubError('Validation Failed', 422);
+      return pr;
+    };
+    const { code, summary } = await vm(w, 'vm').run();
+    expect(code).toBe(1);
+    expect(summary).toMatchObject({ outcome: 'publish-failed', publication: 'failed', prNumber: 100 });
+    expect(summary.pushedSha).toBe(remoteHead(w.f, BRANCH));
+  });
+
   it('exits non-zero with the worker\'s reason when the agent fails, and comments on the issue', async () => {
     const w = world();
     const r = await vm(w, 'vm', { agentMode: 'fail' }).run();
+    expect(r.summary).not.toHaveProperty('pushedSha');
     expect(r.code).toBe(1);
     expect(r.summary).toMatchObject({ dispatched: true, outcome: 'failed', status: 'failed', runOutcome: 'failed', publication: null, prUrl: null, exitCode: 1 });
     expect(r.summary.error).toMatch(/exit(ed)? (with )?(code )?3/);

@@ -144,6 +144,12 @@ export interface RunEventJobSummary {
   issueFingerprint?: string;
   baseSha: string | null;
   headSha: string | null;
+  /**
+   * The commit this job's push put on the remote, once that push was confirmed (its record's
+   * `pushed_at`), whatever became of the rest of its publication (a PR, a comment). Absent when it
+   * pushed nothing; reviewer runs push nothing.
+   */
+  pushedSha?: string;
   commitCount: number | null;
   verification: { passed: boolean; commands: Array<{ command: string; status: string }> } | null;
   /** The publication's state (published, skipped, failed, publishing); null when nothing was published or publish is off. */
@@ -456,7 +462,7 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
   const loopPr = revision?.pullRequest ?? review?.pullRequest;
   if (loopPr) {
     const table = revision ? 'revisions' : 'pr_reviews';
-    const step = run ? (db.prepare(`SELECT state, error, head_sha FROM ${table} WHERE run_id = ?`).get(run.id) as { state: string; error: string | null; head_sha: string | null } | undefined) : undefined;
+    const step = run ? (db.prepare(`SELECT state, error, head_sha${revision ? ', pushed_at' : ''} FROM ${table} WHERE run_id = ?`).get(run.id) as { state: string; error: string | null; head_sha: string | null; pushed_at?: string | null } | undefined) : undefined;
     const failed = job.status === 'succeeded' && step?.state === 'failed';
     return {
       jobId,
@@ -471,6 +477,7 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
       branch: run?.summary?.branch ?? null,
       baseSha: run?.summary?.baseSha ?? null,
       headSha: step?.head_sha ?? run?.summary?.headSha ?? null,
+      ...(step?.pushed_at && step.head_sha ? { pushedSha: step.head_sha } : {}),
       commitCount: run?.summary?.commitCount ?? null,
       verification: summarizeVerification(run?.summary?.verification),
       publication: step?.state ?? null,
@@ -502,6 +509,7 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
     baseSha: run?.summary?.baseSha ?? null,
     ...(run?.summary?.issueFingerprint ? { issueFingerprint: run.summary.issueFingerprint } : {}),
     headSha: run?.summary?.headSha ?? pub?.headSha ?? null,
+    ...(pub?.pushedAt && pub.headSha ? { pushedSha: pub.headSha } : {}),
     commitCount: run?.summary?.commitCount ?? null,
     verification: summarizeVerification(run?.summary?.verification),
     publication: pub?.state ?? null,

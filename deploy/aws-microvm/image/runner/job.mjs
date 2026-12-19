@@ -868,8 +868,10 @@ export function finishDetail(result) {
 /**
  * The head commit of the job's pull request as the job's last step on it left it (the Job Finished
  * event's `pr.headSha`): a review's the head it reviewed (its recorded verdict is for that commit),
- * an implement's or revision's the head it pushed (published). Undefined when no step of the job's
- * pull request did either: a head the job did not push or review is never reported.
+ * an implement's or revision's the head its confirmed push put there (run-event's `pushedSha`, kept
+ * when a comment after the push failed; a run-event from before it: a published step's head).
+ * Undefined when no step of the job's pull request did either: a head the job did not push or
+ * review is never reported.
  */
 export function prHeadOf(summary) {
   if (!summary || typeof summary !== 'object' || !Number.isSafeInteger(summary.prNumber)) return undefined;
@@ -881,11 +883,27 @@ export function prHeadOf(summary) {
     ...own.map((j) => [j, j?.kind === 'review' || j?.kind === 'revision' || j?.kind === 'implement' ? j.kind : ownKind]),
     ...follow.map((j) => [j, j?.kind]),
   ]) {
-    if (j?.prNumber !== summary.prNumber || !/^[0-9a-f]{40}$/.test(j.headSha ?? '')) continue;
+    if (j?.prNumber !== summary.prNumber) continue;
     // A review's record exists only with its verdict, whatever became of posting it.
-    if (kind === 'review' ? typeof j.publication === 'string' : (kind === 'implement' || kind === 'revision') && j.publication === 'published') head = j.headSha;
+    const sha = kind === 'review' ? (typeof j.publication === 'string' ? j.headSha : undefined)
+      : kind === 'implement' || kind === 'revision' ? (j.pushedSha ?? (j.publication === 'published' ? j.headSha : undefined))
+        : undefined;
+    if (/^[0-9a-f]{40}$/.test(sha ?? '')) head = sha;
   }
   return head;
+}
+
+/**
+ * run-event's `loop.finalReview`, only when it is of the pull request and head the event reports
+ * (`pr`, `pr.headSha`): `loop` is the event's first pull request in scope and its counts are of that
+ * one's newest head, which need not be the job's.
+ */
+function finalReviewOf(summary) {
+  const loop = summary?.loop;
+  if (!loop?.finalReview) return undefined;
+  if (Number.isSafeInteger(summary.prNumber) && loop.pullRequest !== summary.prNumber) return undefined;
+  const head = prHeadOf(summary);
+  return head && loop.headSha !== head ? undefined : loop.finalReview;
 }
 
 /**
@@ -896,7 +914,7 @@ export function prHeadOf(summary) {
  */
 export function qualityOf(result) {
   const quality = {};
-  const review = result.summary?.loop?.finalReview;
+  const review = finalReviewOf(result.summary);
   if (result.benchmark && /^[a-f0-9]{40}$/.test(result.summary?.baseSha)) quality.startingSha = result.summary.baseSha;
   if (result.benchmark && result.caseFingerprint) {
     quality.caseFingerprint = result.caseFingerprint;

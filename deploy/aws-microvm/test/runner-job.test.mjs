@@ -997,6 +997,33 @@ describe('finishDetail (#71)', () => {
       expect(finishDetail({ summary: { ...implement, followOnJobs: [{ ...review(sha('d')), publication: null }, { ...review(sha('e')), prNumber: 8 }] }, logs: [] }).prHeadSha).toBe(sha('a'));
     });
 
+    it("is a confirmed push's head even when the rest of its publication failed (run-event's pushedSha)", async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      // A revision pushed, then its reply on the pull request failed: the revision is "failed".
+      const revision = { event: { name: 'pull_request_review' }, jobId: 'job_1', kind: 'revision', ...pr, headSha: sha('b'), pushedSha: sha('b'), publication: 'failed' };
+      expect(finishDetail({ summary: revision, logs: [] }).prHeadSha).toBe(sha('b'));
+      // implement → review → that revision: the pushed revision's head, not the reviewed one before it.
+      const implement = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), pushedSha: sha('a'), publication: 'published' };
+      const followOnJobs = [{ kind: 'review', ...pr, headSha: sha('a'), publication: 'published' }, { ...revision, event: undefined, jobId: undefined }];
+      expect(finishDetail({ summary: { ...implement, followOnJobs }, logs: [] }).prHeadSha).toBe(sha('b'));
+      // An implement push whose issue comment failed after its PR was recorded.
+      expect(finishDetail({ summary: { ...implement, publication: 'failed' }, logs: [] }).prHeadSha).toBe(sha('a'));
+      // Nothing pushed: no head, whatever the run ended on.
+      expect(finishDetail({ summary: { ...revision, pushedSha: undefined }, logs: [] })).not.toHaveProperty('prHeadSha');
+    });
+
+    it("keeps the final review's counts only when they are of the pull request and head it reports", async () => {
+      const { finishDetail } = await import('../image/runner/job.mjs');
+      const finalReview = { acceptance: { total: 1, met: 1 }, findings: { blocker: 0, suggestion: 1 }, rubric: { implementation: 4, tests: 4, security: 4, conventions: 4 } };
+      const implement = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), publication: 'published', followOnJobs: [{ kind: 'review', ...pr, headSha: sha('a'), publication: 'published' }] };
+      const loop = { pullRequest: 7, headSha: sha('a'), rounds: 0, reviews: 1, finalReview };
+      expect(finishDetail({ summary: { ...implement, loop }, logs: [] }).quality).toEqual({ acceptance: finalReview.acceptance, findings: finalReview.findings });
+      // The event's loop is another pull request's, or of a head this job did not leave.
+      expect(finishDetail({ summary: { ...implement, loop: { ...loop, pullRequest: 8 } }, logs: [] })).not.toHaveProperty('quality');
+      expect(finishDetail({ summary: { ...implement, loop: { ...loop, headSha: sha('f') } }, logs: [] })).not.toHaveProperty('quality');
+      expect(finishDetail({ summary: { ...implement, loop: { ...loop, headSha: sha('f') } }, logs: [] }).prHeadSha).toBe(sha('a'));
+    });
+
     it('is absent without a pull request or a well-formed head', async () => {
       const { finishDetail } = await import('../image/runner/job.mjs');
       const summary = { event: { name: 'issues' }, jobId: 'job_1', ...pr, headSha: sha('a'), publication: 'published' };
