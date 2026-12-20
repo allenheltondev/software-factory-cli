@@ -47,8 +47,8 @@ describe('assistant keys', () => {
   });
 
   it('expands all:write to write only where an area has it', () => {
-    expect(expandScopes(['all:write'])).toEqual(['jobs:write', 'config:read', 'insights:read']);
-    expect(expandScopes(['config:read', 'nonsense', 'config:write'])).toEqual(['config:read']);
+    expect(expandScopes(['all:write'])).toEqual(['jobs:write', 'config:write', 'insights:read']);
+    expect(expandScopes(['insights:read', 'nonsense', 'insights:write'])).toEqual(['insights:read']);
   });
 });
 
@@ -76,7 +76,7 @@ describe('assistant key service', () => {
     const { svc } = service();
     await expect(svc.create(person, { label: '', scopes: ['jobs:read'] })).rejects.toMatchObject({ code: 'invalid_mcp_key' });
     await expect(svc.create(person, { label: 'x', scopes: [] })).rejects.toMatchObject({ code: 'invalid_mcp_key' });
-    await expect(svc.create(person, { label: 'x', scopes: ['config:write'] })).rejects.toMatchObject({ code: 'invalid_mcp_key' });
+    await expect(svc.create(person, { label: 'x', scopes: ['insights:write'] })).rejects.toMatchObject({ code: 'invalid_mcp_key' });
     await expect(svc.create(person, { label: 'x', scopes: ['jobs:read'], days: 367 })).rejects.toMatchObject({ code: 'invalid_mcp_key' });
   });
 
@@ -188,7 +188,8 @@ describe('the MCP endpoint', () => {
     expect(reader).toEqual(expect.arrayContaining(['whoami', 'list_installations', 'whats_running', 'get_job', 'list_workflows']));
     expect(reader).not.toEqual(expect.arrayContaining(['start_issue']));
     expect(reader.filter((n) => ['start_issue', 'retry_job', 'stop_job', 'resume_job', 'resume_workflow', 'cancel_queued_job', 'get_config', 'get_insights'].includes(n))).toEqual([]);
-    expect(await names(['config:read'])).toEqual(['whoami', 'list_installations', 'get_config', 'list_config_versions', 'get_config_version', 'get_readiness']);
+    expect(await names(['config:read'])).toEqual(['whoami', 'list_installations', 'get_config', 'list_config_versions', 'get_config_version', 'get_readiness',
+      'get_teams', 'preview_config', 'get_agent_keys', 'get_telemetry', 'get_package_registries', 'get_subscription']);
     const writer = await names(['all:write']);
     expect(writer).toEqual(expect.arrayContaining(['start_issue', 'retry_job', 'stop_job', 'cancel_queued_job', 'get_config', 'get_insights']));
   });
@@ -196,7 +197,7 @@ describe('the MCP endpoint', () => {
   it('runs tools as the key\'s person, never with their admin groups, and starts an issue as an assistant', async () => {
     const { app, keys, seen } = setup();
     const client = await connect(app, await keyFor(keys, ['all:write']));
-    expect(JSON.parse(textOf(await client.callTool({ name: 'whoami', arguments: {} })))).toMatchObject({ label: 'laptop', scopes: ['jobs:write', 'config:read', 'insights:read'], user: { email: 'pat@example.com' } });
+    expect(JSON.parse(textOf(await client.callTool({ name: 'whoami', arguments: {} })))).toMatchObject({ label: 'laptop', scopes: ['jobs:write', 'config:write', 'insights:read'], user: { email: 'pat@example.com' } });
 
     const running = await client.callTool({ name: 'whats_running', arguments: {} });
     expect(running.structuredContent).toEqual({ installations: [{ installationId: 7,

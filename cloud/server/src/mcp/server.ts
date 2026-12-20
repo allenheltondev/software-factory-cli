@@ -3,6 +3,7 @@ import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/
 import type { z } from 'zod';
 import { ToolError, type Backend } from './backend.js';
 import { allows, type Area, type Grant } from './grant.js';
+import { registerConfigTools } from './config-tools.js';
 import { registerTools } from './tools.js';
 
 /**
@@ -25,7 +26,10 @@ export const INSTRUCTIONS =
   'with write access they start work on an issue (the Updraft App applies its trigger label for this person and says so on the issue), ' +
   'retry, stop or resume a job, cancel a queued one and resume a paused workflow. Starting, retrying and resuming run agents that ' +
   'spend the installation\'s quota and agent keys: say what will run and get the person\'s confirmation first. ' +
-  'Config tools read the published configuration, its history and repository readiness; insight tools read outcomes over time. ' +
+  'Config tools read the configuration (get_teams first: agents, teams of agents, workflows and repositories), its history and repository readiness; ' +
+  'with write access they add or change agents, teams, workflows, repositories and who may start work. A configuration change previews unless ' +
+  'confirm is true: show the person the changes and any problems, and publish only once they agree, passing the preview\'s base_version. ' +
+  'Insight tools read outcomes over time. ' +
   'Every change goes through the same API the Updraft console uses, as this key\'s person. whoami says who this key is and what it may do.';
 
 /** Reads nothing but Updraft's own records. The only tools a `<area>:read` key gets. */
@@ -110,5 +114,6 @@ export function buildServer(ctx: ToolContext): { server: McpServer; tools: strin
     run: () => whoamiBody(ctx.grant),
   });
   registerTools(registrar, ctx);
+  registerConfigTools(registrar, ctx);
   return { server, tools: registrar.registered };
 }

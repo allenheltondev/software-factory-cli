@@ -10,8 +10,8 @@
 export const AREAS = ['jobs', 'config', 'insights'] as const;
 export type Area = (typeof AREAS)[number];
 
-/** The levels each area offers. Only `jobs` changes anything. */
-const LEVELS: Record<Area, readonly ('read' | 'write')[]> = { jobs: ['read', 'write'], config: ['read'], insights: ['read'] };
+/** The levels each area offers. */
+const LEVELS: Record<Area, readonly ('read' | 'write')[]> = { jobs: ['read', 'write'], config: ['read', 'write'], insights: ['read'] };
 
 export const AREA_SCOPES = AREAS.flatMap((area) => LEVELS[area].map((level) => `${area}:${level}`));
 export const MCP_SCOPES = [...AREA_SCOPES, 'all:read', 'all:write'] as const;

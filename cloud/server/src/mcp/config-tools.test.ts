@@ -1,0 +1,184 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import { describe, expect, it, vi } from 'vitest';
+import { createApp } from '../app.js';
+import type { Caller } from '../caller.js';
+import { FlowError, type GitHubFlows } from '../flows/github.js';
+import type { ConfigService } from '../tenants/config-service.js';
+import { defaultConsoleConfig, parseConsoleConfig, type ConsoleConfig } from '../tenants/console.js';
+import { DEFAULT_PROMPTS } from '../tenants/default-prompts.js';
+import { describeChanges, removeAgent, setAllowedActors, setRepository, setTeam } from './config-edits.js';
+import { createMemoryMcpKeyStore, mintMcpKey, MAX_MCP_KEYS } from './keys.js';
+
+const NOW = Date.parse('2026-12-20T12:00:00Z');
+const base = (): ConsoleConfig => {
+  const c = defaultConsoleConfig({ offered: ['claude', 'codex'], login: 'pat' });
+  c.repositories['acme/app'] = { enabled: true, workflows: ['implement'], publish: 'draft-pr', commentOnFailure: true, verify: [] };
+  return c;
+};
+
+describe('config edits', () => {
+  it('removes an agent from the roster and every team', () => {
+    const c = base();
+    const [first] = Object.keys(c.agents);
+    const next = removeAgent(c, first!);
+    expect(next.agents[first!]).toBeUndefined();
+    expect(Object.values(next.pools).every((p) => !p.agents.includes(first!))).toBe(true);
+    expect(c.agents[first!]).toBeDefined();
+  });
+
+  it('refuses a team of agents that do not exist', () => {
+    expect(() => setTeam(base(), 'fast', { agents: ['nobody'] })).toThrow(/No agent named nobody/);
+  });
+
+  it('adds a repository with every workflow, and finds one without regard to case', () => {
+    const c = base();
+    c.workflows.fix = { ...c.workflows.implement!, label: 'fix' };
+    expect(setRepository(c, 'acme/other', {}).repositories['acme/other']).toMatchObject({ enabled: true, workflows: ['implement', 'fix'], publish: 'draft-pr' });
+    const paused = setRepository(c, 'ACME/App', { enabled: false });
+    expect(Object.keys(paused.repositories)).toEqual(['acme/app']);
+    expect(paused.repositories['acme/app']!.enabled).toBe(false);
+  });
+
+  it('adds and removes allowed actors without regard to case or @', () => {
+    expect(setAllowedActors(base(), { add: ['@Sam', 'PAT'], remove: ['pat'] }).allowedActors).toEqual(['Sam']);
+  });
+
+  it('describes a change as paths, before and after', () => {
+    const c = base();
+    expect(describeChanges(c, setTeam(c, 'fast', { agents: [Object.keys(c.agents)[0]!] }))).toEqual([`pools.fast: added {"agents":["${Object.keys(c.agents)[0]}"]}`]);
+  });
+});
+
+/** The app with the config service stood in for: validation is the real settings parser. */
+function setup(opts: { source?: 'console' | 'tenant'; active?: number } = {}) {
+  let config = base();
+  let active = opts.active ?? 3;
+  const published: { caller: Caller; input: { config: unknown; baseVersion?: number | null; confirmAutoMerge?: boolean } }[] = [];
+  const hasAutoMerge = (c: ConsoleConfig) => Object.entries(c.repositories).filter(([, r]) => r.autoMerge).map(([n]) => n);
+  const svc = {
+    load: vi.fn(async () => ({ activeVersion: active, source: opts.source ?? 'console', config: structuredClone(config), notices: [], agentKeys: { ANTHROPIC_API_KEY: true }, defaults: { prompts: DEFAULT_PROMPTS } })),
+    preview: vi.fn(async (_c: Caller, _id: number, raw: unknown) => {
+      const parsed = parseConsoleConfig(raw);
+      if (!parsed.ok) return { ok: false, errors: parsed.errors, warnings: [] };
+      const on = hasAutoMerge(parsed.config).filter((n) => !hasAutoMerge(config).includes(n));
+      return { ok: true, yaml: 'version: 1', warnings: [], autoMergeTurnedOn: on };
+    }),
+    publish: vi.fn(async (caller: Caller, _id: number, input: { config: unknown; baseVersion?: number | null; confirmAutoMerge?: boolean }) => {
+      if (input.baseVersion !== active) throw new FlowError('config_changed', 409, 'Version 4 was published since you started editing');
+      const parsed = parseConsoleConfig(input.config);
+      if (!parsed.ok) return { ok: false, errors: parsed.errors, warnings: [] };
+      if (hasAutoMerge(parsed.config).some((n) => !hasAutoMerge(config).includes(n)) && !input.confirmAutoMerge) {
+        throw new FlowError('auto_merge_unconfirmed', 409, 'Confirm turning on auto-merge for acme/app');
+      }
+      published.push({ caller, input });
+      config = parsed.config;
+      active += 1;
+      return { ok: true, version: active, yaml: '', warnings: [] };
+    }),
+    versions: vi.fn(async () => ({ activeVersion: active, versions: [] })),
+  } as unknown as ConfigService;
+  const github = { status: async () => ({ configured: true, linked: null, tenants: [{ installationId: 7, accountLogin: 'acme', accountType: 'Organization', status: 'active', role: 'owner' }] }) } as unknown as GitHubFlows;
+  const keys = createMemoryMcpKeyStore();
+  const app = createApp({ resolveCaller: () => null, github, config: svc, mcp: { keys, allowedOrigins: [], directory: { mayUse: async () => true }, now: () => NOW, log: () => undefined } });
+  const keyFor = async (scopes: string[]) => {
+    const m = mintMcpKey();
+    await keys.put({ keyId: m.keyId, label: 'laptop', scopes, prefix: m.prefix, hash: m.hash, userSub: 'user-1', username: 'pat',
+      createdAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 86_400_000).toISOString() }, MAX_MCP_KEYS);
+    return m.plaintext;
+  };
+  const connect = async (scopes: string[]) => {
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL('http://updraft.test/api/mcp'), {
+      requestInit: { headers: { authorization: `Bearer ${await keyFor(scopes)}` } },
+      fetch: async (input, init) => app.fetch(new Request(input as string | URL, init)),
+    }));
+    return client;
+  };
+  return { svc, published, connect, current: () => config };
+}
+
+const text = (r: unknown) => ((r as CallToolResult).content[0] as { text: string }).text;
+const data = (r: unknown) => (r as CallToolResult).structuredContent as Record<string, unknown>;
+
+describe('config tools', () => {
+  it('offers the change tools to config:write only', async () => {
+    const { connect } = setup();
+    const reader = (await (await connect(['config:read'])).listTools()).tools.map((t) => t.name);
+    expect(reader).toContain('get_teams');
+    expect(reader.filter((n) => /^(set_|remove_|assign_|publish_|reactivate_|update_)/.test(n))).toEqual([]);
+    const writer = (await (await connect(['config:write'])).listTools()).tools.map((t) => t.name);
+    expect(writer).toEqual(expect.arrayContaining(['set_agent', 'remove_agent', 'set_team', 'remove_team', 'assign_team', 'set_workflow', 'remove_workflow',
+      'set_repository', 'remove_repository', 'set_allowed_actors', 'publish_config', 'reactivate_config_version', 'update_telemetry', 'set_package_registries', 'set_subscription_routing']));
+    expect(writer).not.toContain('start_issue');
+  });
+
+  it('shows agents, teams and where each team is used', async () => {
+    const client = await setup().connect(['config:read']);
+    const view = data(await client.callTool({ name: 'get_teams', arguments: {} }));
+    expect(view.activeVersion).toBe(3);
+    expect(view.teams).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'builders', usedBy: [{ workflow: 'implement', role: 'coding' }] }),
+      expect.objectContaining({ name: 'reviewers', usedBy: [{ workflow: 'implement', role: 'review' }] }),
+    ]));
+    expect((view.agents as { provider: string; keySet?: boolean }[]).find((a) => a.provider === 'claude')).toMatchObject({ keySet: true });
+  });
+
+  it('previews a change without publishing, then publishes it as the person once confirmed', async () => {
+    const { connect, published, current } = setup();
+    const client = await connect(['config:write']);
+    const agent = Object.keys(current().agents).find((a) => current().agents[a]!.adapter === 'claude')!;
+    const preview = data(await client.callTool({ name: 'set_team', arguments: { team: 'solo', agents: [agent] } }));
+    expect(preview).toMatchObject({ published: false, valid: true, baseVersion: 3, changes: [`pools.solo: added {"agents":["${agent}"]}`] });
+    expect(published).toEqual([]);
+
+    const assigned = await client.callTool({ name: 'assign_team', arguments: { team: 'solo', role: 'review', confirm: true, base_version: 3 } });
+    expect(assigned.isError).toBe(true);
+    expect(text(assigned)).toMatch(/no team solo/i);
+
+    const done = data(await client.callTool({ name: 'set_team', arguments: { team: 'solo', agents: [agent], confirm: true, base_version: 3 } }));
+    expect(done).toMatchObject({ published: true, version: 4 });
+    expect(published[0]!.caller).toMatchObject({ sub: 'user-1', via: 'assistant' });
+    expect(published[0]!.input.baseVersion).toBe(3);
+    expect(current().pools.solo).toEqual({ agents: [agent] });
+
+    // The preview's base is stale now: refused, nothing published.
+    const stale = await client.callTool({ name: 'assign_team', arguments: { team: 'solo', role: 'review', confirm: true, base_version: 3 } });
+    expect(stale.isError).toBe(true);
+    expect(text(stale)).toMatch(/Version 4 was published since the preview/);
+    expect(published).toHaveLength(1);
+  });
+
+  it("returns the validator's problems for a change that cannot be published", async () => {
+    const client = await setup().connect(['config:write']);
+    const out = data(await client.callTool({ name: 'set_workflow', arguments: { workflow: 'fix', label: 'fix', timeout_minutes: 1440, max_revisions: 20 } }));
+    expect(out.published).toBe(false);
+    if (out.valid === false) expect(out.problems).toEqual(expect.arrayContaining([expect.objectContaining({ path: expect.any(String) })]));
+    expect(out.changes).toEqual(expect.arrayContaining([expect.stringMatching(/^workflows\.fix: added/)]));
+  });
+
+  it('needs confirm_auto_merge to turn auto-merge on', async () => {
+    const { connect, published } = setup();
+    const client = await connect(['config:write']);
+    const args = { repository: 'acme/app', auto_merge: { method: 'squash' } };
+    const preview = data(await client.callTool({ name: 'set_repository', arguments: args }));
+    expect(preview).toMatchObject({ autoMergeTurnedOn: ['acme/app'], needs: 'confirm_auto_merge: true' });
+    const refused = await client.callTool({ name: 'set_repository', arguments: { ...args, confirm: true } });
+    expect(text(refused)).toBe('Confirm turning on auto-merge for acme/app');
+    expect(published).toEqual([]);
+    expect(data(await client.callTool({ name: 'set_repository', arguments: { ...args, confirm: true, confirm_auto_merge: true } }))).toMatchObject({ published: true });
+  });
+
+  it('refuses to remove a team a workflow uses, and to edit an operator-written config', async () => {
+    const client = await setup().connect(['config:write']);
+    expect(text(await client.callTool({ name: 'remove_team', arguments: { team: 'builders' } }))).toMatch(/used by implement \(coding\)/);
+    const tenant = await setup({ source: 'tenant' }).connect(['config:write']);
+    expect(text(await tenant.callTool({ name: 'set_allowed_actors', arguments: { add: ['sam'] } }))).toMatch(/config document/);
+  });
+
+  it('says when nothing would change', async () => {
+    const client = await setup().connect(['config:write']);
+    expect(data(await client.callTool({ name: 'set_allowed_actors', arguments: { add: ['pat'] } }))).toMatchObject({ changed: false });
+  });
+});

@@ -9,7 +9,8 @@ type Load = { state: 'loading' } | { state: 'ok'; view: McpKeysView } | { state:
 const SCOPE_HELP: Record<string, string> = {
   'jobs:read': "See what's running, jobs and their logs, workflows, the queue and webhook deliveries",
   'jobs:write': 'Also start work on an issue, retry, stop and resume jobs, cancel queued jobs and resume workflows',
-  'config:read': 'Read the published configuration, its history and repository readiness',
+  'config:read': 'Read agents, teams, workflows, repositories, the configuration history, readiness and installation settings',
+  'config:write': 'Also change agents, teams, workflows, repositories and who may start work (each previewed, then published once you agree), telemetry, package registries and subscription routing',
   'insights:read': 'Read outcomes over time',
   'all:read': 'Everything read-only',
   'all:write': 'Everything an assistant can do',

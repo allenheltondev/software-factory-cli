@@ -3,7 +3,8 @@
 Updraft Cloud is a [Model Context Protocol](https://modelcontextprotocol.io) server, so an AI
 assistant (Claude Code, Claude Desktop, any MCP client) can work with it in conversation: see
 what is running, find out why a job failed, read its logs, start work on an issue, stop, retry
-or resume jobs, and read the configuration and insights.
+or resume jobs, read insights, and read and change the configuration: agents, teams of agents,
+workflows, repositories and who may start work.
 
 - **Endpoint:** `POST https://updraft.readysetcloud.io/api/mcp` (on another deployment,
   `https://<its domain>/api/mcp`). It is under `/api/` because that is what CloudFront forwards
@@ -56,7 +57,8 @@ the environment each time it connects.
 Any client that speaks Streamable HTTP and can send a header works the same way. Then ask, for
 example: *"What's running?"*, *"Why did the last job on acme/app fail?"*, *"Show me the end of
 job_abc123's run.log"*, *"Start work on acme/app#42 with the ready label"*, *"Is acme/app ready
-to run jobs?"*.
+to run jobs?"*, *"Make a review team of just the Codex agent and use it on every workflow"*,
+*"Add acme/api with npm test as its verify command"*.
 
 ## Keys
 
@@ -90,13 +92,14 @@ server's logs use for the request and any tool failure.
 
 ## Scopes
 
-A key is granted per area: `jobs` (`:read` or `:write`), `config` (`:read`) and `insights`
+A key is granted per area: `jobs` and `config` (each `:read` or `:write`) and `insights`
 (`:read`); `all:read` / `all:write` grant every area at that level (write where an area has
 it). With `jobs:write` a key gets every job tool; with `<area>:read` only the tools annotated
 `readOnlyHint`, and that annotation is the single source of truth. A tool a key may not use is
 never registered: it is absent from `tools/list`, and calling it is an unknown-tool error.
 
-**`jobs:write` is the only scope that runs agents or touches GitHub.** An `all:read` key can see
+**`jobs:write` is the only scope that runs agents or touches GitHub; `config:write` the only one
+that changes the configuration or the installation's settings.** An `all:read` key can see
 everything and change nothing.
 
 ## Tools
@@ -121,9 +124,39 @@ the person belongs to one installation.
 | `stop_job` | `jobs:write` | Stop a running job and pause its workflow. |
 | `resume_job` / `resume_workflow` | `jobs:write` | Lift a stop's pause (owners only). Runs nothing by itself. |
 | `cancel_queued_job` | `jobs:write` | Take a job out of the admission queue (owners only). |
-| `get_config` / `list_config_versions` / `get_config_version` | `config:read` | The published configuration and its history. |
+| `get_teams` | `config:read` | Start here for configuration: every agent (provider, model, effort, on or off, key set, teams), every team and the workflows that code or review with it, every workflow and repository, and who may start work. |
+| `get_config` / `list_config_versions` / `get_config_version` | `config:read` | The editor's settings, and the published versions. |
+| `preview_config` | `config:read` | Validate a whole settings object and see its YAML or every problem. Publishes nothing. |
 | `get_readiness` | `config:read` | Per repository: what a job needs, verified, failing with the fix, or unverified. |
+| `get_agent_keys` / `get_telemetry` / `get_package_registries` / `get_subscription` | `config:read` | Which agent keys are set (never values), telemetry, registries, Claude or ChatGPT subscription routing. |
+| `set_agent` / `remove_agent` | `config:write` | Add an agent (provider, model, effort) or change or remove one (and from every team). |
+| `set_team` / `remove_team` | `config:write` | Create a team (a named list of agents taken in turn), or set, add or remove its agents; remove one no workflow uses. |
+| `assign_team` | `config:write` | Make a team the coding or review team of some workflows, or all. |
+| `set_workflow` / `remove_workflow` | `config:write` | A label that starts work: its teams, review (self-review, acceptance), revisions, time limit, prompts. |
+| `set_repository` / `remove_repository` | `config:write` | On or paused, labels, who may start work, branch, draft or ready pull requests, verify commands, auto-merge, CI, notifications, suggestions. |
+| `set_allowed_actors` | `config:write` | Who may start work, installation-wide. |
+| `publish_config` / `reactivate_config_version` | `config:write` | Publish a whole settings object, or a copy of an earlier version. |
+| `update_telemetry` / `set_package_registries` / `set_subscription_routing` | `config:write` | Telemetry on or off (and content capture), registry hosts (owners), subscription routing on or off. |
 | `get_insights` | `insights:read` | Outcomes over a window (`24h`, `7d`, `30d`, `90d`, `all`), as `updraft stats` gives them. |
+
+## Changing the configuration
+
+A configuration change is never published by surprise. Every change tool (`set_*`, `remove_*`,
+`assign_team`) loads the active settings through the console's own route, makes only the change
+asked for, and then:
+
+1. **without `confirm`**, previews it with the same validation a publish runs, and returns the
+   changes as `path: before → after` lines, any problems (each naming the setting), warnings,
+   repositories it would turn auto-merge on for, and the `base_version` it was made against;
+   nothing is published;
+2. **with `confirm: true`** and that `base_version`, publishes it as a new version, refused if
+   another version was published since, or if it turns auto-merge on without
+   `confirm_auto_merge: true`.
+
+The server's instructions tell the assistant to show the person the preview and publish only
+once they agree. The version history records the version as published by the person "(via AI
+assistant)". A configuration an operator wrote as a config document (tenant-admin) is not edited
+by these tools. Agent and telemetry keys are secrets, and are set only in the console.
 
 The server's instructions tell the assistant to confirm with the person before anything that
 runs agents. Results come back as `structuredContent` plus the same JSON as text. A route's
@@ -165,5 +198,5 @@ UPDRAFT_MCP_URL=https://updraft.readysetcloud.io/api/mcp UPDRAFT_MCP_KEY=updraft
 ```
 
 connects with the official client, calls `whoami` and `whats_running`, lists the tools and checks
-that a key without `jobs:write` is offered nothing that changes anything. Use a one-day `all:read`
+that a key with no write scope is offered nothing that changes anything. Use a one-day `all:read`
 key and revoke it after.

@@ -27,7 +27,7 @@ console.log(`whoami: ${text(who)}`);
 const { tools } = await client.listTools();
 console.log(`tools (${tools.length}): ${tools.map((t) => t.name).join(', ')}`);
 const writing = tools.filter((t) => t.annotations?.readOnlyHint !== true).map((t) => t.name);
-if (!scopes.includes('jobs:write') && writing.length > 0) throw new Error(`a key without jobs:write was offered: ${writing.join(', ')}`);
+if (!scopes.some((s) => s.endsWith(':write')) && writing.length > 0) throw new Error(`a read-only key was offered: ${writing.join(', ')}`);
 
 if (tools.some((t) => t.name === 'whats_running')) {
   const running = await client.callTool({ name: 'whats_running', arguments: {} });
