@@ -81,7 +81,9 @@ in with their Ready, Set, Cloud account. No key is copied anywhere.
    `WWW-Authenticate: Bearer resource_metadata="https://<domain>/.well-known/oauth-protected-resource/api/mcp"`.
    That document (RFC 9728) names the resource and this origin as its authorization server, whose
    metadata is at `/.well-known/oauth-authorization-server` (RFC 8414). CloudFront sends
-   `/.well-known/*` to the API.
+   `/.well-known/*` to the API. API Gateway renames a function's `WWW-Authenticate` header to
+   `x-amzn-Remapped-WWW-Authenticate`, so a CloudFront function on `/api/mcp`
+   (`McpAuthHeaderFunction`) puts it back.
 2. **Registration, either way.**
    - **Dynamic client registration** (RFC 7591): `POST /api/oauth/register`. Every client is
      public (`token_endpoint_auth_method: none`), whatever it asked for, and gets an
