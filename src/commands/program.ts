@@ -144,6 +144,8 @@ export function buildProgram(opts: ProgramOptions): Command {
     .option('--deadline-minutes <n>', 'stop everything, a running agent included, after this many minutes')
     .option('--worker-git-credentials', "fetch with the worker's GitHub credentials even into a clone run-event did not create")
     .option('--retry', "first requeue the event's failed, interrupted or canceled jobs in the state database, as 'updraft retry' does, so this run does them again")
+    .option('--on-behalf-of <login>', 'the trigger label was applied by a GitHub App (--applied-by) for this GitHub login, as the caller checked: that application counts as theirs')
+    .option('--applied-by <bot>', "with --on-behalf-of: the App's bot login (name[bot]) GitHub shows as the label's actor")
     .option('--shared-state <file>', 'a copy of the shared state database kept fresher than the one this run started from; read before the last look, never written')
     .addOption(new Option('--json', 'print one JSON summary object on stdout'))
     .action((o: RunEventOptions) => exec((ctx) => handlers.runEvent(ctx, o)));

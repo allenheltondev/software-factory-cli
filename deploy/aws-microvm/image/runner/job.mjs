@@ -69,6 +69,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *
  *   updraft run-event --event-file <path> [--event-name issues] [--delivery-id <id>] [--json]
  *                     [--deadline-minutes <n>] [--worker-git-credentials] [--retry]
+ *                     [--on-behalf-of <login> --applied-by <bot login>]
  *
  * It reads the normal config ($UPDRAFT_HOME/config.yaml), works on the state database at
  * $UPDRAFT_HOME/state.db (the shared snapshot the runner put there, or a new one), creates
@@ -78,6 +79,8 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * --worker-git-credentials is not needed here. --retry is given for a retry from the console:
  * the event's failed, interrupted or canceled jobs are requeued in the state database first,
  * as `updraft retry` would, so that the event runs them again instead of ending as a duplicate.
+ * --on-behalf-of and --applied-by are given for a job started from the console: the App applied
+ * the trigger label for that member, and run-event counts that application as theirs.
  *
  * Event names passed through: issues, pull_request_review, pull_request (whatever the
  * launcher accepted). Read from the summary: that it is a JSON object, `outcome` (copied
@@ -90,7 +93,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * same run included (a reviewer run that failed is exit 1). One exit code is acted on here:
  * STATE_PENDING_EXIT, after which the job is run again on a newer snapshot (runJob).
  */
-export function updraftInvocation({ eventFile, eventName, deliveryId, deadlineMinutes, retry = false }) {
+export function updraftInvocation({ eventFile, eventName, deliveryId, deadlineMinutes, retry = false, onBehalfOf }) {
   return [
     'run-event',
     '--event-file', eventFile,
@@ -99,6 +102,7 @@ export function updraftInvocation({ eventFile, eventName, deliveryId, deadlineMi
     '--json',
     '--deadline-minutes', String(deadlineMinutes),
     ...(retry ? ['--retry'] : []),
+    ...(onBehalfOf ? ['--on-behalf-of', onBehalfOf.actor, '--applied-by', onBehalfOf.via] : []),
   ];
 }
 
@@ -1236,6 +1240,7 @@ async function runUpdraft(payload, stateDir, budgetMs, deadline, deps, { agentEn
       deliveryId: payload.deliveryId,
       deadlineMinutes: deadline,
       retry: payload.retry === true,
+      ...(payload.onBehalfOf ? { onBehalfOf: payload.onBehalfOf } : {}),
     }),
   ];
   const options = {

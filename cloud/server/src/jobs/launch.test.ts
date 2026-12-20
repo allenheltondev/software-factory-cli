@@ -87,6 +87,47 @@ describe('the launcher', () => {
     };
   });
 
+  describe('a label the App applied from the console', () => {
+    const BOT = 'updraft-test[bot]';
+    const botRequest = (deliveryId = 'delivery-bot') => ({ ...request({ sender: { login: BOT } }, deliveryId), appBot: BOT });
+    const recordStart = (requestedBy = 'pat', expiresAt = NOW + 60_000) =>
+      store.putConsoleStart({ installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy, requestId: `r-${requestedBy}`, expiresAt }, NOW - 60_000);
+
+    it('starts the job as the member who asked, and tells the job so', async () => {
+      await recordStart();
+      const out = await createLauncher(deps)(botRequest());
+      expect(out).toMatchObject({ disposition: 'launched' });
+      expect(await store.getJob(out.jobId!)).toMatchObject({ sender: 'pat', onBehalfOf: { actor: 'pat', via: BOT } });
+      expect(JSON.parse(runs[0]!.runHookPayload)).toMatchObject({ onBehalfOf: { actor: 'pat', via: BOT } });
+    });
+
+    it('without a console start the bot is judged as itself, and refused', async () => {
+      expect(await createLauncher(deps)(botRequest())).toMatchObject({ disposition: 'not_dispatched', reason: 'actor_not_allowed' });
+      expect(runs).toHaveLength(0);
+    });
+
+    it('serves one delivery: a second label by the bot finds the start taken', async () => {
+      await recordStart();
+      expect(await createLauncher(deps)(botRequest('delivery-a'))).toMatchObject({ disposition: 'launched' });
+      expect(await createLauncher(deps)(botRequest('delivery-b'))).toMatchObject({ disposition: 'not_dispatched', reason: 'actor_not_allowed' });
+    });
+
+    it('ignores an expired start, and a start for someone who may not dispatch', async () => {
+      await recordStart('pat', NOW - 1);
+      expect(await createLauncher(deps)(botRequest('d-1'))).toMatchObject({ reason: 'actor_not_allowed' });
+      await recordStart('mallory');
+      expect(await createLauncher(deps)(botRequest('d-2'))).toMatchObject({ reason: 'actor_not_allowed' });
+    });
+
+    it('never applies to a label someone else applied', async () => {
+      await recordStart();
+      const out = await createLauncher(deps)({ ...request({ sender: { login: 'pat' } }), appBot: BOT });
+      expect(await store.getJob(out.jobId!)).not.toHaveProperty('onBehalfOf');
+      // The start is still there for the App's own label.
+      expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'later', NOW)).toMatchObject({ requestedBy: 'pat' });
+    });
+  });
+
   it('stops a late-arriving VM and prevents label replay until an explicit retry', async () => {
     const { createJobStopper } = await import('./stop.js');
     const terminated: string[] = [];

@@ -34,6 +34,7 @@ import type {
   WorkflowPause,
   ControlCommandRecord,
   HeldPause,
+  ConsoleStart,
   Member,
   OAuthState,
   Quotas,
@@ -42,7 +43,7 @@ import type {
   Tenant,
   TenantLimits,
 } from './store.js';
-import { finishFields, isFailure, NativeEnqueueRejectedError, pausedOf } from './store.js';
+import { CONSOLE_START_CLAIMED_MS, consoleStartKey, finishFields, isFailure, NativeEnqueueRejectedError, pausedOf } from './store.js';
 
 const DAY_SECONDS = 24 * 3600;
 /** How long a GitHub command's audit record (and its dedupe) is kept (#135). */
@@ -170,6 +171,16 @@ function toJobSummary(i: Record<string, unknown>): JobSummary {
   };
 }
 
+/** A console start record as read; null when it is not one. */
+function consoleStartOf(a: Record<string, unknown>): ConsoleStart | null {
+  if (typeof a.requestedBy !== 'string' || typeof a.requestId !== 'string' || typeof a.label !== 'string') return null;
+  return {
+    installationId: Number(a.installationId), repositoryId: Number(a.repositoryId), issue: Number(a.issue), label: a.label,
+    requestedBy: a.requestedBy, requestId: a.requestId, expiresAt: Number(a.expiresAt),
+    ...(typeof a.deliveryId === 'string' ? { deliveryId: a.deliveryId } : {}),
+  };
+}
+
 /** A PAUSE record as read: only what it holds, typed. */
 function pauseItem(i: Record<string, unknown>): WorkflowPause {
   const n = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) ? v : undefined);
@@ -199,6 +210,9 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
   const configKey = (id: number, version: number) => ({ pk: `TENANT#${id}`, sk: `CONFIG#${String(version).padStart(10, '0')}` });
   // Its own partition (not the tenant's): claims expire on their own, well before any uninstall deadline.
   const deliveryKey = (id: number, deliveryId: string) => ({ pk: `DELIVERY#${id}#${deliveryId}`, sk: 'CLAIM' });
+  // Console starts (flows/github.ts, startIssue): pending per issue and label, taken per delivery.
+  const pendingStartKey = (id: number, repositoryId: number, issue: number, label: string) => ({ pk: `CONSOLESTART#${consoleStartKey(id, repositoryId, issue, label)}`, sk: 'PENDING' });
+  const takenStartKey = (id: number, deliveryId: string) => ({ pk: `CONSOLESTART#${id}#DELIVERY#${deliveryId}`, sk: 'TAKEN' });
   // Quotas (jobs/quotas.ts). Slots expire by their TTL; usage counters keep a month and a year.
   const slotSk = (n: number) => `SLOT#${String(n).padStart(4, '0')}`;
   const PLATFORM = 'PLATFORM#JOBS';
@@ -804,6 +818,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(validationTargetOf(i.benchmarkValidation) ? { benchmarkValidation: validationTargetOf(i.benchmarkValidation)! } : {}),
         tokenHash: String(i.tokenHash),
         ...(i.native ? { native: i.native as Job['native'] } : {}),
+        ...(i.onBehalfOf && typeof i.onBehalfOf === 'object' && typeof (i.onBehalfOf as Record<string, unknown>).actor === 'string' && typeof (i.onBehalfOf as Record<string, unknown>).via === 'string'
+          ? { onBehalfOf: { actor: String((i.onBehalfOf as Record<string, unknown>).actor), via: String((i.onBehalfOf as Record<string, unknown>).via) } } : {}),
         installationId: Number(i.installationId),
         repository: String(i.repository),
         repositoryId: Number(i.repositoryId),
@@ -1439,6 +1455,62 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     async getConfigVersion(id, version, options) {
       const out = await client.send(new GetCommand({ TableName: T, Key: configKey(id, version), ConsistentRead: options?.consistent === true }));
       return out.Item ? toConfigVersion(id, out.Item) : null;
+    },
+
+    async putConsoleStart(start, at) {
+      try {
+        await client.send(new PutCommand({
+          TableName: T,
+          Item: { ...pendingStartKey(start.installationId, start.repositoryId, start.issue, start.label), ...start, ttl: Math.ceil(start.expiresAt / 1000) },
+          // One live request per issue and label: an expired one (DynamoDB deletes lazily) counts as none.
+          ConditionExpression: 'attribute_not_exists(pk) OR expiresAt <= :now',
+          ExpressionAttributeValues: { ':now': at },
+        }));
+        return true;
+      } catch (err) {
+        if (err instanceof ConditionalCheckFailedException) return false;
+        throw err;
+      }
+    },
+
+    async takeConsoleStart(id, repositoryId, issue, label, deliveryId, at) {
+      const key = consoleStartKey(id, repositoryId, issue, label);
+      const takenOf = async () => {
+        const out = await client.send(new GetCommand({ TableName: T, Key: takenStartKey(id, deliveryId), ConsistentRead: true }));
+        const start = out.Item ? consoleStartOf(out.Item) : null;
+        return start && consoleStartKey(start.installationId, start.repositoryId, start.issue, start.label) === key ? start : null;
+      };
+      const before = await client.send(new GetCommand({ TableName: T, Key: takenStartKey(id, deliveryId), ConsistentRead: true }));
+      if (before.Item) return takenOf();
+      const found = await client.send(new GetCommand({ TableName: T, Key: pendingStartKey(id, repositoryId, issue, label), ConsistentRead: true }));
+      const pending = found.Item ? consoleStartOf(found.Item) : null;
+      if (!pending || pending.expiresAt <= at) return null;
+      const taken: ConsoleStart = { ...pending, deliveryId };
+      try {
+        // Moved, not copied: the pending record goes with the take, so no other delivery can take it.
+        await client.send(new TransactWriteCommand({
+          TransactItems: [
+            { Delete: { TableName: T, Key: pendingStartKey(id, repositoryId, issue, label),
+              ConditionExpression: 'requestId = :r AND expiresAt > :now', ExpressionAttributeValues: { ':r': pending.requestId, ':now': at } } },
+            { Put: { TableName: T, Item: { ...takenStartKey(id, deliveryId), ...taken, ttl: Math.ceil((at + CONSOLE_START_CLAIMED_MS) / 1000) },
+              ConditionExpression: 'attribute_not_exists(pk)' } },
+          ],
+        }));
+        return taken;
+      } catch (err) {
+        // Another launch of this same delivery took it first, or another delivery did.
+        if (err instanceof TransactionCanceledException) return takenOf();
+        throw err;
+      }
+    },
+
+    async dropConsoleStart(id, repositoryId, issue, label, requestId) {
+      try {
+        await client.send(new DeleteCommand({ TableName: T, Key: pendingStartKey(id, repositoryId, issue, label),
+          ConditionExpression: 'requestId = :r', ExpressionAttributeValues: { ':r': requestId } }));
+      } catch (err) {
+        if (!(err instanceof ConditionalCheckFailedException)) throw err;
+      }
     },
 
     async claimDelivery(id, deliveryId, expiresAt, jobId) {

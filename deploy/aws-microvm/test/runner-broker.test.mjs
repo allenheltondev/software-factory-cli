@@ -44,12 +44,19 @@ describe('parseRunRequest, version 2', () => {
     expect(parse(v2()).payload).not.toHaveProperty('retry');
   });
 
+  it('carries who a console start was for, and the App bot that applied the label', () => {
+    expect(parse(v2({ onBehalfOf: { actor: 'pat', via: 'updraft[bot]' } })).payload.onBehalfOf).toEqual({ actor: 'pat', via: 'updraft[bot]' });
+    expect(parse(v2()).payload).not.toHaveProperty('onBehalfOf');
+  });
+
   it.each([
     ['no broker', { broker: undefined }, /broker is missing/],
     ['a short job token', { broker: { functionName: 'f', jobId: 'job_abc12345', jobToken: 'short' } }, /broker\.jobToken/],
     ['a bad job id', { broker: { functionName: 'f', jobId: '../etc', jobToken: TOKEN } }, /broker\.jobId/],
     ['isolation turned off', { agentIsolation: 'disabled' }, /must be enforced/],
     ['a retry that is not true', { retry: 'yes' }, /retry is malformed/],
+    ['an on-behalf-of login with spaces', { onBehalfOf: { actor: 'pat --retry', via: 'updraft[bot]' } }, /onBehalfOf is malformed/],
+    ['an on-behalf-of applied by a person', { onBehalfOf: { actor: 'pat', via: 'mallory' } }, /onBehalfOf is malformed/],
     ['no launch time', { launchedAt: 'soon' }, /launchedAt/],
   ])('refuses %s', (_what, overrides, message) => {
     expect(() => parse(v2(overrides))).toThrow(message);

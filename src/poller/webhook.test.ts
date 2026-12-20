@@ -197,6 +197,35 @@ describe('decideWebhook', () => {
     ]);
   });
 
+  describe('a label the App applied for a member (--on-behalf-of)', () => {
+    const BOT = 'updraft[bot]';
+    const botPayload = () => payload({ sender: { login: BOT } });
+
+    it('counts the bot\'s application as the member\'s and records who applied it', async () => {
+      const d = { ...deps([ev(9001, 'labeled', T, BOT)]), onBehalfOf: { actor: 'allen', via: BOT } };
+      const decision = await decideWebhook(d, { eventName: 'issues', payload: botPayload() });
+      if (decision.dispatch !== true) throw new Error(`not dispatched: ${JSON.stringify(decision)}`);
+      expect(decision.jobs[0]!.envelope).toMatchObject({ eventId: '9001', actor: 'allen', appliedBy: BOT });
+    });
+
+    it('without it, the bot is judged as itself: not an allowed actor', async () => {
+      const decision = await decideWebhook(deps([ev(9001, 'labeled', T, BOT)]), { eventName: 'issues', payload: botPayload() });
+      expect(decision).toMatchObject({ dispatch: false, reason: 'actor-not-allowed' });
+    });
+
+    it('vouches for nobody else: a member who is not allowed is still refused', async () => {
+      const d = { ...deps([ev(9001, 'labeled', T, BOT)]), onBehalfOf: { actor: 'mallory', via: BOT } };
+      const decision = await decideWebhook(d, { eventName: 'issues', payload: botPayload() });
+      expect(decision).toMatchObject({ dispatch: false, reason: 'actor-not-allowed', message: expect.stringContaining('mallory') });
+    });
+
+    it('attributes only an application by that bot, never one by someone else', async () => {
+      const d = { ...deps([ev(9001, 'labeled', T, 'mallory')]), onBehalfOf: { actor: 'allen', via: BOT } };
+      const decision = await decideWebhook(d, { eventName: 'issues', payload: payload({ sender: { login: 'mallory' } }) });
+      expect(decision).toMatchObject({ dispatch: false, reason: 'actor-not-allowed' });
+    });
+  });
+
   it('reads the events again when the application is not there yet', async () => {
     let n = 0;
     const d = deps(() => (++n < 3 ? [ev(1, 'labeled', '2026-11-18T08:00:00Z')] : [ev(1, 'labeled', '2026-11-18T08:00:00Z'), ev(2, 'unlabeled', '2026-11-18T08:10:00Z'), ev(9001, 'labeled', T)]));

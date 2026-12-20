@@ -780,6 +780,17 @@ export interface ReadinessReport {
   limitations: string[];
 }
 
+/** What starting an issue from the console did (POST /installations/:id/issues/start). */
+export interface StartedIssue {
+  repository: string;
+  issue: number;
+  label: string;
+  /** Your GitHub login: the job counts as started by you. */
+  requestedBy: string;
+  /** Who GitHub shows as having applied the label: the Updraft App's bot. */
+  appliedBy: string;
+}
+
 export interface Overview {
   tenant: TenantSummary;
   installation: { status: InstallationStatus; checked: boolean; missingPermissions: { name: string; needs: string; granted?: string }[] };
@@ -978,6 +989,8 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
       request<CallbackResult>('/github/callback', { method: 'POST', body: JSON.stringify(input) }),
     connect: (installationId: number) =>
       request<{ installationId: number; accountLogin: string }>(`/github/connect/${installationId}`, { method: 'POST' }),
+    startIssue: (installationId: number, input: { repository: string; issue: number; label: string }) =>
+      request<StartedIssue>(`/installations/${installationId}/issues/start`, { method: 'POST', body: JSON.stringify(input) }),
     repositories: (installationId: number) =>
       request<{ tenant: TenantSummary; repositories: Repository[] }>(`/installations/${installationId}/repositories`),
     config: (installationId: number) => request<ConfigView>(`/installations/${installationId}/config`),

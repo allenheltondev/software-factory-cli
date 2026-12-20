@@ -169,6 +169,11 @@ export interface GitHubApi {
   pullRequestsByHeadPrefix?(installationToken: string, repository: string, prefix: string, since: string): Promise<{ numbers: number[]; complete: boolean }>;
   /** The newest time `label` was applied to an issue: the event's id, who applied it and when; null when it never was. */
   latestLabelEvent?(installationToken: string, repository: string, issue: number, label: string): Promise<LabelEvent | null>;
+  /**
+   * Adds labels to an issue (POST /repos/{owner}/{repo}/issues/{number}/labels). With a user's
+   * token, GitHub records the user as the one who applied them.
+   */
+  addIssueLabels?(token: string, repository: string, issue: number, labels: string[]): Promise<void>;
   /** Comments on an issue (POST /repos/{owner}/{repo}/issues/{number}/comments). */
   createIssueComment(installationToken: string, repository: string, issue: number, body: string): Promise<void>;
   /** `login`'s permission on the repository now (GitHub's role name), or null when unrecognized (#135). */
@@ -453,6 +458,13 @@ export function createGitHubApi(fetchImpl: typeof fetch = (...a) => fetch(...a))
         if (pulls.length < 100) return { numbers, complete: true };
       }
       return { numbers, complete: false };
+    },
+
+    async addIssueLabels(token, repository, issue, labels) {
+      const [owner = '', repo = ''] = repository.split('/');
+      const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${issue}/labels`;
+      const res = await call(path, token, { method: 'POST', body: JSON.stringify({ labels }), headers: { 'content-type': 'application/json' } });
+      await json<unknown>(res, 'POST /repos/issues/labels');
     },
 
     async createIssueComment(token, repository, issue, body) {

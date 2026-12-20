@@ -1178,6 +1178,30 @@ describe('checkJobDispatchable', () => {
     });
   });
 
+  it('live: a label the App applied for an allowed member (Updraft Cloud console) stays theirs, and only that application', async () => {
+    const BOT = 'updraft[bot]';
+    const config = makeConfig({ execution: { mode: 'live' } });
+    const { gh, db, deps } = setup(config);
+    gh.createIssue(REPO, 1);
+    await init(deps);
+    gh.label(REPO, 1, READY);
+    await pollOnce(deps);
+    const [queued] = listQueuedJobs(db);
+    // As run-event records it (src/poller/webhook.ts): the bot's application, for allen.
+    gh.unlabel(REPO, 1, READY, 'allen');
+    gh.label(REPO, 1, READY, BOT);
+    const events = await gh.listEventsForIssue({ id: REPO, fullName: queued!.repoFullName }, 1);
+    const botEvent = String(events.at(-1)!.id);
+    const job = { ...queued!, eventId: botEvent, envelope: { ...queued!.envelope, eventId: botEvent, actor: 'allen', appliedBy: BOT } };
+    expect(await checkJobDispatchable(deps, job)).toMatchObject({ ok: true });
+    // Without the record, the bot is judged as itself.
+    const { appliedBy: _, ...bare } = job.envelope;
+    expect(await checkJobDispatchable(deps, { ...job, envelope: bare })).toEqual({
+      ok: false,
+      reason: `"${READY}" was applied by ${BOT}, who is not an allowed actor for this workflow`,
+    });
+  });
+
   it('rejects on transient API errors instead of reporting not-dispatchable', async () => {
     const { gh, db, deps } = setup();
     gh.createIssue(REPO, 1);

@@ -487,6 +487,11 @@ export async function buildJobs(
   getIssue: IssueLookup,
   log: Logger,
   onSkip?: (reason: IngestSkipReason, message: string) => void,
+  /**
+   * `updraft run-event --on-behalf-of`: the label application with this id was made by `via` (the
+   * App's bot) for the event's `actor`, as the launcher vouched. Recorded on its job's envelope.
+   */
+  appliedBy?: { eventId: string; via: string },
 ): Promise<NewJob[]> {
   const jobs: NewJob[] = [];
   for (let i = 0; i < events.length; i++) {
@@ -577,6 +582,7 @@ export async function buildJobs(
         eventId: String(ev.id),
         url: issue.htmlUrl,
         actor: ev.actor,
+        ...(appliedBy && appliedBy.eventId === String(ev.id) ? { appliedBy: appliedBy.via } : {}),
         label,
         labelsAtEnqueue: [...issue.labels],
         createdAt: ev.createdAt,
@@ -639,8 +645,12 @@ async function triggerApplication(
       problem: `the "${label}" label application that queued this job is no longer the current one (the label was removed or reapplied since)`,
     };
   }
-  if (!actorAllowed(config, wf, latest.actor)) {
-    return { problem: `"${label}" was applied by ${latest.actor ?? 'an unknown actor'}, who is not an allowed actor for this workflow` };
+  // Started from the console: the App's bot applied it for the job's actor, as recorded at enqueue
+  // for this same application (its id is the job's own, checked above).
+  const appliedBy = job.envelope?.appliedBy;
+  const actor = appliedBy && latest.actor?.toLowerCase() === appliedBy.toLowerCase() ? job.envelope!.actor : latest.actor;
+  if (!actorAllowed(config, wf, actor)) {
+    return { problem: `"${label}" was applied by ${actor ?? 'an unknown actor'}, who is not an allowed actor for this workflow` };
   }
   return { events, index };
 }

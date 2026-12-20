@@ -76,6 +76,12 @@ export interface EventEnvelope {
   /** Link to the event's subject (the issue URL). */
   url: string;
   actor: string | null;
+  /**
+   * An issue.labeled job started from Updraft Cloud's console: the App applied the label for
+   * `actor`, and GitHub shows this login (the App's bot) as the application's actor
+   * (`updraft run-event --on-behalf-of --applied-by`). Absent: `actor` applied it themselves.
+   */
+  appliedBy?: string;
   label: string;
   /** Labels on the issue when the job was enqueued (used for routing). */
   labelsAtEnqueue: string[];

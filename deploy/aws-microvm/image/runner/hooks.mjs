@@ -160,11 +160,15 @@ function parseBrokerPayload(payload) {
   if (payload.agentIsolation !== undefined && payload.agentIsolation !== 'enforced') throw new Error('runHookPayload.agentIsolation must be enforced');
   // Optional: a retry from the console, so run-event requeues the event's failed jobs first (--retry).
   if (payload.retry !== undefined && payload.retry !== true) throw new Error('runHookPayload.retry is malformed');
+  // Optional: started from the console. The App applied the trigger label for `actor`, and GitHub
+  // shows `via` (the App's bot) as its actor; run-event counts that one application as `actor`'s.
+  const onBehalfOf = onBehalfOfField(payload.onBehalfOf);
   const launchedAt = text(payload.launchedAt, 'launchedAt');
   if (Number.isNaN(Date.parse(launchedAt))) throw new Error('runHookPayload.launchedAt is not a date');
   return {
     ...(payload.notBefore === undefined ? {} : { notBefore: payload.notBefore }),
     ...(payload.retry === true ? { retry: true } : {}),
+    ...onBehalfOf,
     ...optionalSeconds('stateCheckpointSeconds', 3600),
     ...optionalSeconds('statePendingWaitSeconds', 1800),
     agentIsolation: 'enforced',
@@ -278,6 +282,18 @@ function readBody(req) {
 }
 
 /** Optional: the deployment's console origin, for the job link in assignment comments. Malformed: left out. */
+const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const APP_BOT_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\[bot\]$/;
+
+function onBehalfOfField(value) {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== 'object' || typeof value.actor !== 'string' || typeof value.via !== 'string' ||
+      !GITHUB_LOGIN.test(value.actor) || !APP_BOT_LOGIN.test(value.via)) {
+    throw new Error('runHookPayload.onBehalfOf is malformed');
+  }
+  return { onBehalfOf: { actor: value.actor, via: value.via } };
+}
+
 function consoleOriginField(value) {
   if (typeof value !== 'string' || value.length > 256) return {};
   try {
