@@ -1,5 +1,6 @@
 import type { NativeTrigger } from './native/route.js';
 import { Hono, type Context } from 'hono';
+import { cors } from 'hono/cors';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { AdminAccess } from './admin/access.js';
 import type { AdminService } from './admin/admin.js';
@@ -86,8 +87,20 @@ import type { McpKeyService } from './mcp/key-service.js';
  *   POST   /api/v1/mcp-keys                          { label, scopes, days? }: the new key's `plaintext`, this once
  *   DELETE /api/v1/mcp-keys/:keyId                   revokes it at once
  *
- * The MCP endpoint (mcp/endpoint.ts, docs/mcp-server.md), no authorizer: it checks its own bearer key.
+ * The MCP endpoint (mcp/endpoint.ts, docs/mcp-server.md), no authorizer: it checks its own bearer key or token.
  *   POST   /api/mcp                                  Streamable HTTP (stateless, JSON); tools call the routes above in-process
+ *
+ * OAuth for it (mcp/oauth/service.ts), when the deployment has a public origin. No authorizer:
+ *   GET    /.well-known/oauth-protected-resource[/api/mcp]   RFC 9728
+ *   GET    /.well-known/oauth-authorization-server          RFC 8414
+ *   POST   /api/oauth/register                       RFC 7591 (public clients); Client ID Metadata Documents need none
+ *   GET    /api/oauth/authorize                      PKCE S256; sends the browser to the console's /connect
+ *   POST   /api/oauth/token                          authorization_code, refresh_token (rotated)
+ *   POST   /api/oauth/revoke                         RFC 7009
+ * and the consent page's own routes, a Cognito session only:
+ *   GET    /api/v1/oauth/requests/:requestId         what is asking, and where the code goes
+ *   POST   /api/v1/oauth/requests/:requestId/approve { scopes, days? }: { redirect } with the code
+ *   POST   /api/v1/oauth/requests/:requestId/deny    { redirect } with access_denied
  *
  * Admins only, the members of the stack's admin Cognito group (admin/access.ts; anyone else gets 403):
  *   GET    /api/v1/admin/tenants                     every tenant: quotas, usage, failures
@@ -147,6 +160,30 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
   app.get('/health', (c) => c.json({ ok: true }));
 
   if (mcp) app.all('/mcp', (c) => handleMcp(c.req.raw, { ...mcp, fetch: (req, env) => app.fetch(req, env) }));
+
+  // OAuth for the MCP endpoint (mcp/oauth/service.ts, docs/mcp-server.md#connecting-with-oauth).
+  // These take no Cognito session: a client registers, a browser is sent to the consent page, and
+  // a client exchanges its code. They hold no cookie, so any origin may call them (a browser-based client).
+  const oauth = mcp?.oauth;
+  if (oauth) {
+    const open = cors({ origin: '*', allowMethods: ['GET', 'POST', 'OPTIONS'], allowHeaders: ['content-type', 'authorization', 'mcp-protocol-version'] });
+    const answer = (c: Context, out: { status: number; body: Record<string, unknown> }) => {
+      c.header('Cache-Control', 'no-store');
+      return c.json(out.body, out.status as ContentfulStatusCode);
+    };
+    const form = async (c: Context) => {
+      const body = await c.req.parseBody().catch(() => ({}));
+      return new URLSearchParams(Object.entries(body).filter((e): e is [string, string] => typeof e[1] === 'string'));
+    };
+    app.use('/oauth/*', open);
+    app.post('/oauth/register', async (c) => {
+      if (Number(c.req.header('content-length') ?? 0) > 16 * 1024) return c.json({ error: 'invalid_client_metadata', error_description: 'Too large' }, 400);
+      return answer(c, await oauth.register(await c.req.json().catch(() => null)));
+    });
+    app.get('/oauth/authorize', async (c) => c.redirect(await oauth.authorize(new URL(c.req.url).searchParams), 302));
+    app.post('/oauth/token', async (c) => answer(c, await oauth.token(await form(c))));
+    app.post('/oauth/revoke', async (c) => answer(c, await oauth.revoke(await form(c))));
+  }
 
   app.use('/v1/*', async (c, next) => {
     // An assistant's tool call, in-process (mcp/backend.ts): its caller rides in an env no request
@@ -642,6 +679,13 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
     });
   }
 
+  if (oauth) {
+    // The console's consent page: the signed-in person approves or denies a connection.
+    app.get('/v1/oauth/requests/:requestId', async (c) => c.json(await oauth.consent(c.get('caller'), c.req.param('requestId'))));
+    app.post('/v1/oauth/requests/:requestId/approve', async (c) => c.json(await oauth.approve(c.get('caller'), c.req.param('requestId'), await c.req.json().catch(() => null))));
+    app.post('/v1/oauth/requests/:requestId/deny', async (c) => c.json(await oauth.deny(c.get('caller'), c.req.param('requestId'))));
+  }
+
   if (mcpKeys) {
     app.get('/v1/mcp-keys', async (c) => c.json(await mcpKeys.list(c.get('caller'))));
     app.post('/v1/mcp-keys', async (c) => c.json(await mcpKeys.create(c.get('caller'), await c.req.json().catch(() => null)), 201));
@@ -655,5 +699,15 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
     return c.json({ error: 'internal_error' }, 500);
   });
 
-  return app;
+  // Discovery lives at the origin's root, outside /api (CloudFront sends /.well-known/* here too).
+  const root = new Hono<Env>();
+  if (oauth) {
+    root.use('/.well-known/*', cors({ origin: '*', allowMethods: ['GET', 'OPTIONS'] }));
+    root.get('/.well-known/oauth-protected-resource', (c) => c.json(oauth.protectedResourceMetadata()));
+    root.get('/.well-known/oauth-protected-resource/api/mcp', (c) => c.json(oauth.protectedResourceMetadata()));
+    root.get('/.well-known/oauth-authorization-server', (c) => c.json(oauth.authorizationServerMetadata()));
+  }
+  root.route('/', app);
+  root.notFound((c) => c.json({ error: 'not_found' }, 404));
+  return root;
 }

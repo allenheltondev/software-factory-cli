@@ -7,6 +7,7 @@ import { RequireSignIn } from './auth/RequireSignIn';
 import { AppLayout } from './layout/AppLayout';
 import { GitHubSettingsPage } from './pages/GitHubSettingsPage';
 import { AssistantKeysPage } from './pages/AssistantKeysPage';
+import { ConnectPage } from './pages/ConnectPage';
 import { InstallationsPage } from './pages/InstallationsPage';
 import { GitHubCallbackPage } from './pages/GitHubCallbackPage';
 import { AgentKeysPage } from './pages/AgentKeysPage';
@@ -46,6 +47,7 @@ export function App({ api }: { api?: ApiClient }) {
         <Route path="/signup" element={<SignUpPage />} />
         <Route path="/signup/confirm" element={<SignUpPage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="/connect" element={<RequireSignIn><ConnectPage api={api} /></RequireSignIn>} />
         <Route
           element={
             <RequireSignIn>

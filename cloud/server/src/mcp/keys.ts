@@ -25,6 +25,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface McpKey {
   keyId: string;
+  /** Absent or `key`: a key the person made. `oauth`: an app connected with OAuth (mcp/oauth/service.ts), which has no key of its own. */
+  kind?: 'key' | 'oauth';
+  /** A connection's OAuth client id, and where its codes went (a host, or `localhost`). */
+  clientId?: string;
+  returnsTo?: string;
   label: string;
   /** As granted (`all:read` stays `all:read`); expanded only when a request is checked. */
   scopes: string[];
@@ -79,7 +84,9 @@ function keyOf(raw: Record<string, unknown> | undefined): McpKey | null {
   const username = strOf(raw.username), createdAt = strOf(raw.createdAt), expiresAt = strOf(raw.expiresAt), hash = strOf(raw.hash);
   if (!keyId || !label || !prefix || !userSub || !username || !createdAt || !expiresAt || !hash || !/^[0-9a-f]{64}$/.test(hash) || !Array.isArray(raw.scopes)) return null;
   const email = strOf(raw.email), name = strOf(raw.name), lastUsedAt = strOf(raw.lastUsedAt);
+  const clientId = strOf(raw.clientId), returnsTo = strOf(raw.returnsTo);
   return { keyId, label, prefix, userSub, username, createdAt, expiresAt, hash, scopes: raw.scopes.filter(isMcpScope),
+    ...(raw.kind === 'oauth' ? { kind: 'oauth' as const } : {}), ...(clientId ? { clientId } : {}), ...(returnsTo ? { returnsTo } : {}),
     ...(email ? { email } : {}), ...(name ? { name } : {}), ...(lastUsedAt ? { lastUsedAt } : {}) };
 }
 
@@ -209,7 +216,8 @@ export async function verifyMcpKey(raw: string | undefined, deps: { keys: McpKey
   // Hash even when there is no row, so an unknown key takes as long as a wrong one.
   const given = Buffer.from(sha256(parsed.secret), 'hex');
   const stored = Buffer.from(row?.hash ?? '0'.repeat(64), 'hex');
-  if (!timingSafeEqual(given, stored) || !row) return null;
+  // A connection (kind oauth) is reached only with its access tokens, never as a key.
+  if (!timingSafeEqual(given, stored) || !row || row.kind === 'oauth') return null;
   const now = (deps.now ?? Date.now)();
   if (!(Date.parse(row.expiresAt) > now)) return null;
   if (!row.lastUsedAt || now - Date.parse(row.lastUsedAt) >= TOUCH_EVERY_MS) {

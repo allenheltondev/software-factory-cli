@@ -617,6 +617,10 @@ Resources:
           # Browser origins allowed to call /api/mcp, comma-separated. AI assistants send no Origin,
           # so the default refuses browsers only (server/src/mcp/endpoint.ts).
           MCP_ALLOWED_ORIGINS: ''
+          # Where OAuth codes may be sent, comma-separated, beside loopback addresses (native clients
+          # such as Claude Code). Empty: Claude's callbacks (server/src/mcp/oauth/clients.ts).
+          # OAuth is on only with a public console origin (UPDRAFT_CONSOLE_ORIGIN above).
+          MCP_OAUTH_REDIRECT_URIS: ''
       Policies:
         - Statement:
             - Effect: Allow
@@ -736,6 +740,25 @@ Resources:
             RestApiId: !Ref UpdraftApi
             Path: /api/mcp
             Method: ANY
+            Auth:
+              Authorizer: NONE
+        # OAuth for the MCP endpoint (server/src/mcp/oauth/service.ts): client registration, the
+        # authorize redirect, the token and revocation endpoints, and discovery at the root. No
+        # authorizer: an MCP client has no Cognito session. The consent itself is /api/v1 (Cognito).
+        McpOAuth:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /api/oauth/{proxy+}
+            Method: ANY
+            Auth:
+              Authorizer: NONE
+        McpOAuthDiscovery:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /.well-known/{proxy+}
+            Method: GET
             Auth:
               Authorizer: NONE
 
@@ -1529,6 +1552,16 @@ Resources:
             # Managed AllViewerExceptHostHeader: forwards every viewer header (Authorization,
             # X-Hub-Signature-256), cookie and query string, but lets CloudFront set Host to the
             # execute-api domain, which API Gateway requires.
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
+          # OAuth discovery for the MCP endpoint (RFC 9728, RFC 8414) lives at the origin's root.
+          - PathPattern: /.well-known/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
             OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
             ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
         # No CustomErrorResponses on purpose -- see SpaRouterFunction above.

@@ -6,7 +6,7 @@ import { relativeTime } from '../lib/time';
 type Api = Pick<ApiClient, 'mcpKeys' | 'createMcpKey' | 'revokeMcpKey'>;
 type Load = { state: 'loading' } | { state: 'ok'; view: McpKeysView } | { state: 'error'; message: string };
 
-const SCOPE_HELP: Record<string, string> = {
+export const SCOPE_HELP: Record<string, string> = {
   'jobs:read': "See what's running, jobs and their logs, workflows, the queue and webhook deliveries",
   'jobs:write': 'Also start work on an issue, retry, stop and resume jobs, cancel queued jobs and resume workflows',
   'config:read': 'Read agents, teams, workflows, repositories, the configuration history, readiness and installation settings',
@@ -92,6 +92,10 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
         scopes. When an assistant starts work on an issue, the comment the Updraft App leaves says it was through an AI
         assistant, at your request. No assistant can create, list or revoke keys.
       </p>
+      <p className="text-sm text-muted-foreground">
+        In the Claude app (web, desktop or mobile), add a custom connector with the address above instead: it signs in
+        through Updraft, where you approve it and choose its scopes, and it appears here as a connected app. No key to copy.
+      </p>
       {load.state === 'loading' && <Skeleton className="h-32" />}
       {load.state === 'error' && <Alert variant="error">{load.message}</Alert>}
       {load.state === 'ok' && (
@@ -113,7 +117,7 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
             </Alert>
           )}
           <Card>
-            <CardHeader><CardTitle>Your keys ({load.view.keys.length} of {load.view.max})</CardTitle></CardHeader>
+            <CardHeader><CardTitle>Your keys and connected apps ({load.view.keys.length} of {load.view.max})</CardTitle></CardHeader>
             <CardBody>
               {load.view.keys.length === 0 ? <p>No assistant keys yet.</p> : (
                 <ul className="flex flex-col gap-3">
@@ -123,13 +127,15 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
                       <li key={k.keyId} data-testid={`assistant-key-${k.keyId}`} className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
                         <div className="min-w-0">
                           <div className="font-medium">{k.label}</div>
-                          <div className="break-all text-xs text-muted-foreground"><code>{k.prefix}.…</code></div>
+                          {k.kind === 'oauth'
+                            ? <div className="text-xs text-muted-foreground">Connected app · returns to {k.returnsTo === 'localhost' ? 'an app on your computer' : k.returnsTo}</div>
+                            : <div className="break-all text-xs text-muted-foreground"><code>{k.prefix}.…</code></div>}
                           <div className="text-xs text-muted-foreground">{k.scopes.join(', ')}</div>
                           <div className="text-xs text-muted-foreground">
                             Created {relativeTime(k.createdAt)} · {expired ? 'Expired' : `Expires ${new Date(k.expiresAt).toLocaleDateString()}`} · {k.lastUsedAt ? `Last used ${relativeTime(k.lastUsedAt)}` : 'Never used'}
                           </div>
                         </div>
-                        <Button variant="secondary" disabled={busy} onClick={() => void revoke(k.keyId)}>Revoke</Button>
+                        <Button variant="secondary" disabled={busy} onClick={() => void revoke(k.keyId)}>{k.kind === 'oauth' ? 'Disconnect' : 'Revoke'}</Button>
                       </li>
                     );
                   })}

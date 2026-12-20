@@ -52,3 +52,16 @@ describe('AssistantKeysPage', () => {
     await waitFor(() => expect(screen.queryByTestId(`assistant-key-${KEY.keyId}`)).toBeNull());
   });
 });
+
+describe('AssistantKeysPage connected apps', () => {
+  it('lists an OAuth connection as a connected app, without a key prefix, and disconnects it', async () => {
+    const conn: McpKey = { ...KEY, keyId: 'fedcba9876543210', label: 'Claude', prefix: 'updraft_mcp_fedcba9876543210', kind: 'oauth', returnsTo: 'claude.ai' };
+    const revokeMcpKey = vi.fn().mockResolvedValue(view());
+    show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view({ keys: [conn] })), revokeMcpKey }));
+    const row = await screen.findByTestId(`assistant-key-${conn.keyId}`);
+    expect(row).toHaveTextContent('Connected app · returns to claude.ai');
+    expect(row).not.toHaveTextContent('updraft_mcp_');
+    await userEvent.setup().click(within(row).getByRole('button', { name: 'Disconnect' }));
+    expect(revokeMcpKey).toHaveBeenCalledWith(conn.keyId);
+  });
+});
