@@ -89,6 +89,12 @@ export interface WebhookDeps {
    * the application is not there yet, and how long to wait in between. Defaults: 5 more reads, 3s apart.
    */
   eventLookup?: { retries?: number; delayMs?: number };
+  /**
+   * `--on-behalf-of`/`--applied-by`: the launcher says the App's bot (`via`) applied the label for
+   * `actor` (Updraft Cloud's console). The application by `via` that this delivery is about then
+   * counts as `actor`'s, and only that one: every other event is judged by its own actor.
+   */
+  onBehalfOf?: { actor: string; via: string };
 }
 
 /**
@@ -365,11 +371,13 @@ async function issueLabeled(deps: WebhookDeps, payload: Payload, event: WebhookE
     );
   }
   event.eventId = String(applied.id);
+  const onBehalf = deps.onBehalfOf && applied.actor?.toLowerCase() === deps.onBehalfOf.via.toLowerCase() ? deps.onBehalfOf : undefined;
+  const attributed = onBehalf ? { ...applied, actor: onBehalf.actor } : applied;
 
   // The poller's rules, on what the poller would have seen: this application and everything that
   // happened on the issue after it. A later application of the label is another delivery's event.
   const subject = { number: issueNumber, title: '', htmlUrl: '', isPullRequest: false };
-  const scan = [applied, ...events.slice(index + 1).filter((e) => e.event !== 'labeled')].map((e) => ({ ...e, issue: subject }));
+  const scan = [attributed, ...events.slice(index + 1).filter((e) => e.event !== 'labeled')].map((e) => ({ ...e, issue: subject }));
   let skipped: { reason: IngestSkipReason; message: string } | null = null;
   const jobs = await buildJobs(
     deps,
@@ -379,10 +387,11 @@ async function issueLabeled(deps: WebhookDeps, payload: Payload, event: WebhookE
     (r, n) => deps.api.getIssue(r, n),
     deps.log.child({ repo: repo.fullName }),
     (reason, message) => (skipped = { reason, message }),
+    onBehalf ? { eventId: String(applied.id), via: applied.actor! } : undefined,
   );
   if (!jobs.length) {
     const why = skipped as { reason: IngestSkipReason; message: string } | null;
-    const who = applied.actor ?? 'an unknown actor';
+    const who = attributed.actor ?? 'an unknown actor';
     const messages: Record<IngestSkipReason, string> = {
       'actor-not-allowed': `"${label}" was applied to #${issueNumber} by ${who}, who is not an allowed actor`,
       'label-removed': `"${label}" was removed from #${issueNumber} again after this application`,

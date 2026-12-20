@@ -8,7 +8,7 @@ import type { NativeMode } from '../native/store.js';
 import { randomBytes } from 'node:crypto';
 import { claudeTakes, legacyNativeTriggers, sameNativeRepository, sameNativeTrigger, nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from '../native/route.js';
 import { hashToken, jobPaths } from '../broker/broker.js';
-import { NativeEnqueueRejectedError, type Job, type QuotaLimit, type Quotas, type Store } from '../store/store.js';
+import { NativeEnqueueRejectedError, type Job, type OnBehalfOf, type QuotaLimit, type Quotas, type Store } from '../store/store.js';
 import { decideDispatch, decidePullRequestDispatch, PULL_REQUEST_ACTIONS, pullRequestOfPayload } from '../tenants/dispatch.js';
 import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 import type { BundleKeys } from '../tenants/key-needs.js';
@@ -321,6 +321,12 @@ export interface LaunchRequest {
   body: string;
   /** A retry from the console (jobs/retry.ts): the job requeues the event's failed jobs in the shared state before it runs. */
   retry?: boolean;
+  /**
+   * For a console retry only (jobs/retry.ts): the job it retries was started from the console, by
+   * this member, through a label the App applied. A webhook delivery never carries it: the
+   * launcher finds that out itself, from the console start the delivery takes (consoleStarter).
+   */
+  onBehalfOf?: OnBehalfOf;
   retryRuntime?: { workerId?: string; logins?: NativeProvider[]; resumeOf?: string };
   resumeClaude?: boolean;
   /**
@@ -403,6 +409,22 @@ export function createLauncher(deps: LaunchDeps) {
     return 'unconfirmed';
   }
 
+  /**
+   * Who a label the App applied was applied for: an `issues.labeled` delivery whose sender is the
+   * App's bot, for which the console recorded a start (flows/github.ts, startIssue) that this
+   * delivery takes. A console retry carries its job's own. undefined for any other delivery, which
+   * dispatch then judges by its sender as GitHub sent it (the bot is never an allowed actor).
+   */
+  async function consoleStarter(req: LaunchRequest): Promise<OnBehalfOf | undefined> {
+    const raw = req.payload.sender?.login;
+    if (req.payload.action !== 'labeled' || typeof raw !== 'string' || !req.appBot || raw.toLowerCase() !== req.appBot.toLowerCase()) return undefined;
+    if (req.onBehalfOf) return req.onBehalfOf.via.toLowerCase() === raw.toLowerCase() ? { actor: req.onBehalfOf.actor, via: raw } : undefined;
+    const repositoryId = req.payload.repository?.id, issue = req.payload.issue?.number, label = req.payload.label?.name;
+    if (!Number.isSafeInteger(repositoryId) || !Number.isSafeInteger(issue) || typeof label !== 'string') return undefined;
+    const start = await deps.store.takeConsoleStart(req.installationId, repositoryId as number, issue as number, label, req.deliveryId, (deps.now ?? Date.now)());
+    return start ? { actor: start.requestedBy, via: raw } : undefined;
+  }
+
   return async function launch(req: LaunchRequest): Promise<LaunchResult> {
     const skip = (disposition: string, why: { reason?: string; message?: string } = {}): LaunchResult => ({ status: 200, disposition, ...why });
     if (!DELIVERY_ID.test(req.deliveryId)) return { status: 400, disposition: 'bad_delivery_id' };
@@ -417,6 +439,10 @@ export function createLauncher(deps: LaunchDeps) {
       req.payload.label?.name !== BENCHMARK_LABEL || !req.jobId)
       : req.installationId === deps.benchmarkInstallationId || isBenchmarkLabel(req.payload.label?.name)) return skip('not_dispatched');
     if (isIssue ? !Number.isInteger(req.payload.issue?.number) : !Object.hasOwn(PULL_REQUEST_ACTIONS, eventName)) return skip('ignored');
+    // A trigger label the App applied at a member's request from the console counts as theirs:
+    // GitHub records the App's bot as its actor, and the console start says who asked.
+    const onBehalfOf = isIssue && !benchmark ? await consoleStarter(req) : undefined;
+    const sender = onBehalfOf?.actor ?? req.payload.sender?.login;
 
     // Strongly consistent, both: a delivery right after a publish sees the new active config (not
     // "no_config"), and one right after a republish or a suspend does not start a job under the
@@ -466,7 +492,7 @@ export function createLauncher(deps: LaunchDeps) {
         repositoryFullName: req.payload.repository?.full_name,
         repositoryId: req.payload.repository?.id,
         label: req.payload.label?.name,
-        sender: req.payload.sender?.login,
+        sender,
       });
       if (!d.start) {
         log({ delivery: req.deliveryId, installationId: req.installationId, ignored: d.reason });
@@ -576,7 +602,7 @@ export function createLauncher(deps: LaunchDeps) {
             repositoryFullName: req.payload.repository?.full_name,
             repositoryId: req.payload.repository?.id,
             label: req.payload.label?.name,
-            sender: req.payload.sender?.login,
+            sender,
           })
         : null;
     }
@@ -881,7 +907,6 @@ export function createLauncher(deps: LaunchDeps) {
     }
     const reservation = { installationId: req.installationId, jobId, tenantSlot: reserved.tenantSlot, platformSlot: reserved.platformSlot, day, month };
 
-    const sender = req.payload.sender?.login;
     const job: Job = {
       jobId,
       tokenHash: hashToken(token),
@@ -907,6 +932,7 @@ export function createLauncher(deps: LaunchDeps) {
       expiresAt: launchedAt + durationMs,
       ...(decision.label ? { label: decision.label } : {}),
       ...(typeof sender === 'string' ? { sender } : {}),
+      ...(onBehalfOf ? { onBehalfOf } : {}),
       imageVersion,
       tenantSlot: reserved.tenantSlot,
       platformSlot: reserved.platformSlot,
@@ -934,7 +960,7 @@ export function createLauncher(deps: LaunchDeps) {
       launching = true;
       await deps.workflows?.started(job);
       if (native) return { status: 202, disposition: 'launched', jobId };
-      const out = await deps.runMicrovm(runMicrovmInput(s, imageVersion, { jobId, token, deliveryId: req.deliveryId, launchedAt, eventName, ...(notBefore !== undefined ? { notBefore } : {}), ...(req.retry ? { retry: true } : {}) }));
+      const out = await deps.runMicrovm(runMicrovmInput(s, imageVersion, { jobId, token, deliveryId: req.deliveryId, launchedAt, eventName, ...(notBefore !== undefined ? { notBefore } : {}), ...(req.retry ? { retry: true } : {}), ...(onBehalfOf ? { onBehalfOf } : {}) }));
       microvmId = out.microvmId;
     } catch (err) {
       if (recorded && err instanceof WorkflowPausedError) {
@@ -1022,7 +1048,7 @@ export function errorClassOf(err: unknown): string {
   return typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : 'Error';
 }
 
-type HookJob = { jobId: string; token: string; deliveryId: string; launchedAt: number; eventName?: string; notBefore?: number; retry?: boolean };
+type HookJob = { jobId: string; token: string; deliveryId: string; launchedAt: number; eventName?: string; notBefore?: number; retry?: boolean; onBehalfOf?: OnBehalfOf };
 
 function validConsoleOrigin(value: string | undefined): boolean {
   if (!value) return false;
@@ -1046,6 +1072,7 @@ export function runHookPayload(s: LaunchSettings, job: HookJob) {
     eventName: job.eventName ?? 'issues',
     ...(job.notBefore !== undefined ? { notBefore: new Date(job.notBefore).toISOString() } : {}),
     ...(job.retry ? { retry: true } : {}),
+    ...(job.onBehalfOf ? { onBehalfOf: { actor: job.onBehalfOf.actor, via: job.onBehalfOf.via } } : {}),
     region: s.region,
     broker: { functionName: s.brokerFunctionName, jobId: job.jobId, jobToken: job.token },
     ...(validConsoleOrigin(s.consoleOrigin) ? { consoleOrigin: new URL(s.consoleOrigin!).origin } : {}),

@@ -823,6 +823,12 @@ describe('updraftInvocation', () => {
     const args = updraftInvocation({ eventFile: '/s/event.json', eventName: 'issues', deliveryId: 'd', deadlineMinutes: 42, retry: true });
     expect(args.slice(-3)).toEqual(['--deadline-minutes', '42', '--retry']);
   });
+
+  it('passes a console start on as --on-behalf-of and --applied-by', () => {
+    const args = updraftInvocation({ eventFile: '/s/event.json', eventName: 'issues', deliveryId: 'd', deadlineMinutes: 42, onBehalfOf: { actor: 'pat', via: 'updraft[bot]' } });
+    expect(args.slice(-4)).toEqual(['--on-behalf-of', 'pat', '--applied-by', 'updraft[bot]']);
+    expect(updraftInvocation({ eventFile: '/s/event.json', eventName: 'issues', deliveryId: 'd', deadlineMinutes: 42 })).not.toContain('--on-behalf-of');
+  });
 });
 
 describe('watchdogBudgetMs', () => {

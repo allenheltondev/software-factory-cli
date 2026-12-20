@@ -4,7 +4,7 @@ import { GitHubError, type GitHubApi, type GitHubInstallation, type GitHubReposi
 import { appJwt } from '../github/jwt.js';
 import type { AppSettings, LoadSettings } from '../github/settings.js';
 import type { RetryErrorCode } from '../jobs/retry.js';
-import type { GitHubLink, Member, OAuthKind, OfferedInstallation, Store, Tenant } from '../store/store.js';
+import { CONSOLE_START_TTL_MS, type GitHubLink, type Member, type OAuthKind, type OfferedInstallation, type Store, type Tenant } from '../store/store.js';
 
 /**
  * Linking a GitHub identity to a Ready, Set, Cloud user, and onboarding installations of the
@@ -55,6 +55,11 @@ export type FlowErrorCode =
   | 'offer_expired'
   | 'not_authorized'
   | 'tenant_disabled'
+  // Starting an issue from the console (startIssue).
+  | 'not_startable'
+  | 'issue_not_found'
+  | 'already_labeled'
+  | 'label_failed'
   // Insights (tenants/stats-service.ts).
   | 'state_newer'
   // Agent telemetry (tenants/telemetry-service.ts).
@@ -140,6 +145,27 @@ export interface ConfigContext {
   appId: number;
   repositories: GitHubRepository[];
 }
+
+export interface StartIssueInput {
+  repository: string;
+  issue: number;
+  label: string;
+}
+
+export interface StartIssueResult {
+  repository: string;
+  issue: number;
+  label: string;
+  /** The member's GitHub login: the job counts as started by them. */
+  requestedBy: string;
+  /** The login GitHub shows as having applied the label: the App's bot. */
+  appliedBy: string;
+}
+
+/** The note the App leaves on the issue, so anyone reading it knows why the bot labeled it. */
+export const consoleStartNote = (requestedBy: string, label: string) =>
+  `Updraft applied the \`${label}\` label at the request of ${requestedBy}, who started work on this issue from the Updraft console. ` +
+  `The job runs as if ${requestedBy} had applied the label.`;
 
 export interface FlowDeps {
   store: Store;
@@ -443,6 +469,62 @@ export function createGitHubFlows({ store, github, loadSettings, now = () => Dat
       const s = await settings();
       await memberOf(caller, installationId);
       return github.getInstallation(appJwt(s.appId, s.privateKey, now()), installationId);
+    },
+
+    /**
+     * Starts work on an issue from the console: the App applies a trigger label for the member.
+     *
+     * GitHub records the App's bot as the label's actor, and the bot is never an allowed actor, so
+     * a console start is recorded first: the launcher takes it for the label's delivery and counts
+     * the job as started by the member (jobs/launch.ts, consoleStarter), and run-event is told so
+     * (--on-behalf-of). Only what the member could start by labeling the issue themselves: a
+     * trigger label of a configured, unpaused repository that the member's linked GitHub login may
+     * apply, on an open issue that does not carry it yet. A short note on the issue says who asked.
+     */
+    async startIssue(caller: Caller, installationId: number, input: StartIssueInput): Promise<StartIssueResult> {
+      const s = await settings();
+      const { tenant, link } = await memberOf(caller, installationId);
+      if (tenant.status !== 'active') throw new FlowError('tenant_disabled', 409, 'This installation is disabled; nothing can be started');
+      const version = tenant.activeConfigVersion === undefined ? null : await store.getConfigVersion(installationId, tenant.activeConfigVersion, { consistent: true });
+      const repository = input.repository.toLowerCase();
+      const rules = version?.dispatch?.repositories[repository];
+      if (!rules) throw new FlowError('not_startable', 400, `${input.repository} is not configured in the active configuration`);
+      if (rules.paused) throw new FlowError('not_startable', 409, `${input.repository} is paused in the active configuration`);
+      const trigger = rules.triggers.find((t) => t.label === input.label.toLowerCase());
+      if (!trigger) throw new FlowError('not_startable', 400, `"${input.label}" is not a trigger label of ${input.repository}`);
+      const login = link.githubLogin.toLowerCase();
+      if (!(trigger.actors ?? rules.actors ?? []).includes(login)) {
+        throw new FlowError('not_authorized', 403, `@${link.githubLogin} is not an allowed actor for "${trigger.label}" in ${input.repository}`);
+      }
+      const { token } = await github.createInstallationToken(appJwt(s.appId, s.privateKey, now()), installationId, { repositoryIds: [rules.id], permissions: { issues: 'write' } });
+      let state: { open: boolean; labels: string[]; pullRequest?: true };
+      try {
+        state = await github.issueState!(token, repository, input.issue);
+      } catch (err) {
+        if (err instanceof GitHubError && (err.status === 404 || err.status === 410)) throw new FlowError('issue_not_found', 404, `${input.repository}#${input.issue} was not found`);
+        throw err;
+      }
+      if (state.pullRequest) throw new FlowError('not_startable', 400, `#${input.issue} is a pull request, not an issue`);
+      if (!state.open) throw new FlowError('not_startable', 409, `#${input.issue} is closed`);
+      if (state.labels.some((l) => l.toLowerCase() === trigger.label)) {
+        throw new FlowError('already_labeled', 409, `#${input.issue} already has the "${trigger.label}" label. To run it again, retry its job, or remove the label and start it again`);
+      }
+      const start = { installationId, repositoryId: rules.id, issue: input.issue, label: trigger.label };
+      await store.putConsoleStart({ ...start, requestedBy: login, expiresAt: now() + CONSOLE_START_TTL_MS });
+      try {
+        await github.addIssueLabels!(token, repository, input.issue, [trigger.label]);
+      } catch (err) {
+        await store.dropConsoleStart(start.installationId, start.repositoryId, start.issue, start.label).catch(() => {});
+        if (err instanceof GitHubError) throw new FlowError('label_failed', 502, `GitHub did not apply the label (${err.status}); nothing was started`);
+        throw err;
+      }
+      try {
+        await github.createIssueComment(token, repository, input.issue, consoleStartNote(link.githubLogin, trigger.label));
+      } catch (err) {
+        // The note is a courtesy: the label is on, and the job starts all the same.
+        console.log(JSON.stringify({ installationId, warning: 'console start note not posted', name: (err as Error)?.name }));
+      }
+      return { repository: input.repository, issue: input.issue, label: trigger.label, requestedBy: link.githubLogin, appliedBy: `${s.slug}[bot]` };
     },
 
     /**

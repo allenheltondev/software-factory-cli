@@ -26,8 +26,9 @@ import { LoopBadges } from '../components/lifecycle';
 import { JobActions, JobStopStatus } from '../components/job-actions';
 import { SetupChecklist, setupComplete, setupSteps } from '../components/setup';
 import { ReadinessPanel } from '../components/readiness';
+import { StartIssueCard } from '../components/start-issue';
 
-type InstallationApi = Pick<ApiClient, 'overview' | 'jobs' | 'deliveries'> & Partial<Pick<ApiClient, 'workflows' | 'stopJob' | 'resumeJob' | 'cancelQueuedJob' | 'readiness'>>;
+type InstallationApi = Pick<ApiClient, 'overview' | 'jobs' | 'deliveries'> & Partial<Pick<ApiClient, 'workflows' | 'stopJob' | 'resumeJob' | 'cancelQueuedJob' | 'readiness' | 'startIssue'>>;
 type Tab = 'jobs' | 'workflows' | 'deliveries' | 'repositories';
 type Load = { state: 'loading' } | { state: 'ok'; overview: Overview; jobs: JobView[]; deliveries: Delivery[]; workflows: WorkflowView[] } | { state: 'error'; message: string };
 
@@ -215,6 +216,10 @@ function ActivityView({
       <Attention overview={overview} base={base} skip={inSetup ? SETUP_COVERS : NONE} />
 
       <SetupChecklist steps={steps} />
+
+      {api.startIssue && overview.tenant.status === 'active' && overview.config.triggers?.length ? (
+        <StartIssueCard api={{ startIssue: api.startIssue }} installationId={t.installationId} triggers={overview.config.triggers} onStarted={() => setTimeout(onRefresh, 3000)} />
+      ) : null}
 
       {runningJobs.length > 0 && (
         <Card>

@@ -34,6 +34,7 @@ import type {
   WorkflowPause,
   ControlCommandRecord,
   HeldPause,
+  ConsoleStart,
   Member,
   OAuthState,
   Quotas,
@@ -42,7 +43,7 @@ import type {
   Tenant,
   TenantLimits,
 } from './store.js';
-import { finishFields, isFailure, NativeEnqueueRejectedError, pausedOf } from './store.js';
+import { CONSOLE_START_CLAIMED_MS, consoleStartKey, finishFields, isFailure, NativeEnqueueRejectedError, pausedOf } from './store.js';
 
 const DAY_SECONDS = 24 * 3600;
 /** How long a GitHub command's audit record (and its dedupe) is kept (#135). */
@@ -421,14 +422,10 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       const s: OAuthState = {
         state: String(a.state),
         sub: String(a.sub),
-        kind: a.kind === 'install' || a.kind === 'start' ? a.kind : 'link',
+        kind: a.kind === 'install' ? 'install' : 'link',
         expiresAt: Number(a.expiresAt),
       };
       if (typeof a.codeVerifier === 'string') s.codeVerifier = a.codeVerifier;
-      const st = a.start as Record<string, unknown> | undefined;
-      if (st && typeof st === 'object') {
-        s.start = { installationId: Number(st.installationId), repository: String(st.repository), repositoryId: Number(st.repositoryId), issue: Number(st.issue), label: String(st.label) };
-      }
       return s;
     },
 
@@ -808,6 +805,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(validationTargetOf(i.benchmarkValidation) ? { benchmarkValidation: validationTargetOf(i.benchmarkValidation)! } : {}),
         tokenHash: String(i.tokenHash),
         ...(i.native ? { native: i.native as Job['native'] } : {}),
+        ...(i.onBehalfOf && typeof i.onBehalfOf === 'object' && typeof (i.onBehalfOf as Record<string, unknown>).actor === 'string' && typeof (i.onBehalfOf as Record<string, unknown>).via === 'string'
+          ? { onBehalfOf: { actor: String((i.onBehalfOf as Record<string, unknown>).actor), via: String((i.onBehalfOf as Record<string, unknown>).via) } } : {}),
         installationId: Number(i.installationId),
         repository: String(i.repository),
         repositoryId: Number(i.repositoryId),
@@ -1443,6 +1442,47 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     async getConfigVersion(id, version, options) {
       const out = await client.send(new GetCommand({ TableName: T, Key: configKey(id, version), ConsistentRead: options?.consistent === true }));
       return out.Item ? toConfigVersion(id, out.Item) : null;
+    },
+
+    async putConsoleStart(start) {
+      // Replaces an unclaimed one; a claimed one belongs to its delivery's job, and a new start
+      // for the same issue and label is a new label application, which replaces it too.
+      await client.send(new PutCommand({
+        TableName: T,
+        Item: { pk: `CONSOLESTART#${consoleStartKey(start.installationId, start.repositoryId, start.issue, start.label)}`, sk: 'START', ...start, ttl: Math.ceil(start.expiresAt / 1000) },
+      }));
+    },
+
+    async takeConsoleStart(id, repositoryId, issue, label, deliveryId, at) {
+      const Key = { pk: `CONSOLESTART#${consoleStartKey(id, repositoryId, issue, label)}`, sk: 'START' };
+      try {
+        const out = await client.send(new UpdateCommand({
+          TableName: T,
+          Key,
+          UpdateExpression: 'SET deliveryId = :d, #ttl = :keep',
+          ConditionExpression: 'attribute_exists(pk) AND ((attribute_not_exists(deliveryId) AND expiresAt > :now) OR deliveryId = :d)',
+          ExpressionAttributeNames: { '#ttl': 'ttl' },
+          ExpressionAttributeValues: { ':d': deliveryId, ':now': at, ':keep': Math.ceil((at + CONSOLE_START_CLAIMED_MS) / 1000) },
+          ReturnValues: 'ALL_NEW',
+        }));
+        const a = out.Attributes;
+        if (!a || typeof a.requestedBy !== 'string') return null;
+        const start: ConsoleStart = { installationId: Number(a.installationId), repositoryId: Number(a.repositoryId), issue: Number(a.issue),
+          label: String(a.label), requestedBy: a.requestedBy, expiresAt: Number(a.expiresAt), deliveryId: String(a.deliveryId) };
+        return start;
+      } catch (err) {
+        if (err instanceof ConditionalCheckFailedException) return null;
+        throw err;
+      }
+    },
+
+    async dropConsoleStart(id, repositoryId, issue, label) {
+      try {
+        await client.send(new DeleteCommand({ TableName: T, Key: { pk: `CONSOLESTART#${consoleStartKey(id, repositoryId, issue, label)}`, sk: 'START' },
+          ConditionExpression: 'attribute_not_exists(deliveryId)' }));
+      } catch (err) {
+        if (!(err instanceof ConditionalCheckFailedException)) throw err;
+      }
     },
 
     async claimDelivery(id, deliveryId, expiresAt, jobId) {

@@ -14,6 +14,7 @@ shared between the runs ([Shared state](#shared-state)).
 ```
 updraft run-event --event-file <path> [--event-name issues] [--delivery-id <id>] [--json]
                   [--deadline-minutes <n>] [--worker-git-credentials] [--retry] [--shared-state <file>]
+                  [--on-behalf-of <login> --applied-by <bot>]
 ```
 
 | Option | Meaning |
@@ -25,6 +26,7 @@ updraft run-event --event-file <path> [--event-name issues] [--delivery-id <id>]
 | `--deadline-minutes <n>` | Stop everything, a running agent included, after this long. Default: no limit of its own; the action's `timeoutMinutes` and `verifyTimeoutMinutes` bound each agent and verification, and `autoMergeWaitMinutes` the wait for checks |
 | `--worker-git-credentials` | Fetch with the worker's GitHub credentials even into a clone this command did not create (see [The clone](#the-clone)) |
 | `--retry` | First requeue the event's jobs that failed, were interrupted or canceled, as `updraft retry` does, so this run does them again instead of ending as a `duplicate-delivery` (see [Idempotency](#idempotency)). A job that succeeded, or that was held for a human, is left as it is. For a launcher that retries from a console, on the state database it holds |
+| `--on-behalf-of <login>`, `--applied-by <bot>` | Both or neither. The trigger label was applied by a GitHub App (`--applied-by`, its bot login, `name[bot]`) for this GitHub login, and the caller has checked that this person asked. The application by that bot that the event is about then counts as theirs, for the allowlist and on the job; nothing else changes. For Updraft Cloud's console, which applies a label for a member (see [Finding the event](#finding-the-event)) |
 | `--shared-state <file>` | A copy of the shared state database that the caller keeps fresher than the one this run started from. Read, never written, during [the last look](#the-last-look). A file that is missing, unreadable or at another schema version is logged and otherwise ignored |
 
 `-c, --config <path>`, `UPDRAFT_CONFIG` and `UPDRAFT_HOME` work as for every command.
@@ -135,6 +137,17 @@ code 1) rather than treat the event as handled: a redelivery can try again.
 A payload naming a sender who did not apply the label therefore matches nothing, and a payload
 for an older application of the label is judged as that application (superseded, so nothing to
 do), not as the current one.
+
+**A label a GitHub App applied for someone.** Updraft Cloud's console can start work on an issue
+by having its App apply the trigger label. GitHub then shows the App's bot as the actor, and the
+bot is never an allowed actor. The console records who asked, and the launcher passes that on as
+`--on-behalf-of <login> --applied-by <bot>`. The command still finds the application on GitHub
+(by the bot, at the payload's time), and then judges that one application as applied by `<login>`:
+the allowlist check, the job's `envelope.actor`, and the pre-start check that the application is
+still the current one. The job's envelope records `appliedBy`, so the pre-start check accepts the
+bot as the actor of that application and of no other. Every other event on the issue, including
+any other label the bot applies, is judged by its own actor. The command cannot check who asked:
+only a launcher that has checked it should pass these options.
 
 ## What it does for a pull request event
 

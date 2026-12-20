@@ -31,27 +31,48 @@ export class NativeEnqueueRejectedError extends Error {
   }
 }
 
-export type OAuthKind = 'link' | 'install' | 'start';
+/** How long a console start waits for its delivery. */
+export const CONSOLE_START_TTL_MS = 10 * 60 * 1000;
+/** How long a taken console start is kept (its delivery may wait in the queue or for sign-in). */
+export const CONSOLE_START_CLAIMED_MS = 7 * 24 * 60 * 60 * 1000;
+export const consoleStartKey = (installationId: number, repositoryId: number, issue: number, label: string) =>
+  `${installationId}#${repositoryId}#${issue}#${label.toLowerCase()}`;
 
-/** What a `start` authorization is for: apply a trigger label to an issue as the user (flows/github.ts). */
-export interface StartIntent {
+export type OAuthKind = 'link' | 'install';
+
+/** Who asked the App to apply a trigger label, and the App's bot login GitHub records instead. */
+export interface OnBehalfOf {
+  actor: string;
+  via: string;
+}
+
+/**
+ * A trigger label the console asked the App to apply (flows/github.ts, startIssue). The launcher
+ * takes it for the `issues.labeled` delivery whose sender is the App's bot, so the job counts as
+ * started by `requestedBy`. Unclaimed, it lasts CONSOLE_START_TTL_MS; the first delivery to take
+ * it keeps it (a queued, parked or redelivered launch of that delivery takes it again), and no
+ * other delivery can.
+ */
+export interface ConsoleStart {
   installationId: number;
-  /** OWNER/REPO, lower-case, as the dispatch rules key it. */
-  repository: string;
   repositoryId: number;
   issue: number;
   /** Lower-case, as the dispatch rules hold it. */
   label: string;
+  /** The GitHub login of the member who asked (lower-case). */
+  requestedBy: string;
+  /** Epoch ms: unclaimed, it is gone after this. */
+  expiresAt: number;
+  /** The delivery that took it. */
+  deliveryId?: string;
 }
 
 export interface OAuthState {
   state: string;
   sub: string;
   kind: OAuthKind;
-  /** PKCE verifier (link and start: the install flow's authorization carries no challenge). */
+  /** PKCE verifier (link only: the install flow's authorization carries no challenge). */
   codeVerifier?: string;
-  /** For `start` only. */
-  start?: StartIntent;
   /** Epoch ms. */
   expiresAt: number;
 }
@@ -402,6 +423,12 @@ export interface Job {
   benchmarkJudge?: string;
   /** A benchmark case validation (#236): no agent runs; the hidden tests run at these two commits. */
   benchmarkValidation?: import('../benchmarks/validation.js').ValidationTarget;
+  /**
+   * Started from the console (#start-from-console): the App applied the trigger label, at the
+   * request of `actor` (an allowed actor, recorded as the job's `sender`). `via` is the App's bot
+   * login, the actor GitHub shows. run-event gets both (--on-behalf-of, --applied-by).
+   */
+  onBehalfOf?: OnBehalfOf;
   /** Opt-in persistent subscription worker; never dispatched to RunMicrovm. */
   native?: {
     workerId: string; generation?: string; routingVersion?: number; notBefore?: number; retry?: boolean;
@@ -787,6 +814,15 @@ export interface Store {
    * The claim is held by `jobId`, the job started for it.
    */
   claimDelivery(installationId: number, deliveryId: string, expiresAt: number, jobId: string): Promise<boolean>;
+  /** Records a console start (replacing an unclaimed one for the same issue and label). */
+  putConsoleStart(start: ConsoleStart): Promise<void>;
+  /**
+   * The console start for this issue and label, for `deliveryId`: taken when unclaimed and not
+   * expired, or already taken by this same delivery. null otherwise.
+   */
+  takeConsoleStart(installationId: number, repositoryId: number, issue: number, label: string, deliveryId: string, now: number): Promise<ConsoleStart | null>;
+  /** Removes an unclaimed console start (the label could not be applied). */
+  dropConsoleStart(installationId: number, repositoryId: number, issue: number, label: string): Promise<void>;
   /**
    * The broker's `start`, in one transaction: the job holds its delivery's claim and its slots
    * until `holdUntil` (epoch ms), taking back any that ran out and nobody took, is charged its
@@ -932,6 +968,7 @@ export function finishFields(job: Pick<Job, 'startedAt' | 'microvmId'>, finish: 
 /** In-memory Store for tests and local dev without AWS. `ttl` is recorded as DynamoDB would hold it. */
 export function createMemoryStore(): Store & { ttlOf(installationId: number): { tenant?: number; members: (number | undefined)[] } } {
   const states = new Map<string, OAuthState>();
+  const consoleStarts = new Map<string, ConsoleStart>();
   const links = new Map<string, GitHubLink>();
   const owners = new Map<number, string>();
   const offers = new Map<string, InstallationOffer>();
@@ -1149,6 +1186,24 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     async getConfigVersion(id, version) {
       const c = configs.get(`${id}/${version}`);
       return c ? { ...c } : null;
+    },
+    async putConsoleStart(start) {
+      const key = consoleStartKey(start.installationId, start.repositoryId, start.issue, start.label);
+      if (consoleStarts.get(key)?.deliveryId !== undefined) consoleStarts.delete(key);
+      consoleStarts.set(key, { ...start });
+    },
+    async takeConsoleStart(id, repositoryId, issue, label, deliveryId, at) {
+      const key = consoleStartKey(id, repositoryId, issue, label);
+      const found = consoleStarts.get(key);
+      if (!found) return null;
+      if (found.deliveryId !== undefined) return found.deliveryId === deliveryId ? { ...found } : null;
+      if (found.expiresAt <= at) return null;
+      found.deliveryId = deliveryId;
+      return { ...found };
+    },
+    async dropConsoleStart(id, repositoryId, issue, label) {
+      const key = consoleStartKey(id, repositoryId, issue, label);
+      if (consoleStarts.get(key)?.deliveryId === undefined) consoleStarts.delete(key);
     },
     async claimDelivery(id, deliveryId, expiresAt, jobId) {
       const key = `${id}/${deliveryId}`;

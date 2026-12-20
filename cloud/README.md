@@ -597,6 +597,19 @@ Each of these that fails answers 200 with why (`no_tenant`, `tenant_inactive`, `
 
 `updraft run-event` in the microVM still makes the final decision, against GitHub and the same config. The launcher only makes sure no job starts that the config wouldn't allow.
 
+#### Starting an issue from the console
+
+A member can start work on an issue from the installation page (**Start work on an issue**) without going to GitHub. The card lists the trigger labels the member may apply (the overview's `config.triggers`) and takes an issue number. The Updraft App applies the label for the member, and the card says so before anything happens. `POST /api/v1/installations/:id/issues/start` (`flows/github.ts`, `startIssue`):
+
+1. Checks what the member could start by labeling the issue themselves. The repository must be configured and not paused in the active version, and the label must be one of its trigger labels. The member's linked GitHub login must be an allowed actor for that label. The issue must be open, must not be a pull request, and must not carry the label yet. A refusal answers `not_startable`, `not_authorized`, `issue_not_found` or `already_labeled`, and changes nothing.
+2. Records a **console start** (`CONSOLESTART#<installation>#<repository id>#<issue>#<label>`): who asked, valid for ten minutes.
+3. Applies the label with an installation token scoped to that repository and `issues: write`. If GitHub refuses (`label_failed`), the start is dropped.
+4. Leaves a short comment on the issue saying who asked and that the job runs as if they had applied the label. GitHub's timeline shows the App's bot as the one that added the label, and the comment explains why. If the comment fails, only a log line records it; the job starts all the same.
+
+GitHub then sends `issues.labeled` with the App's bot as the sender. The bot is never an allowed actor, so the launcher takes the console start for that issue and label (`consoleStarter` in `jobs/launch.ts`). Only a delivery whose sender is the App's bot can take it, and only the first such delivery. A queued, parked or redelivered launch of that same delivery takes it again, for up to seven days. The launcher then dispatches as the member who asked: the job's `sender` is that member, and `onBehalfOf: { actor, via }` is recorded on the job. The run-hook payload carries `onBehalfOf`, and the runner passes it to `updraft run-event --on-behalf-of <actor> --applied-by <bot>`. The CLI counts only that one bot-applied application as the member's (see [docs/run-event.md](../docs/run-event.md#finding-the-event)). A console retry of such a job carries its `onBehalfOf` along. Any other label the bot applies, for example one an agent applied with its job token, has no console start and is refused as `actor_not_allowed`.
+
+A job image built before this change drops `onBehalfOf`, so its run-event judges the bot as itself and does nothing (`nothing_to_do`, actor not allowed). Rebuild the image before relying on console starts.
+
 ### Admission queue
 
 `server/src/jobs/queue.ts` and `queue-store.ts`. With the default of one job at a time, labeling a second issue while one runs used to start nothing and ask for the label to be applied again. Now the second issue (and a third, and a review, push or CI event of a pull request whose loop continues) is kept, acknowledged, and started automatically once a slot frees.

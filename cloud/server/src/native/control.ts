@@ -324,7 +324,7 @@ export function createNativeControl(d: NativeControlDeps) {
       // A shared worker is told which of its logins this job runs on (cloud.mjs, assignmentLogins).
       return { ok: true, busy: true, egress, ...(logins ? { logins: jobLogins(job.native) } : {}), request: { microvmId: r.microvmId, payload: runHookPayload(d.settings, {
         jobId: id, token, deliveryId: job.deliveryId, launchedAt: Date.parse(job.createdAt), eventName: job.eventName,
-        notBefore: job.native.notBefore, retry: job.native.retry }) } };
+        notBefore: job.native.notBefore, retry: job.native.retry, ...(job.onBehalfOf ? { onBehalfOf: job.onBehalfOf } : {}) }) } };
     }
     return { ok: true, busy: false };
   }

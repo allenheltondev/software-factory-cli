@@ -42,6 +42,10 @@ function fakeTable() {
     if (expr === 'native.generation = :old AND tokenHash = :previous AND attribute_not_exists(microvmId) AND attribute_not_exists(startedAt) AND attribute_not_exists(stopRequestedAt) AND #status = :launched') return (item?.native as Item | undefined)?.generation === values[':old'] && item?.tokenHash === values[':previous'] && item?.microvmId === undefined && item?.startedAt === undefined && item?.stopRequestedAt === undefined && item?.status === values[':launched'];
     if (expr === 'installationId = :installation AND #status = :launched AND attribute_not_exists(stopRequestedAt) AND attribute_not_exists(microvmId) AND attribute_exists(launchingAt) AND expiresAt > :at AND imageVersion = :image') return !!item && item.installationId === values[':installation'] && item.status === values[':launched'] && item.stopRequestedAt === undefined && item.microvmId === undefined && item.launchingAt !== undefined && Number(item.expiresAt) > Number(values[':at']) && item.imageVersion === values[':image'];
     if (expr === 'installationId = :installation AND attribute_not_exists(releasedAt) AND attribute_not_exists(#stop)') return item?.installationId === values[':installation'] && item?.releasedAt === undefined && item?.stop === undefined;
+    if (expr === 'attribute_exists(pk) AND ((attribute_not_exists(deliveryId) AND expiresAt > :now) OR deliveryId = :d)') {
+      return !!item && ((item.deliveryId === undefined && Number(item.expiresAt) > Number(values[':now'])) || item.deliveryId === values[':d']);
+    }
+    if (expr === 'attribute_not_exists(deliveryId)') return !item || item.deliveryId === undefined;
     if (expr === 'attribute_exists(#stop)') return item?.stop !== undefined;
     if (expr === 'attribute_not_exists(pk) OR (jobId = :job AND #at = :pat)') return !item || (item.jobId === values[':job'] && item.at === values[':pat']);
     if (expr === 'jobId = :job AND #at = :pat') return !!item && item.jobId === values[':job'] && item.at === values[':pat'];
@@ -983,6 +987,25 @@ describe('dynamo store: delivery claims and finished jobs (review fixes on #80)'
     expect(await store.getPauseResume(55, 9, { jobId: first.jobId, at: 1000 })).toBeNull();
   });
   const LATER = Date.now() + 3_600_000;
+
+  it('a console start is taken by one delivery, kept for it, and dropped only while untaken', async () => {
+    const table = fakeTable();
+    const store = createDynamoStore('T', table.client);
+    const now = Date.now();
+    const start = { installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy: 'pat', expiresAt: now + 60_000 };
+    await store.putConsoleStart(start);
+    expect(await store.takeConsoleStart(55, 9, 12, 'Updraft', 'd-1', now)).toEqual({ ...start, deliveryId: 'd-1' });
+    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-2', now)).toBeNull();
+    // The same delivery again (queued, parked or redelivered), even after the unclaimed window.
+    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-1', now + 120_000)).toMatchObject({ requestedBy: 'pat' });
+    await store.dropConsoleStart(55, 9, 12, 'updraft');
+    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-1', now)).toMatchObject({ requestedBy: 'pat' });
+
+    await store.putConsoleStart({ ...start, issue: 13 });
+    expect(await store.takeConsoleStart(55, 9, 13, 'updraft', 'd-3', now + 60_000)).toBeNull(); // expired
+    await store.dropConsoleStart(55, 9, 13, 'updraft');
+    expect(await store.takeConsoleStart(55, 9, 13, 'updraft', 'd-3', now)).toBeNull(); // dropped
+  });
 
   it('a claim is released only by the job holding it, and releasing again is harmless', async () => {
     const table = fakeTable();

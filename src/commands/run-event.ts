@@ -90,6 +90,13 @@ export interface RunEventOptions {
    */
   retry?: boolean;
   /**
+   * Started from Updraft Cloud's console: the App (`appliedBy`, its bot login) applied the trigger
+   * label for this GitHub login. The launcher checked that this member asked; the label
+   * application by `appliedBy` that the event is about then counts as theirs. Both or neither.
+   */
+  onBehalfOf?: string;
+  appliedBy?: string;
+  /**
    * A copy of the shared state database that the caller keeps fresher than the one this run
    * started from. Read, never written, before each last look (run-event-shared-state.ts).
    */
@@ -680,9 +687,19 @@ function loopMessage(l: RunEventLoopSummary): string {
   return `pull request #${l.pullRequest} is ${l.stage} after ${l.rounds} revision round(s) (${l.detail})`;
 }
 
+/** --on-behalf-of and --applied-by, both or neither: a GitHub login and an App's bot login. */
+export function parseOnBehalfOf(opts: Pick<RunEventOptions, 'onBehalfOf' | 'appliedBy'>): { actor: string; via: string } | undefined {
+  if (opts.onBehalfOf === undefined && opts.appliedBy === undefined) return undefined;
+  if (opts.onBehalfOf === undefined || opts.appliedBy === undefined) throw new CliError('--on-behalf-of and --applied-by go together', EXIT.USAGE);
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(opts.onBehalfOf)) throw new CliError(`--on-behalf-of must be a GitHub login, not "${opts.onBehalfOf}"`, EXIT.USAGE);
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\[bot\]$/.test(opts.appliedBy)) throw new CliError(`--applied-by must be a GitHub App's bot login (name[bot]), not "${opts.appliedBy}"`, EXIT.USAGE);
+  return { actor: opts.onBehalfOf, via: opts.appliedBy };
+}
+
 async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEventDeps, summary: RunEventSummary): Promise<number> {
   const { paths } = ctx;
   const deadlineMs = parseDeadline(opts.deadlineMinutes);
+  const onBehalfOf = parseOnBehalfOf(opts);
   const payload = readEvent(opts.eventFile);
   const loaded = loadConfig(paths.configFile);
   const { config } = loaded;
@@ -750,6 +767,7 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
         log: log.child({ component: 'event' }),
         signal: controller.signal,
         ...(deps.eventLookup ? { eventLookup: deps.eventLookup } : {}),
+        ...(onBehalfOf ? { onBehalfOf } : {}),
       },
       { eventName: summary.event.name, deliveryId: opts.deliveryId ?? null, payload },
     );

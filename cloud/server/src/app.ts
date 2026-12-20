@@ -31,6 +31,7 @@ import type { RegistryPolicyService } from './native/registries.js';
  *   POST   /api/v1/github/callback                   finish either: { code, state, installationId?, setupAction? }
  *   POST   /api/v1/github/connect/:id                connect an installation the last link offered
  *   GET    /api/v1/installations/:id/repositories    a tenant's repositories (members only)
+ *   POST   /api/v1/installations/:id/issues/start    { repository, issue, label }: the App applies the label for the caller
  *
  * A tenant's configuration (tenants/config-service.ts), members only:
  *   GET    /api/v1/installations/:id/config          what the editor loads: settings, repositories, keys set
@@ -250,6 +251,21 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
       const id = Number(c.req.param('id'));
       if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'not_found' }, 404);
       return c.json(await github.connect(c.get('caller'), id));
+    });
+    // Start work on an issue: the App applies a trigger label for the caller (flows/github.ts, startIssue).
+    app.post('/v1/installations/:id/issues/start', async (c) => {
+      const id = Number(c.req.param('id'));
+      if (!Number.isSafeInteger(id) || id <= 0) return c.json({ error: 'not_found' }, 404);
+      let body: Record<string, unknown>;
+      try {
+        body = (await c.req.json()) as Record<string, unknown>;
+      } catch {
+        return c.json({ error: 'bad_request' }, 400);
+      }
+      const repository = str(body.repository), label = str(body.label), issue = Number(body.issue);
+      if (!repository || !/^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(repository) || !label || label.length > 50 ||
+          !Number.isSafeInteger(issue) || issue <= 0) return c.json({ error: 'bad_request' }, 400);
+      return c.json(await github.startIssue(c.get('caller'), id, { repository, issue, label }));
     });
     app.get('/v1/installations/:id/repositories', async (c) => {
       const id = Number(c.req.param('id'));
