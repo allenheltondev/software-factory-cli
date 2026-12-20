@@ -18,9 +18,9 @@ import { READ, WRITE, DESTRUCTIVE, type ScopedRegistrar, type ToolContext } from
  *
  *  - without `confirm`, previews it (the same validation a publish runs) and returns what would
  *    change, any problems, and the `base_version` it was made against, publishing nothing;
- *  - with `confirm: true`, publishes it as a new version, refused if another version was
- *    published since `base_version` (when given), or if it turns auto-merge on without
- *    `confirm_auto_merge`.
+ *  - with `confirm: true` and that `base_version` (required; `null` for a first version),
+ *    publishes it as a new version, refused if another version was published since, or if it
+ *    turns auto-merge on without `confirm_auto_merge`.
  *
  * Each published version records who published it, as from an AI assistant (config-service.ts).
  */
@@ -45,7 +45,7 @@ const repository = z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/).describe
 const provider = z.enum(['claude', 'codex', 'kiro', 'vibe']).describe('claude (Claude Code), codex (Codex), kiro (Kiro) or vibe (Mistral Vibe)');
 const confirmShape = {
   confirm: z.boolean().optional().describe('false or left out: preview only, nothing is published. true: publish, after the person has seen the preview and agreed'),
-  base_version: z.number().int().positive().nullable().optional().describe("The base_version the preview returned: publishing is refused if another version was published since"),
+  base_version: z.number().int().positive().nullable().optional().describe('Required with confirm: true. The base_version the preview returned (null when there was no version yet): publishing is refused if another version was published since'),
 };
 const autoMergeConfirm = { confirm_auto_merge: z.boolean().optional().describe('Required (true) when the change turns auto-merge on for a repository: Updraft then merges pull requests its reviewer approves') };
 const minutes = (what: string) => z.number().int().min(1).max(1440).nullable().optional().describe(`${what}, minutes; null: the default`);
@@ -80,6 +80,12 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
     opts: { confirm?: boolean | undefined; base_version?: number | null | undefined; confirm_auto_merge?: boolean | undefined },
     edit: (config: ConsoleConfig, view: ConfigView) => ConsoleConfig,
   ) => {
+    // A confirmation publishes only what the person saw: the change applied to the version the
+    // preview was made against. Without that version it could be recomputed against one published
+    // since, so it is refused before anything is read.
+    if (opts.confirm === true && opts.base_version === undefined) {
+      throw new ToolError('Publishing needs the base_version the preview returned (null if it said there was no version yet). Preview the change, show it to the person, then confirm with that base_version.');
+    }
     const b = await base(installation);
     const view = await load(b);
     if (opts.base_version !== undefined && opts.base_version !== view.activeVersion) {
@@ -92,7 +98,7 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
       const preview = await post(`${b}/config/preview`, { config: next });
       const ok = preview.ok === true;
       return {
-        published: false, baseVersion: view.activeVersion, changes, valid: ok,
+        published: false, base_version: view.activeVersion, changes, valid: ok,
         ...(ok ? {} : { problems: (preview.errors as ConfigIssue[] | undefined) ?? [] }),
         warnings: (preview.warnings as ConfigIssue[] | undefined) ?? [],
         ...((preview.autoMergeTurnedOn as string[] | undefined)?.length ? { autoMergeTurnedOn: preview.autoMergeTurnedOn, needs: 'confirm_auto_merge: true' } : {}),
@@ -100,7 +106,8 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
         next: ok ? NEXT : 'This change cannot be published as it is: fix the problems first (they name the setting each is about).',
       };
     }
-    const out = await post(`${b}/config/publish`, { config: next, baseVersion: view.activeVersion, confirmAutoMerge: opts.confirm_auto_merge === true });
+    // The service refuses this too if another version was published after the check above.
+    const out = await post(`${b}/config/publish`, { config: next, baseVersion: opts.base_version, confirmAutoMerge: opts.confirm_auto_merge === true });
     return { published: true, version: out.version, changes, warnings: out.warnings ?? [] };
   };
 
@@ -329,13 +336,13 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
     input: {
       installation_id: installationId,
       hosts: z.array(z.string().max(253)).max(50).describe('The whole list of registry host names subscription jobs may reach, beyond the defaults'),
+      version: z.number().int().nonnegative().describe('The version get_package_registries returned with the list this one was made from: refused if someone changed the list since'),
     },
-    description: 'Set the package registries subscription jobs may reach (owners only). Takes effect for jobs that start after it, so confirm with the person first.',
-    run: async ({ installation_id, hosts }) => {
-      const b = await base(installation_id);
-      const { version } = await get(`${b}/package-registries`);
-      return put(`${b}/package-registries`, { hosts, version });
-    },
+    description: 'Set the package registries subscription jobs may reach (owners only). Read them with get_package_registries first and pass its version. ' +
+      'Takes effect for jobs that start after it, so confirm with the person first.',
+    // The version the person's list was read at, never one read here: a list made from an older
+    // read must not silently replace a newer one.
+    run: async ({ installation_id, hosts, version }) => put(`${await base(installation_id)}/package-registries`, { hosts, version }),
   });
   r.register('config', 'set_subscription_routing', {
     title: 'Turn subscription routing on or off', annotations: WRITE,

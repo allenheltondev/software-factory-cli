@@ -200,9 +200,15 @@ asked for, and then:
    changes as `path: before → after` lines, any problems (each naming the setting), warnings,
    repositories it would turn auto-merge on for, and the `base_version` it was made against;
    nothing is published;
-2. **with `confirm: true`** and that `base_version`, publishes it as a new version, refused if
-   another version was published since, or if it turns auto-merge on without
-   `confirm_auto_merge: true`.
+2. **with `confirm: true`** and that `base_version` (required: `null` when there was no version
+   yet), publishes the change applied to that version as a new version. It is refused if
+   `base_version` is left out, if another version was published since, or if it turns auto-merge
+   on without `confirm_auto_merge: true`. So a person's agreement only ever publishes what they
+   saw.
+
+`set_package_registries` works the same way: it needs the `version` that
+`get_package_registries` returned with the list it was made from, and is refused if another owner
+changed the list since.
 
 The server's instructions tell the assistant to show the person the preview and publish only
 once they agree. The version history records the version as published by the person "(via AI

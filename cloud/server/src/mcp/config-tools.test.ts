@@ -8,6 +8,8 @@ import { FlowError, type GitHubFlows } from '../flows/github.js';
 import type { ConfigService } from '../tenants/config-service.js';
 import { defaultConsoleConfig, parseConsoleConfig, type ConsoleConfig } from '../tenants/console.js';
 import { DEFAULT_PROMPTS } from '../tenants/default-prompts.js';
+import { createRegistryPolicyService } from '../native/registries.js';
+import type { RegistryPolicy } from '../store/store.js';
 import { describeChanges, removeAgent, setAllowedActors, setRepository, setTeam } from './config-edits.js';
 import { createMemoryMcpKeyStore, mintMcpKey, MAX_MCP_KEYS } from './keys.js';
 
@@ -52,9 +54,9 @@ describe('config edits', () => {
 });
 
 /** The app with the config service stood in for: validation is the real settings parser. */
-function setup(opts: { source?: 'console' | 'tenant'; active?: number } = {}) {
+function setup(opts: { source?: 'console' | 'tenant'; active?: number | null } = {}) {
   let config = base();
-  let active = opts.active ?? 3;
+  let active: number | null = opts.active === undefined ? 3 : opts.active;
   const published: { caller: Caller; input: { config: unknown; baseVersion?: number | null; confirmAutoMerge?: boolean } }[] = [];
   const hasAutoMerge = (c: ConsoleConfig) => Object.entries(c.repositories).filter(([, r]) => r.autoMerge).map(([n]) => n);
   const svc = {
@@ -74,14 +76,27 @@ function setup(opts: { source?: 'console' | 'tenant'; active?: number } = {}) {
       }
       published.push({ caller, input });
       config = parsed.config;
-      active += 1;
+      active = (active ?? 0) + 1;
       return { ok: true, version: active, yaml: '', warnings: [] };
     }),
     versions: vi.fn(async () => ({ activeVersion: active, versions: [] })),
   } as unknown as ConfigService;
   const github = { status: async () => ({ configured: true, linked: null, tenants: [{ installationId: 7, accountLogin: 'acme', accountType: 'Organization', status: 'active', role: 'owner' }] }) } as unknown as GitHubFlows;
+  // Package registries: the real service over a store that keeps one versioned list.
+  let registryPolicy: (RegistryPolicy & { version: number }) | null = null;
+  const registries = createRegistryPolicyService({
+    store: {
+      getRegistryPolicy: async () => (registryPolicy ? structuredClone(registryPolicy) : null),
+      putRegistryPolicy: async (_id: number, policy: RegistryPolicy, expected: number) => {
+        if ((registryPolicy?.version ?? 0) !== expected) return 'conflict';
+        registryPolicy = { ...policy, version: expected + 1 };
+        return 'stored';
+      },
+    } as never,
+    github: { member: async () => ({ tenant: { status: 'active' }, summary: { role: 'owner' }, githubLogin: 'pat' }) } as never,
+  });
   const keys = createMemoryMcpKeyStore();
-  const app = createApp({ resolveCaller: () => null, github, config: svc, mcp: { keys, allowedOrigins: [], directory: { mayUse: async () => true }, now: () => NOW, log: () => undefined } });
+  const app = createApp({ resolveCaller: () => null, github, config: svc, registries, mcp: { keys, allowedOrigins: [], directory: { mayUse: async () => true }, now: () => NOW, log: () => undefined } });
   const keyFor = async (scopes: string[]) => {
     const m = mintMcpKey();
     await keys.put({ keyId: m.keyId, label: 'laptop', scopes, prefix: m.prefix, hash: m.hash, userSub: 'user-1', username: 'pat',
@@ -96,7 +111,10 @@ function setup(opts: { source?: 'console' | 'tenant'; active?: number } = {}) {
     }));
     return client;
   };
-  return { svc, published, connect, current: () => config };
+  return { svc, published, connect, current: () => config, registries: () => registryPolicy,
+    // Another editor publishes, or another owner saves the registries, meanwhile.
+    publishElsewhere: () => { active = (active ?? 0) + 1; },
+    saveRegistriesElsewhere: (hosts: string[]) => { registryPolicy = { hosts, updatedAt: '', updatedBy: 'sam', version: (registryPolicy?.version ?? 0) + 1 }; } };
 }
 
 const text = (r: unknown) => ((r as CallToolResult).content[0] as { text: string }).text;
@@ -130,7 +148,7 @@ describe('config tools', () => {
     const client = await connect(['config:write']);
     const agent = Object.keys(current().agents).find((a) => current().agents[a]!.adapter === 'claude')!;
     const preview = data(await client.callTool({ name: 'set_team', arguments: { team: 'solo', agents: [agent] } }));
-    expect(preview).toMatchObject({ published: false, valid: true, baseVersion: 3, changes: [`pools.solo: added {"agents":["${agent}"]}`] });
+    expect(preview).toMatchObject({ published: false, valid: true, base_version: 3, changes: [`pools.solo: added {"agents":["${agent}"]}`] });
     expect(published).toEqual([]);
 
     const assigned = await client.callTool({ name: 'assign_team', arguments: { team: 'solo', role: 'review', confirm: true, base_version: 3 } });
@@ -150,6 +168,46 @@ describe('config tools', () => {
     expect(published).toHaveLength(1);
   });
 
+  it('never publishes a confirmation without the version the person previewed, even after a concurrent edit', async () => {
+    const { connect, published, svc, publishElsewhere } = setup();
+    const client = await connect(['config:write']);
+    const args = { add: ['sam'] };
+    expect(data(await client.callTool({ name: 'set_allowed_actors', arguments: args }))).toMatchObject({ base_version: 3 });
+    publishElsewhere();
+    const omitted = await client.callTool({ name: 'set_allowed_actors', arguments: { ...args, confirm: true } });
+    expect(omitted.isError).toBe(true);
+    expect(text(omitted)).toMatch(/needs the base_version the preview returned/);
+    const stale = await client.callTool({ name: 'set_allowed_actors', arguments: { ...args, confirm: true, base_version: 3 } });
+    expect(text(stale)).toMatch(/Version 4 was published since the preview/);
+    expect(svc.publish).not.toHaveBeenCalled();
+    expect(published).toEqual([]);
+  });
+
+  it('keeps an explicit null base_version for the first version', async () => {
+    const { connect, published } = setup({ active: null });
+    const client = await connect(['config:write']);
+    expect(data(await client.callTool({ name: 'set_allowed_actors', arguments: { add: ['sam'] } }))).toMatchObject({ base_version: null });
+    expect(data(await client.callTool({ name: 'set_allowed_actors', arguments: { add: ['sam'], confirm: true, base_version: null } }))).toMatchObject({ published: true });
+    expect(published[0]!.input.baseVersion).toBeNull();
+  });
+
+  it("saves package registries over the version the person read, and refuses a stale list without touching another owner's change", async () => {
+    const { connect, registries, saveRegistriesElsewhere } = setup();
+    const client = await connect(['config:write']);
+    const read = data(await client.callTool({ name: 'get_package_registries', arguments: {} }));
+    expect(read.version).toBe(0);
+    saveRegistriesElsewhere(['acme.jfrog.io']);
+    const stale = await client.callTool({ name: 'set_package_registries', arguments: { hosts: ['npm.acme.dev'], version: 0 } });
+    expect(stale.isError).toBe(true);
+    expect(text(stale)).toMatch(/Someone else changed the package registries/);
+    expect(registries()).toMatchObject({ hosts: ['acme.jfrog.io'], version: 1 });
+    expect(data(await client.callTool({ name: 'set_package_registries', arguments: { hosts: ['acme.jfrog.io', 'npm.acme.dev'], version: 1 } }))).toMatchObject({ version: 2 });
+    expect(registries()).toMatchObject({ hosts: ['acme.jfrog.io', 'npm.acme.dev'], version: 2 });
+    // The version is required: no list is saved over whatever happens to be current.
+    expect((await client.callTool({ name: 'set_package_registries', arguments: { hosts: [] } })).isError).toBe(true);
+    expect(registries()!.version).toBe(2);
+  });
+
   it("returns the validator's problems for a change that cannot be published", async () => {
     const client = await setup().connect(['config:write']);
     const out = data(await client.callTool({ name: 'set_workflow', arguments: { workflow: 'fix', label: 'fix', timeout_minutes: 1440, max_revisions: 20 } }));
@@ -164,10 +222,10 @@ describe('config tools', () => {
     const args = { repository: 'acme/app', auto_merge: { method: 'squash' } };
     const preview = data(await client.callTool({ name: 'set_repository', arguments: args }));
     expect(preview).toMatchObject({ autoMergeTurnedOn: ['acme/app'], needs: 'confirm_auto_merge: true' });
-    const refused = await client.callTool({ name: 'set_repository', arguments: { ...args, confirm: true } });
+    const refused = await client.callTool({ name: 'set_repository', arguments: { ...args, confirm: true, base_version: 3 } });
     expect(text(refused)).toBe('Confirm turning on auto-merge for acme/app');
     expect(published).toEqual([]);
-    expect(data(await client.callTool({ name: 'set_repository', arguments: { ...args, confirm: true, confirm_auto_merge: true } }))).toMatchObject({ published: true });
+    expect(data(await client.callTool({ name: 'set_repository', arguments: { ...args, confirm: true, base_version: 3, confirm_auto_merge: true } }))).toMatchObject({ published: true });
   });
 
   it('refuses to remove a team a workflow uses, and to edit an operator-written config', async () => {
