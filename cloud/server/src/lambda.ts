@@ -171,7 +171,7 @@ const oauth = mcpKeyStore && /^https:\/\/[A-Za-z0-9.-]+$/.test(publicOrigin)
 
 const app = createApp({
   ...(mcpKeyStore
-    ? { mcpKeys: createMcpKeyService({ keys: mcpKeyStore }),
+    ? { mcpKeys: createMcpKeyService({ keys: mcpKeyStore, oauth }),
         mcp: { keys: mcpKeyStore, allowedOrigins: mcpAllowedOrigins, ...(userPoolId ? { directory: cognitoDirectory(userPoolId) } : {}), ...(oauth ? { oauth } : {}) } }
     : {}),
   resolveCaller: async (c) => {

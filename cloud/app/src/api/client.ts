@@ -233,6 +233,10 @@ export interface McpKeysView {
   scopes: string[];
   defaultDays: number;
   maxDays: number;
+  /** Whether apps can connect with OAuth at all: Claude Code's sign-in without a key needs only this. */
+  oauth: boolean;
+  /** Whether the Claude app's custom connectors can: OAuth is on and Claude's callback is allowed. */
+  claudeConnectorAvailable: boolean;
 }
 
 export interface AgentKeysView {

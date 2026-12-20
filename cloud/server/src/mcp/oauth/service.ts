@@ -5,7 +5,7 @@ import { MCP_SCOPES, expandScopes, isMcpScope, type Grant } from '../grant.js';
 import {
   DEFAULT_MCP_KEY_DAYS, MAX_MCP_KEY_DAYS, MAX_MCP_KEYS, MCP_KEY_SIGN_IN_WINDOW_MS, daysToMs, mcpKeyPrefix, type McpKey, type McpKeyStore,
 } from '../keys.js';
-import { ClientError, checkRegistration, isMetadataClientId, redirectMatches, type ResolvedClient } from './clients.js';
+import { ClientError, allowsClaudeConnector, checkRegistration, isMetadataClientId, redirectMatches, type ResolvedClient } from './clients.js';
 import type { AuthRequest, OAuthStore, OAuthToken } from './store.js';
 
 /**
@@ -116,6 +116,8 @@ export function createOAuth(deps: OAuthDeps) {
   };
 
   return {
+    /** Whether the Claude app's custom connectors can connect: its callback is allowed (clients.ts). */
+    claudeConnector: allowsClaudeConnector(deps.redirectUris),
     resource,
     resourceMetadataUrl,
 

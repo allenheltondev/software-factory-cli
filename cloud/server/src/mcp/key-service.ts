@@ -12,6 +12,10 @@ export interface McpKeysView {
   scopes: readonly string[];
   defaultDays: number;
   maxDays: number;
+  /** Whether apps can connect with OAuth at all (docs/mcp-server.md#connecting-with-oauth): Claude Code's loopback sign-in needs only this. */
+  oauth: boolean;
+  /** Whether the Claude app's custom connectors can: OAuth is on and one of Claude's callbacks is on the redirect allow list. */
+  claudeConnectorAvailable: boolean;
 }
 
 /**
@@ -19,13 +23,15 @@ export interface McpKeysView {
  * the person's own: no one else, an admin included, lists or revokes it. The plaintext is in the
  * answer to `create` and nowhere else.
  */
-export function createMcpKeyService({ keys, now = Date.now }: { keys: McpKeyStore; now?: () => number }) {
+export function createMcpKeyService({ keys, oauth, now = Date.now }: { keys: McpKeyStore; oauth?: { claudeConnector: boolean } | undefined; now?: () => number }) {
   const view = async (sub: string): Promise<McpKeysView> => ({
     keys: (await keys.list(sub)).map(publicMcpKey),
     max: MAX_MCP_KEYS,
     scopes: MCP_SCOPES,
     defaultDays: DEFAULT_MCP_KEY_DAYS,
     maxDays: MAX_MCP_KEY_DAYS,
+    oauth: oauth !== undefined,
+    claudeConnectorAvailable: oauth?.claudeConnector === true,
   });
   const invalid = (message: string) => new FlowError('invalid_mcp_key', 400, message);
   return {

@@ -15,17 +15,17 @@ const ORIGIN = 'https://updraft.test';
 const CLAUDE = DEFAULT_REDIRECT_URIS[0]!;
 const CIMD = 'https://client.example.com/oauth/client.json';
 
-function setup({ authTime = () => Math.floor(Date.now() / 1000) - 60, cimd }: { authTime?: () => number; cimd?: Record<string, unknown> } = {}) {
+function setup({ authTime = () => Math.floor(Date.now() / 1000) - 60, cimd, redirectUris = DEFAULT_REDIRECT_URIS }: { authTime?: () => number; cimd?: Record<string, unknown>; redirectUris?: string[] } = {}) {
   const keys = createMemoryMcpKeyStore();
   const store = createMemoryOAuthStore();
   const fetchDoc: FetchLike = async (url) => (url === CIMD && cimd ? new Response(JSON.stringify(cimd), { headers: { 'content-type': 'application/json' } }) : new Response('nope', { status: 404 }));
   const oauth = createOAuth({
-    origin: ORIGIN, store, keys, redirectUris: DEFAULT_REDIRECT_URIS, log: () => undefined,
-    metadataClient: metadataClients({ fetch: fetchDoc, resolve: async (h) => (h === 'client.example.com' ? ['93.184.216.34'] : ['10.0.0.5']), allowed: DEFAULT_REDIRECT_URIS }),
+    origin: ORIGIN, store, keys, redirectUris, log: () => undefined,
+    metadataClient: metadataClients({ fetch: fetchDoc, resolve: async (h) => (h === 'client.example.com' ? ['93.184.216.34'] : ['10.0.0.5']), allowed: redirectUris }),
   });
   const person = (): Caller => ({ sub: 'user-1', email: 'pat@example.com', username: 'pat', authTime: authTime() });
   const github = { status: async () => ({ configured: true, linked: null, tenants: [] }) } as unknown as GitHubFlows;
-  const app = createApp({ resolveCaller: () => person(), github, mcpKeys: createMcpKeyService({ keys }), mcp: { keys, oauth, allowedOrigins: [], directory: { mayUse: async () => true }, log: () => undefined } });
+  const app = createApp({ resolveCaller: () => person(), github, mcpKeys: createMcpKeyService({ keys, oauth }), mcp: { keys, oauth, allowedOrigins: [], directory: { mayUse: async () => true }, log: () => undefined } });
   const fetchApp = async (input: string | URL | Request, init?: RequestInit) => app.fetch(new Request(input, init));
   return { app, keys, store, oauth, fetchApp };
 }
@@ -74,6 +74,23 @@ describe('OAuth discovery', () => {
   });
 });
 
+describe("the keys page's connection flags", () => {
+  it('says the Claude app cannot connect when a custom allow list leaves out its callbacks, though OAuth stays on for loopback', async () => {
+    const s = setup({ redirectUris: ['https://assistant.example.com/oauth/callback'] });
+    expect(await (await s.app.request('/api/v1/mcp-keys')).json()).toMatchObject({ oauth: true, claudeConnectorAvailable: false });
+    // The server agrees: Claude's callback is refused, a loopback one (Claude Code) is not.
+    expect((await register(s.app, CLAUDE)).body.error).toBe('invalid_redirect_uri');
+    expect((await register(s.app, 'http://127.0.0.1:33418/callback')).res.status).toBe(201);
+  });
+
+  it('offers the Claude app with either Claude callback allowed, and reports no OAuth without the OAuth server', async () => {
+    const s = setup({ redirectUris: ['https://claude.com/api/mcp/auth_callback'] });
+    expect(await (await s.app.request('/api/v1/mcp-keys')).json()).toMatchObject({ oauth: true, claudeConnectorAvailable: true });
+    const view = await createMcpKeyService({ keys: createMemoryMcpKeyStore() }).list({ sub: 'user-1' } as Caller);
+    expect(view).toMatchObject({ oauth: false, claudeConnectorAvailable: false });
+  });
+});
+
 describe('client registration', () => {
   it('registers a public client for an allowed redirect, whatever authentication it asked for', async () => {
     const { res, body } = await register(setup().app);
@@ -114,7 +131,8 @@ describe('connecting', () => {
     expect(tools.every((t) => t.annotations?.readOnlyHint === true)).toBe(true);
 
     // The connection is listed with the person's keys, and is no key itself.
-    const keys = (await (await s.app.request('/api/v1/mcp-keys')).json()) as { keys: { kind?: string; label: string; returnsTo?: string; keyId: string }[] };
+    const keys = (await (await s.app.request('/api/v1/mcp-keys')).json()) as { oauth: boolean; keys: { kind?: string; label: string; returnsTo?: string; keyId: string }[] };
+    expect(keys).toMatchObject({ oauth: true, claudeConnectorAvailable: true });
     expect(keys.keys).toEqual([expect.objectContaining({ kind: 'oauth', label: 'Claude', returnsTo: 'claude.ai' })]);
     expect(await verifyMcpKey(`updraft_mcp_${keys.keys[0]!.keyId}.${'0'.repeat(64)}`, { keys: s.keys })).toBeNull();
 
