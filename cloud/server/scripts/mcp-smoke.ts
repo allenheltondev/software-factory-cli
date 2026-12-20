@@ -2,8 +2,8 @@
 //
 //   UPDRAFT_MCP_URL=https://updraft.<domain>/api/mcp UPDRAFT_MCP_KEY=updraft_mcp_... npm run mcp-smoke -w @updraft-cloud/server
 //
-// Connects, calls whoami and whats_running, lists the tools, and checks that a key without
-// jobs:write is offered no tool that starts, stops or changes anything. Use a short-lived
+// Connects, calls whoami and whats_running, lists the tools, and checks that a key with no write
+// scope is offered no tool that starts, stops or changes anything. Use a short-lived
 // all:read key, and revoke it after.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
