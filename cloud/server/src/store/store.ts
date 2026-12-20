@@ -31,14 +31,27 @@ export class NativeEnqueueRejectedError extends Error {
   }
 }
 
-export type OAuthKind = 'link' | 'install';
+export type OAuthKind = 'link' | 'install' | 'start';
+
+/** What a `start` authorization is for: apply a trigger label to an issue as the user (flows/github.ts). */
+export interface StartIntent {
+  installationId: number;
+  /** OWNER/REPO, lower-case, as the dispatch rules key it. */
+  repository: string;
+  repositoryId: number;
+  issue: number;
+  /** Lower-case, as the dispatch rules hold it. */
+  label: string;
+}
 
 export interface OAuthState {
   state: string;
   sub: string;
   kind: OAuthKind;
-  /** PKCE verifier (link only: the install flow's authorization carries no challenge). */
+  /** PKCE verifier (link and start: the install flow's authorization carries no challenge). */
   codeVerifier?: string;
+  /** For `start` only. */
+  start?: StartIntent;
   /** Epoch ms. */
   expiresAt: number;
 }

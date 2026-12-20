@@ -421,10 +421,14 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       const s: OAuthState = {
         state: String(a.state),
         sub: String(a.sub),
-        kind: a.kind === 'install' ? 'install' : 'link',
+        kind: a.kind === 'install' || a.kind === 'start' ? a.kind : 'link',
         expiresAt: Number(a.expiresAt),
       };
       if (typeof a.codeVerifier === 'string') s.codeVerifier = a.codeVerifier;
+      const st = a.start as Record<string, unknown> | undefined;
+      if (st && typeof st === 'object') {
+        s.start = { installationId: Number(st.installationId), repository: String(st.repository), repositoryId: Number(st.repositoryId), issue: Number(st.issue), label: String(st.label) };
+      }
       return s;
     },
 
