@@ -435,6 +435,29 @@ estimated cost. Mistral Studio records billed usage and applied credits.
 
 1. **AWS accounts.** Staging and Production are separate accounts, and both need rsc-core deployed. The template reads `/readysetcloud/auth/user-pool-id` and `/readysetcloud/auth/user-pool-arn` from SSM.
 2. **Deploy role.** In each account, create an IAM role that this repository can assume through GitHub OIDC. Its trust policy should be scoped to `repo:allenheltondev/software-factory-cli:environment:<Production|Staging>`. It needs permission to deploy this stack: CloudFormation, Lambda, API Gateway, IAM roles for the function, S3, CloudFront, ACM, Route 53 records in the zone, DynamoDB, Cognito user pool clients, SSM read, CloudWatch Logs, and the SAM managed bucket.
+
+   It also needs to attach the MCP endpoint's Lambda@Edge function (`McpAuthHeaderEdgeFunction`,
+   docs/mcp-server.md) to the distribution. Without this, the stack update fails on
+   `AppDistribution` with "Lambda@Edge cannot enable replication" and rolls back. `<account>` is
+   that account's id:
+
+   ```json
+   {
+     "Effect": "Allow",
+     "Action": ["lambda:GetFunction", "lambda:EnableReplication*", "lambda:DisableReplication*"],
+     "Resource": "arn:aws:lambda:us-east-1:<account>:function:*-McpAuthHeaderEdgeFunction-*"
+   },
+   {
+     "Effect": "Allow",
+     "Action": "iam:CreateServiceLinkedRole",
+     "Resource": "arn:aws:iam::<account>:role/aws-service-role/replicator.lambda.amazonaws.com/AWSServiceRoleForLambdaReplicator",
+     "Condition": { "StringLike": { "iam:AWSServiceName": "replicator.lambda.amazonaws.com" } }
+   }
+   ```
+
+   The function ARN without a version also covers each published version (`…:1`, `…:2`), since
+   IAM matches `*` across the `:`. The service-linked role is created once per account, the first
+   time any Lambda@Edge function is attached.
 3. **GitHub environments** (Settings > Environments):
    - `Production`: secret `AWS_DEPLOYMENT_ROLE_ARN`, and variable `HOSTED_ZONE_ID` set to the readysetcloud.io hosted zone id.
    - `Staging`: secret `AWS_DEPLOYMENT_ROLE_ARN`.
