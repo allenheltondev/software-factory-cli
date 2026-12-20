@@ -3,7 +3,7 @@ import type { Caller } from '../../caller.js';
 import { FlowError } from '../../flows/github.js';
 import { MCP_SCOPES, expandScopes, isMcpScope, type Grant } from '../grant.js';
 import {
-  DEFAULT_MCP_KEY_DAYS, MAX_MCP_KEY_DAYS, MAX_MCP_KEYS, MCP_KEY_SIGN_IN_WINDOW_MS, daysToMs, mcpKeyPrefix, type McpKey, type McpKeyStore,
+  DEFAULT_MCP_KEY_DAYS, MAX_MCP_KEY_DAYS, MAX_MCP_KEYS, daysToMs, mcpKeyPrefix, type McpKey, type McpKeyStore,
 } from '../keys.js';
 import { ClientError, allowsClaudeConnector, checkRegistration, isMetadataClientId, redirectMatches, type ResolvedClient } from './clients.js';
 import type { AuthRequest, OAuthStore, OAuthToken } from './store.js';
@@ -19,7 +19,7 @@ import type { AuthRequest, OAuthStore, OAuthToken } from './store.js';
  *  2. The client registers (RFC 7591), or names a Client ID Metadata Document as its client id.
  *  3. /api/oauth/authorize checks the client, its redirect URI and PKCE (S256, required), keeps the
  *     request for ten minutes and sends the browser to the console's /connect page.
- *  4. There the person, signed in within 15 minutes, sees the client and where the code goes,
+ *  4. There the signed-in person sees the client and where the code goes,
  *     chooses scopes and how long the connection lasts, and approves or denies.
  *  5. Approving makes the connection (an assistant key row of kind `oauth`: listed, capped and
  *     revoked with the person's keys) and sends back a one-time code, good for a minute.
@@ -255,9 +255,11 @@ export function createOAuth(deps: OAuthDeps) {
 
     /** The person approves: the connection is made, and the browser goes back to the client with a code. */
     async approve(caller: Caller, requestId: string, raw: unknown): Promise<{ redirect: string }> {
-      if (!caller.username || !caller.authTime || now() - caller.authTime * 1000 > MCP_KEY_SIGN_IN_WINDOW_MS) {
-        throw new FlowError('sign_in_again', 403, 'For your security, sign out and sign in again, then approve the connection within 15 minutes');
-      }
+      // Any signed-in session may approve. Unlike creating a key, which shows a secret, approving
+      // hands nothing to the page: the code goes only to an allow-listed redirect the person sees,
+      // they choose the scopes, and the connection is listed and removable at once. Asking for a
+      // fresh sign-in here refused nearly every real connection, since a console session is older.
+      if (!caller.username) throw new FlowError('sign_in_again', 403, 'Sign out and sign in again to connect an assistant');
       const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
       const scopes = Array.isArray(body.scopes) ? [...new Set(body.scopes)] : [];
       if (scopes.length === 0 || !scopes.every(isMcpScope)) throw new FlowError('invalid_mcp_key', 400, `Choose one or more scopes: ${MCP_SCOPES.join(', ')}`);

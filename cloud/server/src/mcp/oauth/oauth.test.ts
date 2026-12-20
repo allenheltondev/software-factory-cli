@@ -211,19 +211,24 @@ describe('connecting', () => {
     expect(unknown.headers.get('location')).toMatch(new RegExp(`^${ORIGIN}/connect\\?error=invalid_client`));
   });
 
-  it('tells the client when the person denies, and needs a recent sign-in to approve', async () => {
-    const stale = setup({ authTime: () => Math.floor(Date.now() / 1000) - 3600 });
-    const { body: client } = await register(stale.app);
+  it('tells the client when the person denies, and only once', async () => {
+    const s = setup();
+    const { body: client } = await register(s.app);
     const { challenge } = pkce();
-    const go = await stale.app.request(`/api/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: client.client_id!, redirect_uri: CLAUDE, code_challenge: challenge, code_challenge_method: 'S256' })}`);
+    const go = await s.app.request(`/api/oauth/authorize?${new URLSearchParams({ response_type: 'code', client_id: client.client_id!, redirect_uri: CLAUDE, code_challenge: challenge, code_challenge_method: 'S256' })}`);
     const requestId = new URL(go.headers.get('location')!).searchParams.get('request')!;
-    const refused = await stale.app.request(`/api/v1/oauth/requests/${requestId}/approve`, json({ scopes: ['all:read'] }));
-    expect(refused.status).toBe(403);
-    expect(((await refused.json()) as { error: string }).error).toBe('sign_in_again');
-    const denied = (await (await stale.app.request(`/api/v1/oauth/requests/${requestId}/deny`, { method: 'POST' })).json()) as { redirect: string };
+    const denied = (await (await s.app.request(`/api/v1/oauth/requests/${requestId}/deny`, { method: 'POST' })).json()) as { redirect: string };
     expect(new URL(denied.redirect).searchParams.get('error')).toBe('access_denied');
     // Answered once: the request is gone.
-    expect((await stale.app.request(`/api/v1/oauth/requests/${requestId}/approve`, json({ scopes: ['all:read'] }))).status).toBe(403);
+    expect((await s.app.request(`/api/v1/oauth/requests/${requestId}/approve`, json({ scopes: ['all:read'] }))).status).toBe(404);
+  });
+
+  it('lets a session signed in hours ago approve, as a long-open console tab would', async () => {
+    const s = setup({ authTime: () => Math.floor(Date.now() / 1000) - 8 * 3600 });
+    const { body: client } = await register(s.app, MUSE_CALLBACK);
+    const { back, code } = await approveFlow(s, client.client_id!, { redirect: MUSE_CALLBACK });
+    expect(back.origin + back.pathname).toBe(MUSE_CALLBACK);
+    expect(code).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('connects a Client ID Metadata Document client, showing its verified host', async () => {

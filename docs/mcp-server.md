@@ -102,8 +102,9 @@ in with their Ready, Set, Cloud account. No key is copied anywhere.
    must be the endpoint (RFC 8707). It redirects to the console's `/connect` page, where the
    signed-in person sees the app's name (for a registered client, marked as unchecked; for a
    metadata client, the host that publishes it), where it returns to, and chooses scopes
-   (what the app asked for, else `all:read`) and how many days it lasts. As with keys, approving
-   needs a sign-in within the last 15 minutes. Errors before a trusted redirect is known are shown
+   (what the app asked for, else `all:read`) and how many days it lasts. Any signed-in session
+   may approve: unlike creating a key, approving shows no secret, and the code goes only to an
+   allowed redirect the page names. Errors before a trusted redirect is known are shown
    on that page, never sent to an unchecked redirect.
 4. **Tokens.** Approving makes a one-time code good for 60 seconds. `POST /api/oauth/token`
    exchanges it (with the PKCE verifier) for an access token (`updraft_mcp_at_…`, 1 hour) and a
