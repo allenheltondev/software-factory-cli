@@ -47,11 +47,15 @@ export interface OnBehalfOf {
 }
 
 /**
- * A trigger label the console asked the App to apply (flows/github.ts, startIssue). The launcher
- * takes it for the `issues.labeled` delivery whose sender is the App's bot, so the job counts as
- * started by `requestedBy`. Unclaimed, it lasts CONSOLE_START_TTL_MS; the first delivery to take
- * it keeps it (a queued, parked or redelivered launch of that delivery takes it again), and no
- * other delivery can.
+ * A trigger label the console asked the App to apply (flows/github.ts, startIssue). Two records:
+ *
+ * - pending, one per issue and label: reserved by one request at a time (putConsoleStart answers
+ *   false while another's is live), and removed only by the request that made it (dropConsoleStart,
+ *   by `requestId`), so overlapping starts neither replace nor delete each other's;
+ * - taken, one per delivery: the launcher moves the pending record there for the `issues.labeled`
+ *   delivery whose sender is the App's bot (takeConsoleStart), in one transaction, so only one
+ *   delivery can take it. A queued, parked or redelivered launch of that delivery finds it there;
+ *   the issue's pending slot is free again for a later start.
  */
 export interface ConsoleStart {
   installationId: number;
@@ -61,9 +65,11 @@ export interface ConsoleStart {
   label: string;
   /** The GitHub login of the member who asked (lower-case). */
   requestedBy: string;
-  /** Epoch ms: unclaimed, it is gone after this. */
+  /** Which console request made it: only that request may drop it. */
+  requestId: string;
+  /** Epoch ms: pending, it is gone after this. */
   expiresAt: number;
-  /** The delivery that took it. */
+  /** The delivery that took it (taken records only). */
   deliveryId?: string;
 }
 
@@ -814,15 +820,15 @@ export interface Store {
    * The claim is held by `jobId`, the job started for it.
    */
   claimDelivery(installationId: number, deliveryId: string, expiresAt: number, jobId: string): Promise<boolean>;
-  /** Records a console start (replacing an unclaimed one for the same issue and label). */
-  putConsoleStart(start: ConsoleStart): Promise<void>;
+  /** Reserves a pending console start: false while another request's for the same issue and label is live (not expired at `now`). */
+  putConsoleStart(start: ConsoleStart, now: number): Promise<boolean>;
   /**
-   * The console start for this issue and label, for `deliveryId`: taken when unclaimed and not
-   * expired, or already taken by this same delivery. null otherwise.
+   * The console start `deliveryId` took for this issue and label: the one it took before, or the
+   * live pending one, which it takes now (one delivery only). null when there is neither.
    */
   takeConsoleStart(installationId: number, repositoryId: number, issue: number, label: string, deliveryId: string, now: number): Promise<ConsoleStart | null>;
-  /** Removes an unclaimed console start (the label could not be applied). */
-  dropConsoleStart(installationId: number, repositoryId: number, issue: number, label: string): Promise<void>;
+  /** Removes a pending console start, only if it is still this request's (the label could not be applied). */
+  dropConsoleStart(installationId: number, repositoryId: number, issue: number, label: string, requestId: string): Promise<void>;
   /**
    * The broker's `start`, in one transaction: the job holds its delivery's claim and its slots
    * until `holdUntil` (epoch ms), taking back any that ran out and nobody took, is charged its
@@ -968,7 +974,8 @@ export function finishFields(job: Pick<Job, 'startedAt' | 'microvmId'>, finish: 
 /** In-memory Store for tests and local dev without AWS. `ttl` is recorded as DynamoDB would hold it. */
 export function createMemoryStore(): Store & { ttlOf(installationId: number): { tenant?: number; members: (number | undefined)[] } } {
   const states = new Map<string, OAuthState>();
-  const consoleStarts = new Map<string, ConsoleStart>();
+  const pendingStarts = new Map<string, ConsoleStart>();
+  const takenStarts = new Map<string, ConsoleStart>();
   const links = new Map<string, GitHubLink>();
   const owners = new Map<number, string>();
   const offers = new Map<string, InstallationOffer>();
@@ -1187,23 +1194,27 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const c = configs.get(`${id}/${version}`);
       return c ? { ...c } : null;
     },
-    async putConsoleStart(start) {
+    async putConsoleStart(start, at) {
       const key = consoleStartKey(start.installationId, start.repositoryId, start.issue, start.label);
-      if (consoleStarts.get(key)?.deliveryId !== undefined) consoleStarts.delete(key);
-      consoleStarts.set(key, { ...start });
+      const live = pendingStarts.get(key);
+      if (live && live.expiresAt > at) return false;
+      pendingStarts.set(key, { ...start });
+      return true;
     },
     async takeConsoleStart(id, repositoryId, issue, label, deliveryId, at) {
       const key = consoleStartKey(id, repositoryId, issue, label);
-      const found = consoleStarts.get(key);
-      if (!found) return null;
-      if (found.deliveryId !== undefined) return found.deliveryId === deliveryId ? { ...found } : null;
-      if (found.expiresAt <= at) return null;
-      found.deliveryId = deliveryId;
-      return { ...found };
+      const taken = takenStarts.get(`${id}/${deliveryId}`);
+      if (taken) return consoleStartKey(taken.installationId, taken.repositoryId, taken.issue, taken.label) === key ? { ...taken } : null;
+      const pending = pendingStarts.get(key);
+      if (!pending || pending.expiresAt <= at) return null;
+      pendingStarts.delete(key);
+      const out = { ...pending, deliveryId };
+      takenStarts.set(`${id}/${deliveryId}`, out);
+      return { ...out };
     },
-    async dropConsoleStart(id, repositoryId, issue, label) {
+    async dropConsoleStart(id, repositoryId, issue, label, requestId) {
       const key = consoleStartKey(id, repositoryId, issue, label);
-      if (consoleStarts.get(key)?.deliveryId === undefined) consoleStarts.delete(key);
+      if (pendingStarts.get(key)?.requestId === requestId) pendingStarts.delete(key);
     },
     async claimDelivery(id, deliveryId, expiresAt, jobId) {
       const key = `${id}/${deliveryId}`;

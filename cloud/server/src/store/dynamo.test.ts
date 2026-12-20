@@ -42,10 +42,9 @@ function fakeTable() {
     if (expr === 'native.generation = :old AND tokenHash = :previous AND attribute_not_exists(microvmId) AND attribute_not_exists(startedAt) AND attribute_not_exists(stopRequestedAt) AND #status = :launched') return (item?.native as Item | undefined)?.generation === values[':old'] && item?.tokenHash === values[':previous'] && item?.microvmId === undefined && item?.startedAt === undefined && item?.stopRequestedAt === undefined && item?.status === values[':launched'];
     if (expr === 'installationId = :installation AND #status = :launched AND attribute_not_exists(stopRequestedAt) AND attribute_not_exists(microvmId) AND attribute_exists(launchingAt) AND expiresAt > :at AND imageVersion = :image') return !!item && item.installationId === values[':installation'] && item.status === values[':launched'] && item.stopRequestedAt === undefined && item.microvmId === undefined && item.launchingAt !== undefined && Number(item.expiresAt) > Number(values[':at']) && item.imageVersion === values[':image'];
     if (expr === 'installationId = :installation AND attribute_not_exists(releasedAt) AND attribute_not_exists(#stop)') return item?.installationId === values[':installation'] && item?.releasedAt === undefined && item?.stop === undefined;
-    if (expr === 'attribute_exists(pk) AND ((attribute_not_exists(deliveryId) AND expiresAt > :now) OR deliveryId = :d)') {
-      return !!item && ((item.deliveryId === undefined && Number(item.expiresAt) > Number(values[':now'])) || item.deliveryId === values[':d']);
-    }
-    if (expr === 'attribute_not_exists(deliveryId)') return !item || item.deliveryId === undefined;
+    if (expr === 'attribute_not_exists(pk) OR expiresAt <= :now') return !item || Number(item.expiresAt) <= Number(values[':now']);
+    if (expr === 'requestId = :r AND expiresAt > :now') return !!item && item.requestId === values[':r'] && Number(item.expiresAt) > Number(values[':now']);
+    if (expr === 'requestId = :r') return !!item && item.requestId === values[':r'];
     if (expr === 'attribute_exists(#stop)') return item?.stop !== undefined;
     if (expr === 'attribute_not_exists(pk) OR (jobId = :job AND #at = :pat)') return !item || (item.jobId === values[':job'] && item.at === values[':pat']);
     if (expr === 'jobId = :job AND #at = :pat') return !!item && item.jobId === values[':job'] && item.at === values[':pat'];
@@ -988,23 +987,36 @@ describe('dynamo store: delivery claims and finished jobs (review fixes on #80)'
   });
   const LATER = Date.now() + 3_600_000;
 
-  it('a console start is taken by one delivery, kept for it, and dropped only while untaken', async () => {
+  it('a console start is reserved by one request, taken by one delivery, and dropped only by its own request', async () => {
     const table = fakeTable();
     const store = createDynamoStore('T', table.client);
     const now = Date.now();
-    const start = { installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy: 'pat', expiresAt: now + 60_000 };
-    await store.putConsoleStart(start);
-    expect(await store.takeConsoleStart(55, 9, 12, 'Updraft', 'd-1', now)).toEqual({ ...start, deliveryId: 'd-1' });
-    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-2', now)).toBeNull();
-    // The same delivery again (queued, parked or redelivered), even after the unclaimed window.
-    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-1', now + 120_000)).toMatchObject({ requestedBy: 'pat' });
-    await store.dropConsoleStart(55, 9, 12, 'updraft');
-    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-1', now)).toMatchObject({ requestedBy: 'pat' });
+    const start = { installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy: 'pat', requestId: 'r-pat', expiresAt: now + 60_000 };
 
-    await store.putConsoleStart({ ...start, issue: 13 });
-    expect(await store.takeConsoleStart(55, 9, 13, 'updraft', 'd-3', now + 60_000)).toBeNull(); // expired
-    await store.dropConsoleStart(55, 9, 13, 'updraft');
-    expect(await store.takeConsoleStart(55, 9, 13, 'updraft', 'd-3', now)).toBeNull(); // dropped
+    // Two overlapping starts: the second is refused, and cannot drop the first.
+    expect(await store.putConsoleStart(start, now)).toBe(true);
+    expect(await store.putConsoleStart({ ...start, requestedBy: 'sam', requestId: 'r-sam' }, now)).toBe(false);
+    await store.dropConsoleStart(55, 9, 12, 'updraft', 'r-sam');
+    expect(table.items.get('CONSOLESTART#55#9#12#updraft|PENDING')).toMatchObject({ requestedBy: 'pat', requestId: 'r-pat' });
+
+    // Taken by one delivery, in one move; again by the same delivery (queued, parked, redelivered), never by another.
+    expect(await store.takeConsoleStart(55, 9, 12, 'Updraft', 'd-1', now)).toEqual({ ...start, deliveryId: 'd-1' });
+    expect(table.items.has('CONSOLESTART#55#9#12#updraft|PENDING')).toBe(false);
+    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-2', now)).toBeNull();
+    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'd-1', now + 120_000)).toMatchObject({ requestedBy: 'pat' });
+    expect(await store.takeConsoleStart(55, 9, 13, 'updraft', 'd-1', now)).toBeNull(); // another issue's: not this delivery's
+
+    // A late failure of the first request drops nothing: its start was taken, and a newer one is someone else's.
+    expect(await store.putConsoleStart({ ...start, requestedBy: 'sam', requestId: 'r-sam' }, now)).toBe(true);
+    await store.dropConsoleStart(55, 9, 12, 'updraft', 'r-pat');
+    expect(table.items.get('CONSOLESTART#55#9#12#updraft|PENDING')).toMatchObject({ requestedBy: 'sam' });
+    await store.dropConsoleStart(55, 9, 12, 'updraft', 'r-sam');
+    expect(table.items.has('CONSOLESTART#55#9#12#updraft|PENDING')).toBe(false);
+
+    // An expired pending start is taken by no one, and a new request may replace it.
+    await store.putConsoleStart({ ...start, issue: 14 }, now);
+    expect(await store.takeConsoleStart(55, 9, 14, 'updraft', 'd-3', now + 60_000)).toBeNull();
+    expect(await store.putConsoleStart({ ...start, issue: 14, requestId: 'r-new', expiresAt: now + 180_000 }, now + 60_000)).toBe(true);
   });
 
   it('a claim is released only by the job holding it, and releasing again is harmless', async () => {

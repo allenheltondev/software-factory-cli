@@ -322,9 +322,10 @@ export interface LaunchRequest {
   /** A retry from the console (jobs/retry.ts): the job requeues the event's failed jobs in the shared state before it runs. */
   retry?: boolean;
   /**
-   * For a console retry only (jobs/retry.ts): the job it retries was started from the console, by
-   * this member, through a label the App applied. A webhook delivery never carries it: the
-   * launcher finds that out itself, from the console start the delivery takes (consoleStarter).
+   * For a console retry (jobs/retry.ts) or a queued entry's admission (jobs/queue.ts) only: the job
+   * was started from the console, by this member, through a label the App applied, as the launcher
+   * found when it first saw the delivery. A webhook delivery never carries it: the launcher finds
+   * that out itself, from the console start the delivery takes (consoleStarter).
    */
   onBehalfOf?: OnBehalfOf;
   retryRuntime?: { workerId?: string; logins?: NativeProvider[]; resumeOf?: string };
@@ -860,7 +861,9 @@ export function createLauncher(deps: LaunchDeps) {
       };
       try {
         out = await queue!.enqueue({
-          request: req, jobId, repository: decision.repository, repositoryId: decision.repositoryId,
+          request: req, jobId,
+          // A console start queues as the member who asked, never as the App's bot that applied the label.
+          ...(onBehalfOf ? { sender: onBehalfOf.actor, onBehalfOf } : {}), repository: decision.repository, repositoryId: decision.repositoryId,
           ...(decision.issue !== undefined ? { issue: decision.issue } : {}),
           ...(decision.pullRequest !== undefined ? { pullRequest: decision.pullRequest } : {}),
           ...(workflowIssue !== undefined ? { workflowIssue } : {}),

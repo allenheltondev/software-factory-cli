@@ -136,6 +136,33 @@ describe('the admission queue', () => {
     await setup(55);
   });
 
+  it('a console start that waits for capacity stays the member\'s: queued as them, and admitted as them', async () => {
+    const BOT = 'updraft-test[bot]';
+    const launch = createLauncher(deps());
+    const dispatcher = dispatcherFor(launch);
+    const a = await launch(request(1, 'delivery-a'));
+    expect(a).toMatchObject({ disposition: 'launched' });
+
+    // The App applied the label at Pat's request (an allowed actor, as the console checked).
+    await store.putConsoleStart({ installationId: 55, repositoryId: 9, issue: 2, label: 'updraft', requestedBy: 'pat', requestId: 'r-1', expiresAt: clock + 60_000 }, clock);
+    const botLabel = request(2, 'delivery-b');
+    botLabel.payload.sender = { login: BOT };
+    botLabel.body = JSON.stringify(botLabel.payload);
+    const b = await launch({ ...botLabel, appBot: BOT });
+    expect(b).toMatchObject({ disposition: 'queued', reason: 'concurrent_jobs' });
+    const entry = await queue.get(55, b.jobId!);
+    expect(entry).toMatchObject({ sender: 'pat', onBehalfOf: { actor: 'pat', via: BOT } });
+    // The webhook is kept as GitHub sent it.
+    expect(JSON.parse(events[entry!.eventKey]!)).toMatchObject({ sender: { login: BOT } });
+
+    // Long after the console start's own window, admission launches it as the same member.
+    clock += 2 * 60 * 60 * 1000;
+    await finish(a.jobId!);
+    expect(await dispatcher.dispatch()).toMatchObject({ admitted: 1 });
+    expect(await store.getJob(b.jobId!)).toMatchObject({ sender: 'pat', onBehalfOf: { actor: 'pat', via: BOT } });
+    expect(JSON.parse(runs[1]!.runHookPayload)).toMatchObject({ onBehalfOf: { actor: 'pat', via: BOT } });
+  });
+
   it('queues B and C while A runs, acknowledges them truthfully, and starts each once, in order, as capacity frees', async () => {
     const launch = createLauncher(deps());
     const dispatcher = dispatcherFor(launch);

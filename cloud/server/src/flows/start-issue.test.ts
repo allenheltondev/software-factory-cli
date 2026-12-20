@@ -13,10 +13,11 @@ const SETTINGS: AppSettings = {
   privateKey: privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(), clientSecret: 's', webhookSecret: 'w',
 };
 const PAT: Caller = { sub: 'sub-pat' };
+const SAM: Caller = { sub: 'sub-sam' };
 const NOW = Date.now();
 
 const rules: DispatchRules = dispatchRules({
-  dispatch: { allowedActors: ['pat'] },
+  dispatch: { allowedActors: ['pat', 'sam'] },
   repositories: {
     'acme/web': { id: 9, workflows: [{ trigger: { label: 'Updraft' } }] },
     'acme/quiet': { id: 10, workflows: [{ trigger: { label: 'updraft' } }] },
@@ -29,6 +30,8 @@ describe('starting an issue from the console', () => {
   let issue: { open: boolean; labels: string[]; pullRequest?: true };
   let calls: string[];
   let labelFails: boolean;
+  /** When set, applying the label waits for it (a slow GitHub). */
+  let labelGate: Promise<void> | null;
 
   const flows = () => {
     const api = {
@@ -42,6 +45,7 @@ describe('starting an issue from the console', () => {
         return issue;
       },
       async addIssueLabels(_t: string, repo: string, n: number, labels: string[]) {
+        if (labelGate) await labelGate;
         if (labelFails) throw new GitHubError(403, 'no');
         calls.push(`label:${repo}#${n}:${labels.join(',')}`);
       },
@@ -56,11 +60,17 @@ describe('starting an issue from the console', () => {
     store = createMemoryStore();
     calls = [];
     labelFails = false;
+    labelGate = null;
     issue = { open: true, labels: ['bug'] };
     await store.link(PAT.sub, { githubUserId: 1, githubLogin: 'Pat', linkedAt: '' });
+    await store.link(SAM.sub, { githubUserId: 2, githubLogin: 'Sam', linkedAt: '' });
     await store.putTenantWithMember(
       { installationId: 55, accountId: 900, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '', createdBy: PAT.sub },
       { installationId: 55, sub: PAT.sub, role: 'owner', githubUserId: 1, githubLogin: 'Pat', addedAt: '' },
+    );
+    await store.putTenantWithMember(
+      { installationId: 55, accountId: 900, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '', createdBy: PAT.sub },
+      { installationId: 55, sub: SAM.sub, role: 'owner', githubUserId: 2, githubLogin: 'Sam', addedAt: '' },
     );
     const v = await store.createConfigVersion(55, { sha256: 'x', files: [], publishedBy: 's', publishedAt: '', dispatch: rules });
     await store.markConfigReady(55, v as number);
@@ -107,6 +117,36 @@ describe('starting an issue from the console', () => {
     await refused({ repository: 'acme/web', issue: 12, label: 'updraft' }, 'not_startable');
     issue = { open: true, labels: ['UpDraft'] };
     await refused({ repository: 'acme/web', issue: 12, label: 'updraft' }, 'already_labeled');
+  });
+
+  it('keeps the first of two overlapping starts: the second is refused and cannot take it over', async () => {
+    let release!: () => void;
+    labelGate = new Promise((r) => { release = r; });
+    const f = flows();
+    // Both saw the issue unlabeled; Pat's request is still waiting on GitHub when Sam's arrives.
+    const first = f.startIssue(PAT, 55, { repository: 'acme/web', issue: 12, label: 'updraft' });
+    await new Promise((r) => setTimeout(r, 0));
+    const second = await f.startIssue(SAM, 55, { repository: 'acme/web', issue: 12, label: 'updraft' }).catch((e: unknown) => e);
+    expect(second).toBeInstanceOf(FlowError);
+    expect((second as FlowError).code).toBe('start_pending');
+    release();
+    expect(await first).toMatchObject({ requestedBy: 'Pat' });
+    expect(calls.filter((c) => c.startsWith('label:'))).toHaveLength(1);
+    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'delivery-1', NOW)).toMatchObject({ requestedBy: 'pat' });
+  });
+
+  it('a late failure drops only its own start, never the one that replaced it', async () => {
+    let release!: () => void;
+    labelGate = new Promise((r) => { release = r; });
+    labelFails = true;
+    const first = flows().startIssue(PAT, 55, { repository: 'acme/web', issue: 12, label: 'updraft' }).catch((e: unknown) => e);
+    await new Promise((r) => setTimeout(r, 0));
+    // Pat's start expired while GitHub was slow, and Sam started the issue meanwhile.
+    const lateNow = NOW + 11 * 60 * 1000;
+    expect(await store.putConsoleStart({ installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy: 'sam', requestId: 'r-sam', expiresAt: lateNow + 60_000 }, lateNow)).toBe(true);
+    release();
+    expect(((await first) as FlowError).code).toBe('label_failed');
+    expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'delivery-1', lateNow)).toMatchObject({ requestedBy: 'sam' });
   });
 
   it('drops the start when GitHub does not apply the label', async () => {

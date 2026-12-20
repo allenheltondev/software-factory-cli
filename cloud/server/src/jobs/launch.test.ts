@@ -91,7 +91,7 @@ describe('the launcher', () => {
     const BOT = 'updraft-test[bot]';
     const botRequest = (deliveryId = 'delivery-bot') => ({ ...request({ sender: { login: BOT } }, deliveryId), appBot: BOT });
     const recordStart = (requestedBy = 'pat', expiresAt = NOW + 60_000) =>
-      store.putConsoleStart({ installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy, expiresAt });
+      store.putConsoleStart({ installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy, requestId: `r-${requestedBy}`, expiresAt }, NOW - 60_000);
 
     it('starts the job as the member who asked, and tells the job so', async () => {
       await recordStart();

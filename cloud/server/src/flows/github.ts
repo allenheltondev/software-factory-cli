@@ -59,6 +59,7 @@ export type FlowErrorCode =
   | 'not_startable'
   | 'issue_not_found'
   | 'already_labeled'
+  | 'start_pending'
   | 'label_failed'
   // Insights (tenants/stats-service.ts).
   | 'state_newer'
@@ -510,11 +511,17 @@ export function createGitHubFlows({ store, github, loadSettings, now = () => Dat
         throw new FlowError('already_labeled', 409, `#${input.issue} already has the "${trigger.label}" label. To run it again, retry its job, or remove the label and start it again`);
       }
       const start = { installationId, repositoryId: rules.id, issue: input.issue, label: trigger.label };
-      await store.putConsoleStart({ ...start, requestedBy: login, expiresAt: now() + CONSOLE_START_TTL_MS });
+      // Reserved, not overwritten: a member who started this issue a moment ago (both saw it
+      // unlabeled) keeps their start, and this request is refused rather than take it over.
+      const requestId = randomToken();
+      if (!(await store.putConsoleStart({ ...start, requestedBy: login, requestId, expiresAt: now() + CONSOLE_START_TTL_MS }, now()))) {
+        throw new FlowError('start_pending', 409, `Someone started ${input.repository}#${input.issue} with "${trigger.label}" a moment ago; it is on its way`);
+      }
       try {
         await github.addIssueLabels!(token, repository, input.issue, [trigger.label]);
       } catch (err) {
-        await store.dropConsoleStart(start.installationId, start.repositoryId, start.issue, start.label).catch(() => {});
+        // Only this request's own start: never another's that replaced an expired one meanwhile.
+        await store.dropConsoleStart(start.installationId, start.repositoryId, start.issue, start.label, requestId).catch(() => {});
         if (err instanceof GitHubError) throw new FlowError('label_failed', 502, `GitHub did not apply the label (${err.status}); nothing was started`);
         throw err;
       }

@@ -45,8 +45,11 @@ export interface QueueEntry {
   action?: string;
   eventKey: string;
   label?: string;
+  /** Who started it: the webhook's sender, or the member a console start was for (`onBehalfOf`). */
   sender?: string;
   appBot?: string;
+  /** Started from the console: the App applied the label for `actor`. Handed back to the launch at admission. */
+  onBehalfOf?: import('../store/store.js').OnBehalfOf;
   /** The pull request head the event was about (a push or a check suite): stale once the pull request moves on. */
   headSha?: string;
   /** The execution route chosen at enqueue (`standard`, or the subscription worker's id). A change refuses the entry, never reroutes it. */

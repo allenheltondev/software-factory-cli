@@ -241,7 +241,15 @@ export interface QueueNotifier {
 }
 
 export interface EnqueueInput {
+  /** The webhook as GitHub sent it: kept unchanged, and launched again at admission. */
   request: Pick<LaunchRequest, 'installationId' | 'deliveryId' | 'eventName' | 'appBot' | 'body' | 'payload'>;
+  /**
+   * Who the launcher dispatched it as, when that is not the webhook's sender: the member a console
+   * start was for (the webhook's sender is then the App's bot). The entry's attribution.
+   */
+  sender?: string;
+  /** With `sender`: the console start, so admission launches it as the same member. */
+  onBehalfOf?: import('../store/store.js').OnBehalfOf;
   jobId: string;
   repository: string;
   repositoryId: number;
@@ -305,7 +313,7 @@ export function createAdmissionQueue(deps: {
       const eventKey = queueEventKey(input.request.installationId, input.jobId, req.deliveryId);
       // The event first: an entry never names a body that is not there.
       await deps.putEvent(eventKey, req.body);
-      const sender = req.payload.sender?.login;
+      const sender = input.sender ?? req.payload.sender?.login;
       const entry: QueueEntry = {
         jobId: input.jobId,
         installationId: req.installationId,
@@ -321,6 +329,7 @@ export function createAdmissionQueue(deps: {
         ...(input.label ? { label: input.label } : {}),
         ...(typeof sender === 'string' ? { sender: sender.slice(0, 100) } : {}),
         ...(req.appBot ? { appBot: req.appBot } : {}),
+        ...(input.onBehalfOf ? { onBehalfOf: input.onBehalfOf } : {}),
         ...(headSha ? { headSha } : {}),
         route: input.route,
         ...(input.logins?.length ? { logins: input.logins } : {}),
@@ -704,6 +713,7 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
     try {
       result = await deps.launch({
         installationId: e.installationId, deliveryId: e.deliveryId, eventName: e.eventName, ...(e.appBot ? { appBot: e.appBot } : {}),
+        ...(e.onBehalfOf ? { onBehalfOf: e.onBehalfOf } : {}),
         body, payload, jobId: e.jobId, ...(e.workflowIssue !== undefined ? { workflowIssue: e.workflowIssue } : {}),
         queued: { route: e.route, ...(e.logins ? { logins: e.logins } : {}) },
       });
