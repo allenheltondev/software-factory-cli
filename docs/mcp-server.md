@@ -82,8 +82,10 @@ in with their Ready, Set, Cloud account. No key is copied anywhere.
    That document (RFC 9728) names the resource and this origin as its authorization server, whose
    metadata is at `/.well-known/oauth-authorization-server` (RFC 8414). CloudFront sends
    `/.well-known/*` to the API. API Gateway renames a function's `WWW-Authenticate` header to
-   `x-amzn-Remapped-WWW-Authenticate`, so a CloudFront function on `/api/mcp`
-   (`McpAuthHeaderFunction`) puts it back.
+   `x-amzn-Remapped-WWW-Authenticate`, so a Lambda@Edge function on `/api/mcp`'s origin
+   response (`McpAuthHeaderEdgeFunction`) puts it back. It is Lambda@Edge because CloudFront
+   skips viewer-response functions when the origin answers 400 or higher. The deploy's smoke test
+   (`cloud/scripts/smoke.mjs`) checks the challenge through CloudFront.
 2. **Registration, either way.**
    - **Dynamic client registration** (RFC 7591): `POST /api/oauth/register`. Every client is
      public (`token_endpoint_auth_method: none`), whatever it asked for, and gets an
