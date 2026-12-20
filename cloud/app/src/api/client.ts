@@ -233,6 +233,8 @@ export interface McpKeysView {
   scopes: string[];
   defaultDays: number;
   maxDays: number;
+  /** Whether apps can connect with OAuth, as the Claude app's custom connectors do. */
+  oauth: boolean;
 }
 
 export interface AgentKeysView {

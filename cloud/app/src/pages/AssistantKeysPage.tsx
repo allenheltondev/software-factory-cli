@@ -84,22 +84,19 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <h1 className="text-2xl font-semibold">AI assistant keys</h1>
       <p>
-        Connect Claude Code, Claude Desktop or any MCP client to Updraft at <code>{endpoint()}</code>, and ask it things like
+        Connect Claude or any MCP client to Updraft, and ask it things like
         {' '}<em>"What's running?"</em>, <em>"Why did job_… fail?"</em> or <em>"Start work on acme/app#42"</em>.
       </p>
       <p className="text-sm text-muted-foreground">
-        A key acts as you, on every installation you belong to, through the same API this console uses, and only within its
-        scopes. When an assistant starts work on an issue, the comment the Updraft App leaves says it was through an AI
-        assistant, at your request. No assistant can create, list or revoke keys.
-      </p>
-      <p className="text-sm text-muted-foreground">
-        In the Claude app (web, desktop or mobile), add a custom connector with the address above instead: it signs in
-        through Updraft, where you approve it and choose its scopes, and it appears here as a connected app. No key to copy.
+        A key or connected app acts as you, on every installation you belong to, through the same API this console uses, and
+        only within its scopes. When an assistant starts work on an issue, the comment the Updraft App leaves says it was
+        through an AI assistant, at your request. No assistant can create, list or revoke keys.
       </p>
       {load.state === 'loading' && <Skeleton className="h-32" />}
       {load.state === 'error' && <Alert variant="error">{load.message}</Alert>}
       {load.state === 'ok' && (
         <>
+          <ConnectCard oauth={load.view.oauth} addCommand={addCommand} copied={copied} onCopy={(what, value) => void copy(what, value)} />
           {created && (
             <Alert variant="success" data-testid="assistant-key-created">
               <div className="flex flex-col gap-2">
@@ -109,7 +106,7 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
                   <Button variant="secondary" onClick={() => void copy('key', created.plaintext)}>{copied === 'key' ? 'Copied' : 'Copy key'}</Button>
                   <Button variant="secondary" onClick={() => setCreated(null)}>Done</Button>
                 </div>
-                <span>Then, with Claude Code: set <code>UPDRAFT_MCP_KEY</code> to the key in your shell profile, and run once:</span>
+                <span>Then, with Claude Code: set <code>UPDRAFT_MCP_KEY</code> to the key in your shell profile, and run once (as under Connect an assistant):</span>
                 <code className="break-all" data-testid="assistant-key-command">{addCommand}</code>
                 <div><Button variant="secondary" onClick={() => void copy('command', addCommand)}>{copied === 'command' ? 'Copied' : 'Copy command'}</Button></div>
                 <span className="text-sm">Keep the single quotes: Claude Code reads the key from your environment each time it connects, so it is never saved in its settings.</span>
@@ -172,5 +169,75 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
         </>
       )}
     </div>
+  );
+}
+
+/**
+ * How to connect each kind of client, always on the page: the Claude app signs in with OAuth (when this
+ * deployment offers it), Claude Code and other clients send a key.
+ */
+function ConnectCard({ oauth, addCommand, copied, onCopy }: { oauth: boolean; addCommand: string; copied: string | null; onCopy: (what: string, value: string) => void }) {
+  return (
+    <Card data-testid="assistant-connect">
+      <CardHeader><CardTitle>Connect an assistant</CardTitle></CardHeader>
+      <CardBody>
+        <div className="flex flex-col gap-5 text-sm">
+          <div className="flex flex-col gap-1">
+            <span>Server URL</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="break-all" data-testid="assistant-endpoint">{endpoint()}</code>
+              <Button variant="secondary" onClick={() => onCopy('url', endpoint())}>{copied === 'url' ? 'Copied' : 'Copy URL'}</Button>
+            </div>
+          </div>
+
+          <section className="flex flex-col gap-1" data-testid="connect-claude-app">
+            <h2 className="font-medium">Claude app (web, desktop and mobile)</h2>
+            {oauth ? (
+              <ol className="list-decimal pl-5">
+                <li>In Claude, open <strong>Settings → Connectors</strong> and choose <strong>Add custom connector</strong>.</li>
+                <li>Name it <em>Updraft</em> and paste the server URL above. Leave the OAuth fields empty.</li>
+                <li>Choose <strong>Connect</strong>. Claude sends you to Updraft, where you see what it asks for, choose its scopes and approve.</li>
+                <li>It then appears below as a connected app. Disconnect it there at any time.</li>
+              </ol>
+            ) : (
+              <p className="text-muted-foreground">
+                This deployment does not offer sign-in for custom connectors (it has no public console address set), so the Claude
+                app cannot connect yet. Claude Code and other clients can, with a key.
+              </p>
+            )}
+          </section>
+
+          <section className="flex flex-col gap-1" data-testid="connect-claude-code">
+            <h2 className="font-medium">Claude Code</h2>
+            <ol className="list-decimal pl-5">
+              <li>Create a key below.</li>
+              <li>Set <code>UPDRAFT_MCP_KEY</code> to it in your shell profile, e.g. <code>{"export UPDRAFT_MCP_KEY='updraft_mcp_…'"}</code>.</li>
+              <li>Run once:</li>
+            </ol>
+            <code className="break-all" data-testid="assistant-add-command">{addCommand}</code>
+            <div><Button variant="secondary" onClick={() => onCopy('add', addCommand)}>{copied === 'add' ? 'Copied' : 'Copy command'}</Button></div>
+            <p className="text-muted-foreground">
+              Keep the single quotes: Claude Code reads the key from your environment each time it connects, so it is never saved
+              in its settings. Then ask <em>"whoami"</em> to check.
+            </p>
+            {oauth && (
+              <p className="text-muted-foreground" data-testid="connect-claude-code-oauth">
+                Or skip the key: run the command without the <code>--header</code> part, then run <code>/mcp</code> in Claude Code,
+                choose Updraft and authenticate. You approve it in Updraft like the Claude app.
+              </p>
+            )}
+          </section>
+
+          <section className="flex flex-col gap-1" data-testid="connect-other">
+            <h2 className="font-medium">Other MCP clients</h2>
+            <p>
+              Use the Streamable HTTP transport with the server URL above and the header
+              {' '}<code>Authorization: Bearer &lt;your key&gt;</code>. Keep the key in an environment variable or secret store
+              rather than in a file you share.
+            </p>
+          </section>
+        </div>
+      </CardBody>
+    </Card>
   );
 }

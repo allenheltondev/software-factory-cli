@@ -25,7 +25,7 @@ function setup({ authTime = () => Math.floor(Date.now() / 1000) - 60, cimd }: { 
   });
   const person = (): Caller => ({ sub: 'user-1', email: 'pat@example.com', username: 'pat', authTime: authTime() });
   const github = { status: async () => ({ configured: true, linked: null, tenants: [] }) } as unknown as GitHubFlows;
-  const app = createApp({ resolveCaller: () => person(), github, mcpKeys: createMcpKeyService({ keys }), mcp: { keys, oauth, allowedOrigins: [], directory: { mayUse: async () => true }, log: () => undefined } });
+  const app = createApp({ resolveCaller: () => person(), github, mcpKeys: createMcpKeyService({ keys, oauth: true }), mcp: { keys, oauth, allowedOrigins: [], directory: { mayUse: async () => true }, log: () => undefined } });
   const fetchApp = async (input: string | URL | Request, init?: RequestInit) => app.fetch(new Request(input, init));
   return { app, keys, store, oauth, fetchApp };
 }
@@ -114,7 +114,8 @@ describe('connecting', () => {
     expect(tools.every((t) => t.annotations?.readOnlyHint === true)).toBe(true);
 
     // The connection is listed with the person's keys, and is no key itself.
-    const keys = (await (await s.app.request('/api/v1/mcp-keys')).json()) as { keys: { kind?: string; label: string; returnsTo?: string; keyId: string }[] };
+    const keys = (await (await s.app.request('/api/v1/mcp-keys')).json()) as { oauth: boolean; keys: { kind?: string; label: string; returnsTo?: string; keyId: string }[] };
+    expect(keys.oauth).toBe(true);
     expect(keys.keys).toEqual([expect.objectContaining({ kind: 'oauth', label: 'Claude', returnsTo: 'claude.ai' })]);
     expect(await verifyMcpKey(`updraft_mcp_${keys.keys[0]!.keyId}.${'0'.repeat(64)}`, { keys: s.keys })).toBeNull();
 

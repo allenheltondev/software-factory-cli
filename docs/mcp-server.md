@@ -24,6 +24,10 @@ workflows, repositories and who may start work.
 
 ## Connecting a client
 
+The console's **Account → AI assistant keys** page has these steps for each kind of client, with
+the server URL and the command to copy. It says when this deployment has no OAuth sign-in, so
+the Claude app cannot connect.
+
 **The Claude app** (claude.ai, desktop or mobile): add a custom connector with the endpoint URL
 and nothing else. It signs in through Updraft; see [connecting with OAuth](#connecting-with-oauth).
 
