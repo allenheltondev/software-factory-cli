@@ -9,14 +9,17 @@ import { isIP } from 'node:net';
  * Document (its client id is an https URL serving its name and redirect URIs, fetched here).
  *
  * Either way, a code is only ever sent to a redirect URI on the allow list: the assistants this
- * deployment trusts (MCP_OAUTH_REDIRECT_URIS, Claude's callbacks by default), or a loopback address
+ * deployment trusts (MCP_OAUTH_REDIRECT_URIS; by default Claude's and Muse's callbacks), or a loopback address
  * on the person's own machine (RFC 8252: a native client such as Claude Code, on any port). The
  * consent page shows where the code goes, since a registered client's name is only its own claim.
  */
 
-export const DEFAULT_REDIRECT_URIS = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'];
 /** Where the Claude app's custom connectors send people back to. */
-export const CLAUDE_CALLBACKS: readonly string[] = DEFAULT_REDIRECT_URIS;
+export const CLAUDE_CALLBACKS: readonly string[] = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'];
+/** Where Meta's Muse agent sends people back to after connecting. */
+export const MUSE_CALLBACK = 'https://agent.meta.ai/api/hatch/oauth/callback';
+/** The assistants trusted when MCP_OAUTH_REDIRECT_URIS is not set. */
+export const DEFAULT_REDIRECT_URIS: readonly string[] = [...CLAUDE_CALLBACKS, MUSE_CALLBACK];
 
 /**
  * Whether the Claude app's custom connectors can finish signing in: one of its callbacks is on the

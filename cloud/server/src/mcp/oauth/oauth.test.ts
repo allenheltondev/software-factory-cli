@@ -7,15 +7,15 @@ import type { Caller } from '../../caller.js';
 import type { GitHubFlows } from '../../flows/github.js';
 import { createMcpKeyService } from '../key-service.js';
 import { createMemoryMcpKeyStore, verifyMcpKey } from '../keys.js';
-import { DEFAULT_REDIRECT_URIS, isPublicAddress, metadataClients, redirectMatches, type FetchLike } from './clients.js';
+import { CLAUDE_CALLBACKS, DEFAULT_REDIRECT_URIS, MUSE_CALLBACK, isPublicAddress, metadataClients, redirectMatches, type FetchLike } from './clients.js';
 import { createOAuth } from './service.js';
 import { createMemoryOAuthStore } from './store.js';
 
 const ORIGIN = 'https://updraft.test';
-const CLAUDE = DEFAULT_REDIRECT_URIS[0]!;
+const CLAUDE = CLAUDE_CALLBACKS[0]!;
 const CIMD = 'https://client.example.com/oauth/client.json';
 
-function setup({ authTime = () => Math.floor(Date.now() / 1000) - 60, cimd, redirectUris = DEFAULT_REDIRECT_URIS }: { authTime?: () => number; cimd?: Record<string, unknown>; redirectUris?: string[] } = {}) {
+function setup({ authTime = () => Math.floor(Date.now() / 1000) - 60, cimd, redirectUris = DEFAULT_REDIRECT_URIS }: { authTime?: () => number; cimd?: Record<string, unknown>; redirectUris?: readonly string[] } = {}) {
   const keys = createMemoryMcpKeyStore();
   const store = createMemoryOAuthStore();
   const fetchDoc: FetchLike = async (url) => (url === CIMD && cimd ? new Response(JSON.stringify(cimd), { headers: { 'content-type': 'application/json' } }) : new Response('nope', { status: 404 }));
@@ -97,6 +97,15 @@ describe('client registration', () => {
     expect(res.status).toBe(201);
     expect(body).toMatchObject({ client_name: 'Claude', redirect_uris: [CLAUDE], token_endpoint_auth_method: 'none' });
     expect(body.client_id).toMatch(/^updraft_client_[0-9a-f]{32}$/);
+  });
+
+  it("allows Muse's callback by default, but not something else on its host", async () => {
+    const { app } = setup();
+    expect(MUSE_CALLBACK).toBe('https://agent.meta.ai/api/hatch/oauth/callback');
+    const { res, body } = await register(app, MUSE_CALLBACK);
+    expect(res.status).toBe(201);
+    expect(body.redirect_uris).toEqual([MUSE_CALLBACK]);
+    expect((await register(app, 'https://agent.meta.ai/api/hatch/oauth/other')).body.error).toBe('invalid_redirect_uri');
   });
 
   it('refuses a redirect it does not trust, and takes any loopback port', async () => {

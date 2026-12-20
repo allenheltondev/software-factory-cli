@@ -92,7 +92,8 @@ in with their Ready, Set, Cloud account. No key is copied anywhere.
 
    Either way, every redirect URI must be on the allow list (`MCP_OAUTH_REDIRECT_URIS`, by default
    Claude's callbacks, `https://claude.ai/api/mcp/auth_callback` and
-   `https://claude.com/api/mcp/auth_callback`) or loopback (`http://localhost`, `127.0.0.1` or
+   `https://claude.com/api/mcp/auth_callback`, and Muse's,
+   `https://agent.meta.ai/api/hatch/oauth/callback`) or loopback (`http://localhost`, `127.0.0.1` or
    `[::1]`, any port, per RFC 8252). A client can only send a code to a place on that list, so a
    stranger's app cannot receive one.
 3. **Consent.** `GET /api/oauth/authorize` needs PKCE (`S256`) and, if `resource` is given, it
@@ -249,7 +250,7 @@ no groups) and lets it reach only `GET /v1/github` and `/v1/installations/:id/â€
 |---|---|---|
 | `MCP_ALLOWED_ORIGINS` | empty | Browser origins allowed to call the endpoint, comma-separated. Assistants send no `Origin`, so the default refuses browsers only. |
 | `UPDRAFT_CONSOLE_ORIGIN` | the custom domain, if any | The public origin: OAuth's issuer and the endpoint's. Empty turns OAuth off. |
-| `MCP_OAUTH_REDIRECT_URIS` | Claude's callbacks | Where OAuth clients may send people back to, comma-separated, besides loopback. |
+| `MCP_OAUTH_REDIRECT_URIS` | Claude's and Muse's callbacks | Where OAuth clients may send people back to, comma-separated, besides loopback. |
 | `USER_POOL_ID` | the stack's | What a key's person is checked against. Without it the endpoint refuses every request (503). |
 
 The API function's role may read a user in the pool (`cognito-idp:AdminGetUser` on
