@@ -614,11 +614,19 @@ Resources:
           # Repository readiness (tenants/readiness-service.ts): whether a job image is published.
           JOB_IMAGE_VERSION_PARAMETER: !Sub /updraft/${AWS::StackName}/job-image-version
           NODE_OPTIONS: --enable-source-maps
+          # Browser origins allowed to call /api/mcp, comma-separated. AI assistants send no Origin,
+          # so the default refuses browsers only (server/src/mcp/endpoint.ts).
+          MCP_ALLOWED_ORIGINS: ''
       Policies:
         - Statement:
             - Effect: Allow
               Action: [lambda:GetMicrovm, lambda:TerminateMicrovm]
               Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${AWS::StackName}-job
+            # The MCP endpoint asks the user pool on every request whether an assistant key's person is
+            # still enabled (server/src/mcp/directory.ts); it can read a user, never change one.
+            - Effect: Allow
+              Action: cognito-idp:AdminGetUser
+              Resource: !Ref AuthUserPoolArn
             - !If
               - NativeWorkerEnabled
               - Effect: Allow
@@ -719,6 +727,17 @@ Resources:
             RestApiId: !Ref UpdraftApi
             Path: /api/v1/{proxy+}
             Method: ANY
+        # The MCP endpoint (server/src/mcp/endpoint.ts, docs/mcp-server.md). No authorizer: an AI
+        # assistant has no Cognito session, so the function checks its own bearer key, and the
+        # person it acts as, on every request. POST only; anything else is answered 405 there.
+        Mcp:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /api/mcp
+            Method: ANY
+            Auth:
+              Authorizer: NONE
 
   # The GitHub webhook (flows/webhook.ts). No authorizer: the HMAC over the raw body, keyed with the
   # App's webhook secret, is the authentication. Its own function, so its own concurrency and

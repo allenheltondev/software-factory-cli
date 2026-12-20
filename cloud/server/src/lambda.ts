@@ -46,6 +46,9 @@ import { createStatsService } from './tenants/stats-service.js';
 import { checkHoneycombKey, createTelemetryService, parseTimelineTemplate } from './tenants/telemetry-service.js';
 import { createStatusService } from './tenants/status-service.js';
 import { createConfigService, type ObjectStore } from './tenants/config-service.js';
+import { createDynamoMcpKeyStore } from './mcp/keys.js';
+import { createMcpKeyService } from './mcp/key-service.js';
+import { cognitoDirectory } from './mcp/directory.js';
 
 /**
  * The API's Lambda entry point (bundled to dist/index.mjs by scripts/bundle.mjs). API Gateway (REST,
@@ -150,7 +153,16 @@ const agentKeyService =
       })
     : undefined;
 
+// AI assistant keys and the MCP endpoint (docs/mcp-server.md). The pool is asked about a key's
+// person on every request (cognito-idp:AdminGetUser); without a pool id the endpoint refuses all.
+const mcpKeyStore = tableName ? createDynamoMcpKeyStore(tableName) : undefined;
+const mcpAllowedOrigins = (process.env.MCP_ALLOWED_ORIGINS ?? '').split(',').map((o) => o.trim()).filter(Boolean);
+
 const app = createApp({
+  ...(mcpKeyStore
+    ? { mcpKeys: createMcpKeyService({ keys: mcpKeyStore }),
+        mcp: { keys: mcpKeyStore, allowedOrigins: mcpAllowedOrigins, ...(userPoolId ? { directory: cognitoDirectory(userPoolId) } : {}) } }
+    : {}),
   resolveCaller: async (c) => {
     const event = (c.env as { event?: APIGatewayProxyEvent } | undefined)?.event;
     const claims = event?.requestContext?.authorizer?.claims as Claims | undefined;

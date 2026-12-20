@@ -43,7 +43,7 @@ function at(path: string, element: React.ReactNode, route: string) {
 
 describe('navItems', () => {
   it('adds the admin link for admins only', () => {
-    expect(navItems('/', '').map((i) => i.id)).toEqual(['installations', 'github']);
+    expect(navItems('/', '').map((i) => i.id)).toEqual(['installations', 'github', 'assistant-keys']);
     expect(navItems('/admin/tenants/55', '', undefined, true).filter((item) => item.active)).toEqual([expect.objectContaining({ id: 'admin' })]);
   });
 });

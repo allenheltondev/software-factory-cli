@@ -18,6 +18,9 @@ import type { ConfigService, PublishOutcome } from './tenants/config-service.js'
 import type { NativeSettingsService } from './native/settings.js';
 import type { ReadinessService } from './tenants/readiness-service.js';
 import type { RegistryPolicyService } from './native/registries.js';
+import { inProcessAllowed, inProcessCaller } from './mcp/backend.js';
+import { handleMcp, type McpEndpointDeps } from './mcp/endpoint.js';
+import type { McpKeyService } from './mcp/key-service.js';
 
 /**
  * The API, mounted at /api because CloudFront forwards `/api/*` paths to API Gateway unchanged.
@@ -78,6 +81,14 @@ import type { RegistryPolicyService } from './native/registries.js';
  *   GET    /api/v1/installations/:id/insights?window=&repo=     `updraft stats` over the shared state: issues worked,
  *                                                               review findings, rounds, by repository and by model
  *
+ * The caller's own AI assistant keys (mcp/key-service.ts), a Cognito session only: no key reaches these.
+ *   GET    /api/v1/mcp-keys                          label, scopes, prefix, created, expires, last used; never a key
+ *   POST   /api/v1/mcp-keys                          { label, scopes, days? }: the new key's `plaintext`, this once
+ *   DELETE /api/v1/mcp-keys/:keyId                   revokes it at once
+ *
+ * The MCP endpoint (mcp/endpoint.ts, docs/mcp-server.md), no authorizer: it checks its own bearer key.
+ *   POST   /api/mcp                                  Streamable HTTP (stateless, JSON); tools call the routes above in-process
+ *
  * Admins only, the members of the stack's admin Cognito group (admin/access.ts; anyone else gets 403):
  *   GET    /api/v1/admin/tenants                     every tenant: quotas, usage, failures
  *   GET    /api/v1/admin/tenants/:id                 one tenant, with its recent and running jobs
@@ -114,6 +125,9 @@ export interface AppOptions {
   telemetry?: TelemetryService;
   readiness?: ReadinessService;
   registries?: RegistryPolicyService;
+  /** The MCP endpoint, and the keys it takes. Absent: /api/mcp answers 404. */
+  mcp?: Omit<McpEndpointDeps, 'fetch'>;
+  mcpKeys?: McpKeyService;
   /** Logs unexpected errors. The response never carries their details. */
   logError?: (err: unknown) => void;
 }
@@ -127,12 +141,22 @@ const JOB_ID = /^[A-Za-z0-9_-]{8,64}$/;
 /** Who did it, for the admin's actions: their email, else their sub. */
 const adminName = (caller: Caller) => `admin:${caller.email ?? caller.sub}`;
 
-export function createApp({ resolveCaller, github, admin, config, agentKeys, routines, benchmarkKeys, nativeClaude, nativeCodex, status, workflows, stats, telemetry, readiness, registries, logError = (err) => console.error(safeMessage(err)) }: AppOptions) {
+export function createApp({ resolveCaller, github, admin, config, agentKeys, routines, benchmarkKeys, nativeClaude, nativeCodex, status, workflows, stats, telemetry, readiness, registries, mcp, mcpKeys, logError = (err) => console.error(safeMessage(err)) }: AppOptions) {
   const app = new Hono<Env>().basePath('/api');
 
   app.get('/health', (c) => c.json({ ok: true }));
 
+  if (mcp) app.all('/mcp', (c) => handleMcp(c.req.raw, { ...mcp, fetch: (req, env) => app.fetch(req, env) }));
+
   app.use('/v1/*', async (c, next) => {
+    // An assistant's tool call, in-process (mcp/backend.ts): its caller rides in an env no request
+    // can build, and it reaches only an installation's routes and the GitHub status.
+    const assistant = inProcessCaller(c.env);
+    if (assistant) {
+      if (!inProcessAllowed(c.req.path)) return c.json({ error: 'forbidden', message: 'Not available to an AI assistant' }, 403);
+      c.set('caller', assistant);
+      return next();
+    }
     const caller = await resolveCaller(c);
     if (!caller) return c.json({ error: 'unauthorized' }, 401);
     c.set('caller', caller);
@@ -616,6 +640,12 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
       c.header('Cache-Control', 'no-store');
       return c.json(await stats.insights(c.get('caller'), n, { window: c.req.query('window'), repo: c.req.query('repo') }));
     });
+  }
+
+  if (mcpKeys) {
+    app.get('/v1/mcp-keys', async (c) => c.json(await mcpKeys.list(c.get('caller'))));
+    app.post('/v1/mcp-keys', async (c) => c.json(await mcpKeys.create(c.get('caller'), await c.req.json().catch(() => null)), 201));
+    app.delete('/v1/mcp-keys/:keyId', async (c) => c.json(await mcpKeys.revoke(c.get('caller'), c.req.param('keyId'))));
   }
 
   app.notFound((c) => c.json({ error: 'not_found' }, 404));

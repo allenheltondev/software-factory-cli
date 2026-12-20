@@ -34,6 +34,7 @@ export function navItems(pathname: string, search: string, tenant?: TenantSummar
     );
   }
   items.push({ id: 'github', label: 'GitHub settings', href: '/settings/github', active: pathname === '/settings/github', section: 'Account' });
+  items.push({ id: 'assistant-keys', label: 'AI assistant keys', href: '/settings/assistant-keys', active: pathname === '/settings/assistant-keys', section: 'Account' });
   if (admin) items.push({ id: 'admin', label: 'Admin', href: '/admin', active: pathname === '/admin' || pathname.startsWith('/admin/'), section: 'Account' });
   return items;
 }

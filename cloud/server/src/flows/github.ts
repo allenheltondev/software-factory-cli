@@ -89,6 +89,8 @@ export type FlowErrorCode =
   | 'invalid_routine'
   // Benchmark API keys (benchmarks/key-service.ts).
   | 'invalid_benchmark_key'
+  | 'invalid_mcp_key'
+  | 'sign_in_again'
   | 'benchmark_unavailable';
 
 export class FlowError extends Error {
@@ -164,8 +166,8 @@ export interface StartIssueResult {
 }
 
 /** The note the App leaves on the issue, so anyone reading it knows why the bot labeled it. */
-export const consoleStartNote = (requestedBy: string, label: string) =>
-  `Updraft applied the \`${label}\` label at the request of ${requestedBy}, who started work on this issue from the Updraft console. ` +
+export const consoleStartNote = (requestedBy: string, label: string, via?: Caller['via']) =>
+  `Updraft applied the \`${label}\` label at the request of ${requestedBy}, who started work on this issue ${via === 'assistant' ? 'through an AI assistant connected to their Updraft account' : 'from the Updraft console'}. ` +
   `The job runs as if ${requestedBy} had applied the label.`;
 
 export interface FlowDeps {
@@ -535,7 +537,7 @@ export function createGitHubFlows({ store, github, loadSettings, now = () => Dat
         throw err;
       }
       try {
-        await github.createIssueComment(token, repository, input.issue, consoleStartNote(link.githubLogin, trigger.label));
+        await github.createIssueComment(token, repository, input.issue, consoleStartNote(link.githubLogin, trigger.label, caller.via));
       } catch (err) {
         // The note is a courtesy: the label is on, and the job starts all the same.
         console.log(JSON.stringify({ installationId, warning: 'console start note not posted', name: (err as Error)?.name }));

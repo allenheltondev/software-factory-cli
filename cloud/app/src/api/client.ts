@@ -197,6 +197,25 @@ export interface BenchmarkKeysView {
   scopes: BenchmarkScope[];
 }
 
+/** A personal AI assistant key (MCP), as listed: never the key itself, which is shown once, when it is created. */
+export interface McpKey {
+  keyId: string;
+  label: string;
+  scopes: string[];
+  /** `updraft_mcp_<keyId>`: not secret. */
+  prefix: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt?: string;
+}
+export interface McpKeysView {
+  keys: McpKey[];
+  max: number;
+  scopes: string[];
+  defaultDays: number;
+  maxDays: number;
+}
+
 export interface AgentKeysView {
   keys: AgentKeyView[];
   refusals: { at: string; deliveryId: string; repository: string; issue: number; reason: string }[];
@@ -1054,6 +1073,10 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
     /** The answer's `plaintext` is the only time the key is ever shown. */
     createBenchmarkKey: (installationId: number, input: { name: string; scopes: BenchmarkScope[] }) =>
       request<BenchmarkKeysView & { key: BenchmarkKey; plaintext: string }>(`/installations/${installationId}/benchmark-keys`, { method: 'POST', body: JSON.stringify(input) }),
+    mcpKeys: () => request<McpKeysView>('/mcp-keys'),
+    createMcpKey: (input: { label: string; scopes: string[]; days?: number }) =>
+      request<McpKeysView & { key: McpKey; plaintext: string }>('/mcp-keys', { method: 'POST', body: JSON.stringify(input) }),
+    revokeMcpKey: (keyId: string) => request<McpKeysView>(`/mcp-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
     revokeBenchmarkKey: (installationId: number, keyId: string) =>
       request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
     nativeClaudeWaiting: (installationId: number, id: string, signal?: AbortSignal) =>
