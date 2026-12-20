@@ -197,6 +197,44 @@ export interface BenchmarkKeysView {
   scopes: BenchmarkScope[];
 }
 
+/** A personal AI assistant key (MCP), as listed: never the key itself, which is shown once, when it is created. */
+export interface McpKey {
+  keyId: string;
+  label: string;
+  scopes: string[];
+  /** `updraft_mcp_<keyId>`: not secret. */
+  prefix: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt?: string;
+  /** 'oauth': an app connected through the consent page (docs/mcp-server.md#connecting-with-oauth), not a key. */
+  kind?: 'key' | 'oauth';
+  clientId?: string;
+  /** The host the connection's app sends people back to, or `localhost`. */
+  returnsTo?: string;
+}
+/** A pending OAuth connection request, as the consent page shows it. */
+export interface OAuthConsent {
+  requestId: string;
+  /** What the app calls itself. Only a `metadata` client's name is backed by its host. */
+  clientName: string;
+  clientKind: 'registered' | 'metadata';
+  clientHost?: string;
+  returnsTo: string;
+  requestedScopes: string[];
+  scopes: string[];
+  defaultDays: number;
+  maxDays: number;
+  expiresAt: string;
+}
+export interface McpKeysView {
+  keys: McpKey[];
+  max: number;
+  scopes: string[];
+  defaultDays: number;
+  maxDays: number;
+}
+
 export interface AgentKeysView {
   keys: AgentKeyView[];
   refusals: { at: string; deliveryId: string; repository: string; issue: number; reason: string }[];
@@ -1054,6 +1092,14 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
     /** The answer's `plaintext` is the only time the key is ever shown. */
     createBenchmarkKey: (installationId: number, input: { name: string; scopes: BenchmarkScope[] }) =>
       request<BenchmarkKeysView & { key: BenchmarkKey; plaintext: string }>(`/installations/${installationId}/benchmark-keys`, { method: 'POST', body: JSON.stringify(input) }),
+    mcpKeys: () => request<McpKeysView>('/mcp-keys'),
+    createMcpKey: (input: { label: string; scopes: string[]; days?: number }) =>
+      request<McpKeysView & { key: McpKey; plaintext: string }>('/mcp-keys', { method: 'POST', body: JSON.stringify(input) }),
+    oauthRequest: (requestId: string) => request<OAuthConsent>(`/oauth/requests/${encodeURIComponent(requestId)}`),
+    approveOAuthRequest: (requestId: string, input: { scopes: string[]; days?: number }) =>
+      request<{ redirect: string }>(`/oauth/requests/${encodeURIComponent(requestId)}/approve`, { method: 'POST', body: JSON.stringify(input) }),
+    denyOAuthRequest: (requestId: string) => request<{ redirect: string }>(`/oauth/requests/${encodeURIComponent(requestId)}/deny`, { method: 'POST' }),
+    revokeMcpKey: (keyId: string) => request<McpKeysView>(`/mcp-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
     revokeBenchmarkKey: (installationId: number, keyId: string) =>
       request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
     nativeClaudeWaiting: (installationId: number, id: string, signal?: AbortSignal) =>

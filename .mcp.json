@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "updraft": {
+      "type": "http",
+      "url": "${UPDRAFT_MCP_URL:-https://updraft.readysetcloud.io/api/mcp}",
+      "headers": {
+        "Authorization": "Bearer ${UPDRAFT_MCP_KEY:-}"
+      }
+    }
+  }
+}

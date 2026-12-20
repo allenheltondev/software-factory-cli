@@ -182,14 +182,15 @@ export function createConfigService({ store, github, objects, now = () => Date.n
    * and auto-merge checks were made against: activation is refused unless it is still active, in
    * the same conditional write, so a concurrent editor's version is never overwritten.
    */
-  async function storeVersion(ctx: ConfigContext, compiled: Compiled, expectedActive: number | null, copiedFrom?: number): Promise<PublishOutcome> {
+  async function storeVersion(ctx: ConfigContext, compiled: Compiled, expectedActive: number | null, copiedFrom?: number, via?: Caller['via']): Promise<PublishOutcome> {
     const result = await publishTenantConfig(
       {
         installationId: ctx.tenant.installationId,
         submission: compiled.submission,
         platform: { appId: ctx.appId },
         repositoryIds: repositoryIds(ctx),
-        publishedBy: ctx.githubLogin,
+        // Who published it, as the history shows it: an assistant's publish says so.
+        publishedBy: via === 'assistant' ? `${ctx.githubLogin} (via AI assistant)` : ctx.githubLogin,
         source: compiled.source,
         expectedActive,
         ...(copiedFrom !== undefined ? { copiedFrom } : {}),
@@ -279,7 +280,7 @@ export function createConfigService({ store, github, objects, now = () => Date.n
       const out = await compile(ctx, { format: 'console', config: input.config }, null);
       if (!out.ok) return out;
       confirmAutoMerge(turnedOn(await activeSource(installationId, active ?? undefined), out.compiled.source), input.confirmAutoMerge === true);
-      return storeVersion(ctx, out.compiled, active);
+      return storeVersion(ctx, out.compiled, active, undefined, caller.via);
     },
 
     async versions(caller: Caller, installationId: number): Promise<{ activeVersion: number | null; versions: VersionSummary[] }> {
@@ -348,7 +349,7 @@ export function createConfigService({ store, github, objects, now = () => Date.n
       if (!out.ok) return out;
       const active = ctx.tenant.activeConfigVersion ?? null;
       confirmAutoMerge(turnedOn(await activeSource(installationId, active ?? undefined), out.compiled.source), input.confirmAutoMerge === true);
-      return storeVersion(ctx, out.compiled, active, version);
+      return storeVersion(ctx, out.compiled, active, version, caller.via);
     },
   };
 }

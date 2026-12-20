@@ -1,3 +1,4 @@
+import { MCP_CALLER } from '../mcp/backend.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { parse } from 'yaml';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -304,6 +305,15 @@ describe('publishing', () => {
     ]);
     expect((await store.getTenant(55))?.activeConfigVersion).toBe(1);
     expect(await store.getConfigVersion(55, 1)).toMatchObject({ status: 'ready', publishedBy: 'pat', publishedAt: new Date(NOW).toISOString() });
+  });
+
+  it("records a version an AI assistant published as the person's, through the assistant", async () => {
+    // As the MCP tools call it: in-process, carrying the caller (mcp/backend.ts).
+    const res = await app.fetch(new Request('http://x/api/v1/installations/55/config/publish', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ config: settings(), baseVersion: null }),
+    }), { [MCP_CALLER]: { ...PAT, via: 'assistant' } });
+    expect(res.status).toBe(200);
+    expect(await store.getConfigVersion(55, 1)).toMatchObject({ publishedBy: 'pat (via AI assistant)' });
   });
 
   it('an invalid config is refused and the active version is kept', async () => {

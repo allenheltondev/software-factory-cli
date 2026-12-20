@@ -15,6 +15,15 @@ export interface Caller {
   name?: string;
   /** The caller's Ready, Set, Cloud (Cognito) groups. */
   groups?: string[];
+  /** The Cognito username (`cognito:username`): what the user pool is asked about an assistant key's user (mcp/directory.ts). */
+  username?: string;
+  /** When the caller signed in (`auth_time`, epoch seconds): a new assistant key needs a recent sign-in. */
+  authTime?: number;
+  /**
+   * `assistant`: an AI assistant acting with the caller's MCP key (mcp/), never set from a request.
+   * What the App writes on GitHub for such a call says so.
+   */
+  via?: 'assistant';
 }
 
 export type Claims = Record<string, unknown>;
@@ -36,6 +45,10 @@ export function callerFromClaims(claims: Claims | null | undefined, clientId: st
   if (email) caller.email = email;
   const name = [str(claims.given_name), str(claims.family_name)].filter(Boolean).join(' ');
   if (name) caller.name = name;
+  const username = str(claims['cognito:username']);
+  if (username) caller.username = username;
+  const authTime = Number(claims.auth_time);
+  if (Number.isSafeInteger(authTime) && authTime > 0) caller.authTime = authTime;
   const groups = groupsFrom(claims['cognito:groups']);
   if (groups.length > 0) caller.groups = groups;
   return caller;
