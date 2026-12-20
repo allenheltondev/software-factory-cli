@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Caller } from '../caller.js';
 import { GitHubError, type GitHubApi } from '../github/client.js';
 import type { AppSettings } from '../github/settings.js';
@@ -41,6 +41,7 @@ describe('starting an issue from the console', () => {
       },
       async issueState(_t: string, repo: string, n: number) {
         if (n === 404) throw new GitHubError(404, 'gone');
+        if (n === 500) throw new GitHubError(500, 'GitHub is down');
         calls.push(`state:${repo}#${n}`);
         return issue;
       },
@@ -48,6 +49,7 @@ describe('starting an issue from the console', () => {
         if (labelGate) await labelGate;
         if (labelFails) throw new GitHubError(403, 'no');
         calls.push(`label:${repo}#${n}:${labels.join(',')}`);
+        issue = { ...issue, labels: [...issue.labels, ...labels] }; // GitHub has it from now on
       },
       async createIssueComment(_t: string, repo: string, n: number, body: string) {
         calls.push(`comment:${repo}#${n}:${body}`);
@@ -111,12 +113,16 @@ describe('starting an issue from the console', () => {
 
   it('refuses an issue that is missing, closed, a pull request, or already labeled', async () => {
     await refused({ repository: 'acme/web', issue: 404, label: 'updraft' }, 'issue_not_found');
+    await expect(flows().startIssue(PAT, 55, { repository: 'acme/web', issue: 500, label: 'updraft' })).rejects.toBeInstanceOf(GitHubError);
     issue = { open: false, labels: [] };
     await refused({ repository: 'acme/web', issue: 12, label: 'updraft' }, 'not_startable');
     issue = { open: true, labels: [], pullRequest: true };
     await refused({ repository: 'acme/web', issue: 12, label: 'updraft' }, 'not_startable');
     issue = { open: true, labels: ['UpDraft'] };
     await refused({ repository: 'acme/web', issue: 12, label: 'updraft' }, 'already_labeled');
+    // Every refusal, and a read that failed, released its reservation: the issue can be started.
+    issue = { open: true, labels: [] };
+    for (const n of [12, 404, 500]) expect(await store.putConsoleStart({ installationId: 55, repositoryId: 9, issue: n, label: 'updraft', requestedBy: 'sam', requestId: `probe-${n}`, expiresAt: NOW + 60_000 }, NOW)).toBe(true);
   });
 
   it('keeps the first of two overlapping starts: the second is refused and cannot take it over', async () => {
@@ -133,6 +139,28 @@ describe('starting an issue from the console', () => {
     expect(await first).toMatchObject({ requestedBy: 'Pat' });
     expect(calls.filter((c) => c.startsWith('label:'))).toHaveLength(1);
     expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'delivery-1', NOW)).toMatchObject({ requestedBy: 'pat' });
+  });
+
+  it('reads the issue under the reservation: a start delayed past a taken one is refused, and blocks nothing', async () => {
+    const f = flows();
+    // Sam's request pauses just before it reserves, while Pat's start runs to the end and its
+    // delivery takes it (which frees the issue's pending slot).
+    const put = store.putConsoleStart.bind(store);
+    vi.spyOn(store, 'putConsoleStart').mockImplementation(async (start, at) => {
+      if (start.requestedBy === 'sam') {
+        await f.startIssue(PAT, 55, { repository: 'acme/web', issue: 12, label: 'updraft' });
+        expect(await store.takeConsoleStart(55, 9, 12, 'updraft', 'delivery-pat', NOW)).toMatchObject({ requestedBy: 'pat' });
+      }
+      return put(start, at);
+    });
+    const late = await f.startIssue(SAM, 55, { repository: 'acme/web', issue: 12, label: 'updraft' }).catch((e: unknown) => e);
+    expect((late as FlowError).code).toBe('already_labeled');
+    // One label and one note: Pat's. Sam got no second note and no success without a job.
+    expect(calls.filter((c) => c.startsWith('label:') || c.startsWith('comment:'))).toHaveLength(2);
+    vi.restoreAllMocks();
+    // Sam's reservation was released: once the label is removed, the issue can be started again at once.
+    issue = { open: true, labels: [] };
+    expect(await f.startIssue(SAM, 55, { repository: 'acme/web', issue: 12, label: 'updraft' })).toMatchObject({ requestedBy: 'Sam' });
   });
 
   it('a late failure drops only its own start, never the one that replaced it', async () => {

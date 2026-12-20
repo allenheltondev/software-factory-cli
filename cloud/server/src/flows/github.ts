@@ -498,18 +498,6 @@ export function createGitHubFlows({ store, github, loadSettings, now = () => Dat
         throw new FlowError('not_authorized', 403, `@${link.githubLogin} is not an allowed actor for "${trigger.label}" in ${input.repository}`);
       }
       const { token } = await github.createInstallationToken(appJwt(s.appId, s.privateKey, now()), installationId, { repositoryIds: [rules.id], permissions: { issues: 'write' } });
-      let state: { open: boolean; labels: string[]; pullRequest?: true };
-      try {
-        state = await github.issueState!(token, repository, input.issue);
-      } catch (err) {
-        if (err instanceof GitHubError && (err.status === 404 || err.status === 410)) throw new FlowError('issue_not_found', 404, `${input.repository}#${input.issue} was not found`);
-        throw err;
-      }
-      if (state.pullRequest) throw new FlowError('not_startable', 400, `#${input.issue} is a pull request, not an issue`);
-      if (!state.open) throw new FlowError('not_startable', 409, `#${input.issue} is closed`);
-      if (state.labels.some((l) => l.toLowerCase() === trigger.label)) {
-        throw new FlowError('already_labeled', 409, `#${input.issue} already has the "${trigger.label}" label. To run it again, retry its job, or remove the label and start it again`);
-      }
       const start = { installationId, repositoryId: rules.id, issue: input.issue, label: trigger.label };
       // Reserved, not overwritten: a member who started this issue a moment ago (both saw it
       // unlabeled) keeps their start, and this request is refused rather than take it over.
@@ -517,11 +505,32 @@ export function createGitHubFlows({ store, github, loadSettings, now = () => Dat
       if (!(await store.putConsoleStart({ ...start, requestedBy: login, requestId, expiresAt: now() + CONSOLE_START_TTL_MS }, now()))) {
         throw new FlowError('start_pending', 409, `Someone started ${input.repository}#${input.issue} with "${trigger.label}" a moment ago; it is on its way`);
       }
+      // Only this request's own start: never another's that replaced an expired one meanwhile.
+      const release = () => store.dropConsoleStart(start.installationId, start.repositoryId, start.issue, start.label, requestId).catch(() => {});
+      // The issue is read while the reservation is held, never before: a start that took a moment
+      // ago (its label applied, its delivery already holding it) leaves the slot free, and its
+      // label is then on the issue, so this request is refused here rather than "start" nothing.
+      try {
+        let state: { open: boolean; labels: string[]; pullRequest?: true };
+        try {
+          state = await github.issueState!(token, repository, input.issue);
+        } catch (err) {
+          if (err instanceof GitHubError && (err.status === 404 || err.status === 410)) throw new FlowError('issue_not_found', 404, `${input.repository}#${input.issue} was not found`);
+          throw err;
+        }
+        if (state.pullRequest) throw new FlowError('not_startable', 400, `#${input.issue} is a pull request, not an issue`);
+        if (!state.open) throw new FlowError('not_startable', 409, `#${input.issue} is closed`);
+        if (state.labels.some((l) => l.toLowerCase() === trigger.label)) {
+          throw new FlowError('already_labeled', 409, `#${input.issue} already has the "${trigger.label}" label. To run it again, retry its job, or remove the label and start it again`);
+        }
+      } catch (err) {
+        await release();
+        throw err;
+      }
       try {
         await github.addIssueLabels!(token, repository, input.issue, [trigger.label]);
       } catch (err) {
-        // Only this request's own start: never another's that replaced an expired one meanwhile.
-        await store.dropConsoleStart(start.installationId, start.repositoryId, start.issue, start.label, requestId).catch(() => {});
+        await release();
         if (err instanceof GitHubError) throw new FlowError('label_failed', 502, `GitHub did not apply the label (${err.status}); nothing was started`);
         throw err;
       }
