@@ -8,7 +8,7 @@ import type { GitHubFlows } from '../../flows/github.js';
 import { createMcpKeyService } from '../key-service.js';
 import { createMemoryMcpKeyStore, verifyMcpKey } from '../keys.js';
 import { CLAUDE_CALLBACKS, DEFAULT_REDIRECT_URIS, MUSE_CALLBACK, isPublicAddress, metadataClients, redirectMatches, type FetchLike } from './clients.js';
-import { createOAuth } from './service.js';
+import { basicClientId, createOAuth } from './service.js';
 import { createMemoryOAuthStore } from './store.js';
 
 const ORIGIN = 'https://updraft.test';
@@ -19,15 +19,16 @@ function setup({ authTime = () => Math.floor(Date.now() / 1000) - 60, cimd, redi
   const keys = createMemoryMcpKeyStore();
   const store = createMemoryOAuthStore();
   const fetchDoc: FetchLike = async (url) => (url === CIMD && cimd ? new Response(JSON.stringify(cimd), { headers: { 'content-type': 'application/json' } }) : new Response('nope', { status: 404 }));
+  const logs: Record<string, unknown>[] = [];
   const oauth = createOAuth({
-    origin: ORIGIN, store, keys, redirectUris, log: () => undefined,
+    origin: ORIGIN, store, keys, redirectUris, log: (e) => void logs.push(e as Record<string, unknown>),
     metadataClient: metadataClients({ fetch: fetchDoc, resolve: async (h) => (h === 'client.example.com' ? ['93.184.216.34'] : ['10.0.0.5']), allowed: redirectUris }),
   });
   const person = (): Caller => ({ sub: 'user-1', email: 'pat@example.com', username: 'pat', authTime: authTime() });
   const github = { status: async () => ({ configured: true, linked: null, tenants: [] }) } as unknown as GitHubFlows;
   const app = createApp({ resolveCaller: () => person(), github, mcpKeys: createMcpKeyService({ keys, oauth }), mcp: { keys, oauth, allowedOrigins: [], directory: { mayUse: async () => true }, log: () => undefined } });
   const fetchApp = async (input: string | URL | Request, init?: RequestInit) => app.fetch(new Request(input, init));
-  return { app, keys, store, oauth, fetchApp };
+  return { app, keys, store, oauth, fetchApp, logs };
 }
 
 const pkce = () => {
@@ -152,6 +153,38 @@ describe('connecting', () => {
     expect(((await reused.json()) as { error: string }).error).toBe('invalid_grant');
     expect((await s.app.request('/api/mcp', { ...LIST, headers: { ...LIST.headers, authorization: `Bearer ${refreshed.access_token}` } })).status).toBe(401);
     expect(((await (await s.app.request('/api/v1/mcp-keys')).json()) as { keys: unknown[] }).keys).toEqual([]);
+  });
+
+  it('takes the client id from HTTP Basic auth too, ignoring a secret, and refuses one that disagrees with the body', async () => {
+    const s = setup();
+    const { body: client } = await register(s.app);
+    const basic = (id: string) => `Basic ${Buffer.from(`${encodeURIComponent(id)}:whatever-secret`).toString('base64')}`;
+    const { code, verifier } = await approveFlow(s, client.client_id!);
+    const viaBasic = await s.app.request('/api/oauth/token', { ...form({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: CLAUDE }),
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic(client.client_id!) } });
+    expect(viaBasic.status).toBe(200);
+    const tokens = (await viaBasic.json()) as Record<string, string>;
+    expect(tokens.access_token).toMatch(/^updraft_mcp_at_/);
+
+    const other = await s.app.request('/api/oauth/token', { ...form({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token!, client_id: client.client_id! }),
+      headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: basic('updraft_client_someone_else') } });
+    expect(other.status).toBe(401);
+    expect(((await other.json()) as { error: string }).error).toBe('invalid_client');
+    expect(basicClientId('Bearer abc')).toBeNull();
+    expect(basicClientId(undefined)).toBeNull();
+  });
+
+  it('logs why each refused step was refused, without codes or tokens', async () => {
+    const s = setup();
+    await register(s.app, 'https://evil.example/cb');
+    await s.app.request(`/api/oauth/authorize?client_id=updraft_client_${'0'.repeat(32)}`);
+    await s.app.request('/api/oauth/token', form({ grant_type: 'authorization_code', code: 'f'.repeat(64), client_id: 'x' }));
+    expect(s.logs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ mcpOAuth: 'refused', error: 'invalid_redirect_uri' }),
+      expect.objectContaining({ mcpOAuth: 'authorize refused', error: 'invalid_client' }),
+      expect.objectContaining({ mcpOAuth: 'refused', error: 'invalid_grant' }),
+    ]));
+    expect(JSON.stringify(s.logs)).not.toContain('f'.repeat(64));
   });
 
   it('refuses a wrong PKCE verifier, a second use of a code, and a token for another resource', async () => {

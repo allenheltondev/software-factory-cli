@@ -181,8 +181,8 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
       return answer(c, await oauth.register(await c.req.json().catch(() => null)));
     });
     app.get('/oauth/authorize', async (c) => c.redirect(await oauth.authorize(new URL(c.req.url).searchParams), 302));
-    app.post('/oauth/token', async (c) => answer(c, await oauth.token(await form(c))));
-    app.post('/oauth/revoke', async (c) => answer(c, await oauth.revoke(await form(c))));
+    app.post('/oauth/token', async (c) => answer(c, await oauth.token(await form(c), c.req.header('authorization'))));
+    app.post('/oauth/revoke', async (c) => answer(c, await oauth.revoke(await form(c), c.req.header('authorization'))));
   }
 
   app.use('/v1/*', async (c, next) => {

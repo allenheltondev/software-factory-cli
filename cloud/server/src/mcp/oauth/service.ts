@@ -59,12 +59,33 @@ export interface OAuthDeps {
 
 /** An answer of the token, registration or revocation endpoint: its status and JSON body. */
 export interface OAuthAnswer { status: 200 | 201 | 400 | 401; body: Record<string, unknown> }
+/** The client id from `Authorization: Basic base64(id:secret)`, each part form-encoded (RFC 6749 §2.3.1), or null. */
+export function basicClientId(header: string | undefined): string | null {
+  const m = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(header?.trim() ?? '');
+  if (!m) return null;
+  const decoded = Buffer.from(m[1]!, 'base64').toString('utf8');
+  const colon = decoded.indexOf(':');
+  const id = colon === -1 ? decoded : decoded.slice(0, colon);
+  try {
+    const out = decodeURIComponent(id.replace(/\+/g, ' '));
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
 const oauthError = (error: string, description: string, status: 400 | 401 = 400): OAuthAnswer => ({ status, body: { error, error_description: description } });
 
 export function createOAuth(deps: OAuthDeps) {
   const origin = deps.origin.replace(/\/+$/, '');
   const now = deps.now ?? Date.now;
   const log = deps.log ?? ((e) => console.log(JSON.stringify(e)));
+  // Every refusal is logged with its reason (never a code or token), so a client that fails to
+  // connect shows in the logs at the step that refused it.
+  const refuse = (error: string, description: string, status: 400 | 401 = 400): OAuthAnswer => {
+    log({ mcpOAuth: 'refused', error, description });
+    return oauthError(error, description, status);
+  };
   const seconds = () => Math.floor(now() / 1000);
   const resource = `${origin}/api/mcp`;
   const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource/api/mcp`;
@@ -153,7 +174,7 @@ export function createOAuth(deps: OAuthDeps) {
       try {
         checked = checkRegistration(body, deps.redirectUris);
       } catch (err) {
-        if (err instanceof ClientError) return oauthError(err.code, err.message);
+        if (err instanceof ClientError) return refuse(err.code, err.message);
         throw err;
       }
       const clientId = `updraft_client_${randomBytes(16).toString('hex')}`;
@@ -172,7 +193,10 @@ export function createOAuth(deps: OAuthDeps) {
      * a URI nobody has vouched for.
      */
     async authorize(q: URLSearchParams): Promise<string> {
-      const toConsole = (error: string, description: string) => `${origin}/connect?${new URLSearchParams({ error, error_description: description })}`;
+      const toConsole = (error: string, description: string) => {
+        log({ mcpOAuth: 'authorize refused', error, description, clientId: q.get('client_id'), redirectUri: q.get('redirect_uri') });
+        return `${origin}/connect?${new URLSearchParams({ error, error_description: description })}`;
+      };
       const clientId = q.get('client_id') ?? '';
       let client: ResolvedClient | null;
       try {
@@ -189,6 +213,7 @@ export function createOAuth(deps: OAuthDeps) {
       }
       const state = q.get('state') ?? undefined;
       const back = (error: string, description: string) => {
+        log({ mcpOAuth: 'authorize refused', error, description, clientId: client.clientId, redirectUri });
         const u = new URL(redirectUri);
         u.searchParams.set('error', error);
         u.searchParams.set('error_description', description);
@@ -281,49 +306,57 @@ export function createOAuth(deps: OAuthDeps) {
     },
 
     /** The token endpoint (RFC 6749 §3.2): the authorization code and refresh token grants. */
-    async token(form: URLSearchParams): Promise<OAuthAnswer> {
-      const clientId = form.get('client_id') ?? '';
+    async token(form: URLSearchParams, authorization?: string): Promise<OAuthAnswer> {
+      // A client may name itself in the body (client_secret_post, none) or with HTTP Basic
+      // (client_secret_basic, RFC 6749 §2.3.1). Every client here is public, so a secret it sends
+      // is ignored, but the two must not disagree.
+      const basic = basicClientId(authorization);
+      const given = form.get('client_id');
+      if (basic && given && basic !== given) return refuse('invalid_client', 'client_id in the body and in the Authorization header differ', 401);
+      const clientId = basic ?? given ?? '';
       const asked = form.get('resource');
-      if (asked !== null && !sameResource(asked)) return oauthError('invalid_target', `This server issues tokens only for ${resource}`);
+      if (asked !== null && !sameResource(asked)) return refuse('invalid_target', `This server issues tokens only for ${resource}`);
       const grantType = form.get('grant_type');
 
       if (grantType === 'authorization_code') {
         const code = form.get('code') ?? '';
         const row = /^[0-9a-f]{64}$/.test(code) ? await deps.store.takeCode(sha256hex(code)) : null;
-        if (!row) return oauthError('invalid_grant', 'The code is unknown, used or expired');
-        if (row.clientId !== clientId) return oauthError('invalid_grant', 'The code was issued to another client');
+        if (!row) return refuse('invalid_grant', 'The code is unknown, used or expired');
+        if (row.clientId !== clientId) return refuse('invalid_grant', 'The code was issued to another client');
         const redirect = form.get('redirect_uri');
-        if (redirect !== null && redirect !== row.redirectUri) return oauthError('invalid_grant', 'redirect_uri does not match the one the code was issued for');
+        if (redirect !== null && redirect !== row.redirectUri) return refuse('invalid_grant', 'redirect_uri does not match the one the code was issued for');
         const verifier = form.get('code_verifier') ?? '';
-        if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || s256(verifier) !== row.codeChallenge) return oauthError('invalid_grant', 'The PKCE code_verifier does not match');
+        if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier) || s256(verifier) !== row.codeChallenge) return refuse('invalid_grant', 'The PKCE code_verifier does not match');
         const grant = await connection(row.grantId);
-        if (!grant) return oauthError('invalid_grant', 'The connection was removed');
+        if (!grant) return refuse('invalid_grant', 'The connection was removed');
         return issue(grant, clientId, grant.scopes);
       }
 
       if (grantType === 'refresh_token') {
         const row = await findToken(form.get('refresh_token') ?? '', 'refresh');
-        if (!row) return oauthError('invalid_grant', 'The refresh token is unknown, revoked or expired');
-        if (row.clientId !== clientId) return oauthError('invalid_grant', 'The refresh token was issued to another client');
+        if (!row) return refuse('invalid_grant', 'The refresh token is unknown, revoked or expired');
+        if (row.clientId !== clientId) return refuse('invalid_grant', 'The refresh token was issued to another client');
         const grant = await connection(row.grantId);
-        if (!grant) return oauthError('invalid_grant', 'The connection was removed');
+        if (!grant) return refuse('invalid_grant', 'The connection was removed');
         if (!(await deps.store.useRefresh(row.tokenId, new Date(now()).toISOString()))) {
           // A refresh token used twice was copied: end the connection, so neither copy works.
           await deps.keys.remove(grant.userSub, grant.keyId);
           log({ mcpOAuth: 'refresh token reused: connection revoked', keyId: grant.keyId, clientId });
-          return oauthError('invalid_grant', 'The refresh token was already used; the connection has been revoked');
+          return refuse('invalid_grant', 'The refresh token was already used; the connection has been revoked');
         }
         const narrowed = form.get('scope');
         const scopes = narrowed ? narrowed.split(' ').filter((s) => grant.scopes.includes(s)) : grant.scopes;
-        if (narrowed && scopes.length === 0) return oauthError('invalid_scope', 'The scopes asked for are not part of this connection');
+        if (narrowed && scopes.length === 0) return refuse('invalid_scope', 'The scopes asked for are not part of this connection');
         return issue(grant, clientId, scopes);
       }
 
-      return oauthError('unsupported_grant_type', 'Use authorization_code or refresh_token');
+      return refuse('unsupported_grant_type', 'Use authorization_code or refresh_token');
     },
 
     /** RFC 7009: always 200. A refresh token ends its connection; an access token only itself. */
-    async revoke(form: URLSearchParams): Promise<OAuthAnswer> {
+    async revoke(form: URLSearchParams, authorization?: string): Promise<OAuthAnswer> {
+      const basic = basicClientId(authorization);
+      if (basic && !form.get('client_id')) form.set('client_id', basic);
       const raw = form.get('token') ?? '';
       const parsed = parseToken(raw);
       if (parsed) {
