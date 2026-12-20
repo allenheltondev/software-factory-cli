@@ -10,7 +10,7 @@ const PLAINTEXT = `updraft_mcp_0123456789abcdef.${'a'.repeat(64)}`;
 const KEY: McpKey = { keyId: '0123456789abcdef', label: 'Laptop', scopes: ['all:read'], prefix: 'updraft_mcp_0123456789abcdef',
   createdAt: '2026-12-18T00:00:00.000Z', expiresAt: '2099-03-18T00:00:00.000Z' };
 const view = (over: Partial<McpKeysView> = {}): McpKeysView => ({
-  keys: [], max: 5, scopes: ['jobs:read', 'jobs:write', 'config:read', 'insights:read', 'all:read', 'all:write'], defaultDays: 90, maxDays: 366, oauth: true, ...over,
+  keys: [], max: 5, scopes: ['jobs:read', 'jobs:write', 'config:read', 'insights:read', 'all:read', 'all:write'], defaultDays: 90, maxDays: 366, oauth: true, claudeConnectorAvailable: true, ...over,
 });
 const show = (api: ReturnType<typeof fakeApi>) => render(<MemoryRouter><AssistantKeysPage api={api} /></MemoryRouter>);
 
@@ -79,11 +79,21 @@ describe('AssistantKeysPage connection instructions', () => {
   });
 
   it('says the Claude app cannot connect when this deployment has no OAuth sign-in', async () => {
-    show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view({ oauth: false })) }));
+    show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view({ oauth: false, claudeConnectorAvailable: false })) }));
     const app = await screen.findByTestId('connect-claude-app');
     expect(app).toHaveTextContent('cannot connect yet');
     expect(app).not.toHaveTextContent('Add custom connector');
     expect(screen.queryByTestId('connect-claude-code-oauth')).not.toBeInTheDocument();
     expect(screen.getByTestId('assistant-add-command')).toBeInTheDocument();
+  });
+});
+
+describe('AssistantKeysPage with OAuth on but Claude\'s callback not allowed', () => {
+  it('does not offer the Claude app, and still offers Claude Code\'s sign-in without a key', async () => {
+    show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view({ oauth: true, claudeConnectorAvailable: false })) }));
+    const app = await screen.findByTestId('connect-claude-app');
+    expect(app).toHaveTextContent("does not allow Claude's callback address");
+    expect(app).not.toHaveTextContent('Add custom connector');
+    expect(screen.getByTestId('connect-claude-code-oauth')).toHaveTextContent('/mcp');
   });
 });

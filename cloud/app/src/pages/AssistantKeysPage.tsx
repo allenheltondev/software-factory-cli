@@ -96,7 +96,7 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
       {load.state === 'error' && <Alert variant="error">{load.message}</Alert>}
       {load.state === 'ok' && (
         <>
-          <ConnectCard oauth={load.view.oauth} addCommand={addCommand} copied={copied} onCopy={(what, value) => void copy(what, value)} />
+          <ConnectCard oauth={load.view.oauth} claudeApp={load.view.claudeConnectorAvailable} addCommand={addCommand} copied={copied} onCopy={(what, value) => void copy(what, value)} />
           {created && (
             <Alert variant="success" data-testid="assistant-key-created">
               <div className="flex flex-col gap-2">
@@ -174,9 +174,10 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
 
 /**
  * How to connect each kind of client, always on the page: the Claude app signs in with OAuth (when this
- * deployment offers it), Claude Code and other clients send a key.
+ * deployment offers it and allows Claude's callback), Claude Code and other clients send a key, or Claude
+ * Code signs in through its own loopback callback whenever OAuth is on.
  */
-function ConnectCard({ oauth, addCommand, copied, onCopy }: { oauth: boolean; addCommand: string; copied: string | null; onCopy: (what: string, value: string) => void }) {
+function ConnectCard({ oauth, claudeApp, addCommand, copied, onCopy }: { oauth: boolean; claudeApp: boolean; addCommand: string; copied: string | null; onCopy: (what: string, value: string) => void }) {
   return (
     <Card data-testid="assistant-connect">
       <CardHeader><CardTitle>Connect an assistant</CardTitle></CardHeader>
@@ -192,7 +193,7 @@ function ConnectCard({ oauth, addCommand, copied, onCopy }: { oauth: boolean; ad
 
           <section className="flex flex-col gap-1" data-testid="connect-claude-app">
             <h2 className="font-medium">Claude app (web, desktop and mobile)</h2>
-            {oauth ? (
+            {claudeApp ? (
               <ol className="list-decimal pl-5">
                 <li>In Claude, open <strong>Settings → Connectors</strong> and choose <strong>Add custom connector</strong>.</li>
                 <li>Name it <em>Updraft</em> and paste the server URL above. Leave the OAuth fields empty.</li>
@@ -201,8 +202,10 @@ function ConnectCard({ oauth, addCommand, copied, onCopy }: { oauth: boolean; ad
               </ol>
             ) : (
               <p className="text-muted-foreground">
-                This deployment does not offer sign-in for custom connectors (it has no public console address set), so the Claude
-                app cannot connect yet. Claude Code and other clients can, with a key.
+                {oauth
+                  ? "This deployment's sign-in does not allow Claude's callback address (MCP_OAUTH_REDIRECT_URIS), so the Claude app cannot connect yet."
+                  : 'This deployment does not offer sign-in for custom connectors (it has no public console address set), so the Claude app cannot connect yet.'}
+                {' '}Claude Code and other clients can, with a key.
               </p>
             )}
           </section>

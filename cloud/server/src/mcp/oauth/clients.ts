@@ -15,6 +15,17 @@ import { isIP } from 'node:net';
  */
 
 export const DEFAULT_REDIRECT_URIS = ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback'];
+/** Where the Claude app's custom connectors send people back to. */
+export const CLAUDE_CALLBACKS: readonly string[] = DEFAULT_REDIRECT_URIS;
+
+/**
+ * Whether the Claude app's custom connectors can finish signing in: one of its callbacks is on the
+ * allow list. A custom MCP_OAUTH_REDIRECT_URIS replaces the defaults and may leave them out, which
+ * leaves OAuth on for loopback clients (Claude Code) but not for the Claude app.
+ */
+export function allowsClaudeConnector(allowed: readonly string[]): boolean {
+  return CLAUDE_CALLBACKS.some((uri) => allowed.includes(uri));
+}
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
