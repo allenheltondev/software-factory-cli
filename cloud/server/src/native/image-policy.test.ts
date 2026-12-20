@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { GetCommand, TransactWriteCommand, DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
+import { GetCommand, type TransactWriteCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { codexLoginPort, createImageCapabilities, createImagePolicies, imageCapabilityKey, imageDecision, recordCodexCapability, recordLoginsCapability, WORKER_PROTOCOL, type ImagePolicy } from './image-policy.js';
 import { classifyReadiness } from './readiness.js';
 import { createNativeStore, type Worker } from './store.js';
@@ -115,12 +115,24 @@ describe('image capabilities (#125)', () => {
   });
 
   it('records both logins with Codex on 8082, so a Codex record from a build before the per-CLI ports gains its port', async () => {
-    const send = vi.fn(async (_command: { input: Record<string, unknown> }) => ({}));
+    const codexRecord = { pk: 'NATIVE_IMAGE#10.0', sk: 'CAPABILITIES', imageVersion: '10.0', codex: true, codexVersion: '0.172.0', recordedAt: '2026-01-01T00:00:00.000Z' };
+    const send = vi.fn(async (command: { input: Record<string, unknown> }) => (command instanceof GetCommand ? { Item: codexRecord } : {}));
     await recordLoginsCapability(dbWith(send), 'table', '10.0', new Date(0));
-    const input = send.mock.calls[0]![0].input as { UpdateExpression: string; ConditionExpression: string; ExpressionAttributeValues: Record<string, unknown> };
-    expect(input.UpdateExpression).toBe('SET logins = :yes, codexLoginPort = :port, loginsRecordedAt = :at');
-    expect(input.ExpressionAttributeValues[':port']).toBe(8082);
-    // Only on a version whose Codex capability is already recorded.
-    expect(input.ConditionExpression).toBe('imageVersion = :version AND codex = :yes');
+    // A get and a put, never an update: the image build's deploy role may not update items.
+    expect(send.mock.calls.map(([c]) => c.constructor.name)).toEqual(['GetCommand', 'PutCommand']);
+    const input = send.mock.calls[1]![0].input as { Item: Record<string, unknown>; ConditionExpression: string; ExpressionAttributeValues: Record<string, unknown> };
+    // Everything the Codex record held is kept.
+    expect(input.Item).toEqual({ ...codexRecord, logins: true, codexLoginPort: 8082, loginsRecordedAt: new Date(0).toISOString() });
+    // Only on the record just read, whose Codex capability is recorded.
+    expect(input.ConditionExpression).toBe('imageVersion = :version AND codex = :yes AND recordedAt = :recordedAt');
+    expect(input.ExpressionAttributeValues).toEqual({ ':version': '10.0', ':yes': true, ':recordedAt': codexRecord.recordedAt });
+  });
+
+  it('refuses to record both logins on a version without Codex recorded', async () => {
+    const none = vi.fn(async (_command: { input: Record<string, unknown> }) => ({}));
+    await expect(recordLoginsCapability(dbWith(none), 'table', '10.0')).rejects.toThrow('Codex is not recorded for image 10.0');
+    expect(none).toHaveBeenCalledTimes(1);
+    const other = vi.fn(async () => ({ Item: { imageVersion: '9.0', codex: true } }));
+    await expect(recordLoginsCapability(dbWith(other), 'table', '10.0')).rejects.toThrow('Codex is not recorded');
   });
 });

@@ -277,7 +277,9 @@ too); it is disabled while that session has active, settling or queued work (`re
 1. **Image.** Ship the UID split, both listeners and the packet filter. The image build runs the
    shared smoke check (both CLIs start, each as its own UID, both login routes answer on their own
    ports) and only then records `logins: true` in the image's capability record
-   (`NATIVE_IMAGE#<version>` / `CAPABILITIES`, beside `codex: true`). Old payloads still produce
+   (`NATIVE_IMAGE#<version>` / `CAPABILITIES`, beside `codex: true`). It reads the record and puts
+   it back with `logins` added, conditional on it being unchanged, so the deploy role needs only
+   `dynamodb:GetItem` and `dynamodb:PutItem` there, as for the Codex record. Old payloads still produce
    Claude-only and Codex-only VMs on this image.
 2. **Backend.** Codex on a subscription runs only on a shared session, and only where the deployed
    image has `logins: true`. The Codex-only session path is removed (review decision 2): no new

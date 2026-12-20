@@ -1,5 +1,5 @@
 import { ConditionalCheckFailedException, DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand } from '@aws-sdk/lib-dynamodb';
 
 /** Exact image approvals, never a version ordering. This control plane implements protocol 1. */
 export const WORKER_PROTOCOL = 'tenant-browser-1';
@@ -109,13 +109,22 @@ export type ImageCapabilityReader = ReturnType<typeof createImageCapabilities>;
  * Records that a verified image version runs both logins in one session. Idempotent; needs Codex
  * recorded first. The shared smoke check reached Codex's listener on 8082, so this also records
  * that port: a Codex record written by a build before the per-CLI ports has none.
+ *
+ * A read and a conditional put rather than an update: the image build's deploy role may get and
+ * put image records but not update them. The put is conditional on the record being the one read
+ * (same version, Codex recorded, same `recordedAt`), so a record changed in between is never
+ * overwritten: the put fails and the build says so.
  */
 export async function recordLoginsCapability(db: DynamoDBDocumentClient, table: string, imageVersion: string, at = new Date()) {
   if (!/^[\w.-]{1,64}$/.test(imageVersion)) throw new Error('Invalid image capability');
-  await db.send(new UpdateCommand({ TableName: table, Key: imageCapabilityKey(imageVersion),
-    UpdateExpression: 'SET logins = :yes, codexLoginPort = :port, loginsRecordedAt = :at',
-    ConditionExpression: 'imageVersion = :version AND codex = :yes',
-    ExpressionAttributeValues: { ':yes': true, ':port': 8082, ':at': at.toISOString(), ':version': imageVersion } }));
+  const key = imageCapabilityKey(imageVersion);
+  const { Item } = await db.send(new GetCommand({ TableName: table, Key: key, ConsistentRead: true }));
+  if (Item?.imageVersion !== imageVersion || Item.codex !== true) throw new Error(`Codex is not recorded for image ${imageVersion}`);
+  const recordedAt = typeof Item.recordedAt === 'string' ? Item.recordedAt : undefined;
+  await db.send(new PutCommand({ TableName: table,
+    Item: { ...Item, ...key, logins: true, codexLoginPort: 8082, loginsRecordedAt: at.toISOString() },
+    ConditionExpression: `imageVersion = :version AND codex = :yes AND ${recordedAt ? 'recordedAt = :recordedAt' : 'attribute_not_exists(recordedAt)'}`,
+    ExpressionAttributeValues: { ':version': imageVersion, ':yes': true, ...(recordedAt ? { ':recordedAt': recordedAt } : {}) } }));
 }
 
 /**
