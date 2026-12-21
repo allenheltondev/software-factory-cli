@@ -358,14 +358,14 @@ function usage(config: ConsoleConfig, which: 'all' | 'enabled') {
  * set first (bring your own key, #64), or the job would fail in the microVM. `keys` are the names
  * of the tenant's keys that are set (never their values).
  */
-export function missingKeys(config: ConsoleConfig, keys: ReadonlySet<string>): ConfigIssue[] {
+export function missingKeys(config: ConsoleConfig, keys: ReadonlySet<string>, notes: ReadonlyMap<string, string> = new Map()): ConfigIssue[] {
   const out: ConfigIssue[] = [];
   const need = (path: string, adapter: CloudAgent) => {
     // An agent this deployment does not run: compiling it says so, with what to do instead;
     // asking for its key first would send the tenant to a key the key page cannot take.
     if (!CONSOLE_AGENTS.includes(adapter)) return;
     const name = SUPPORTED_AGENT_KEY_ENV[adapter];
-    if (!keys.has(name)) out.push({ path, message: `set the tenant's ${name} first: jobs run ${adapter} with your own key` });
+    if (!keys.has(name)) out.push({ path, message: notes.get(name) ?? `set the tenant's ${name} first: jobs run ${adapter} with your own key` });
   };
   for (const [name, u] of usage(config, 'enabled')) {
     const w = config.workflows[name];

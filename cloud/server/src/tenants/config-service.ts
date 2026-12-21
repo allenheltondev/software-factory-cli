@@ -10,14 +10,17 @@ import type { CloudAgent } from './agents.js';
 import { DEFAULT_PROMPTS } from './default-prompts.js';
 import { configPrefix, SOURCE_FILE } from './paths.js';
 import { publishTenantConfig, type ConfigSource } from './publish.js';
+import type { SubscriptionBindings } from './readiness-service.js';
+import { NO_COVERAGE, subscriptionCoverage } from './subscription-keys.js';
 
 /**
  * A tenant's configuration in the console (#69), for its members only: what the editor loads,
  * a preview of the compiled config, publishing, the version history and re-activating a version.
  *
  * - **Validation** is the worker's own (`validateConfig`, through config.ts) plus Updraft Cloud's
- *   rules (console.ts): platform-enforced fields, limits, and agents whose keys are set. A preview
- *   and a publish check exactly the same things.
+ *   rules (console.ts): platform-enforced fields, limits, and agents whose keys are set, or whose
+ *   triggers a subscription takes (subscription-keys.ts). A preview and a publish check exactly
+ *   the same things.
  * - **Publishing** is publish.ts: the bundle is uploaded to `config/<n+1>/` first, and only then
  *   does the tenant's `activeConfigVersion` move, in a conditional write. Anything that fails
  *   leaves the active version as it was.
@@ -42,6 +45,12 @@ export interface ConfigServiceDeps {
   github: Pick<GitHubFlows, 'configContext'>;
   objects: ObjectStore;
   now?: () => number;
+  /**
+   * The installation's subscription bindings, as dispatch reads them (readiness-service.ts
+   * nativeBindingOf): a key a subscription stands in for on every trigger is not required.
+   * Absent: every agent needs its key.
+   */
+  subscriptions?: (installationId: number) => Promise<SubscriptionBindings | undefined>;
 }
 
 export interface VersionSummary {
@@ -105,7 +114,7 @@ function autoMergeRepositories(source: ConfigSource | null): Map<string, string>
   return out;
 }
 
-export function createConfigService({ store, github, objects, now = () => Date.now() }: ConfigServiceDeps) {
+export function createConfigService({ store, github, objects, now = () => Date.now(), subscriptions }: ConfigServiceDeps) {
   /** What a version was written as; null for one published before versions kept it. */
   async function readSource(v: ConfigVersion): Promise<ConfigSource | null> {
     // Only files the version lists are read, so a missing object is never asked for.
@@ -138,31 +147,44 @@ export function createConfigService({ store, github, objects, now = () => Date.n
       const parsed = v1.parseConsoleConfig(source.config);
       if (!parsed.ok) return { ok: false, errors: parsed.errors, warnings: [] };
       v1Config = parsed.config;
-      const keyErrors = v1.missingKeys(parsed.config, await keysSet(ctx.tenant.installationId));
-      if (keyErrors.length) return { ok: false, errors: keyErrors, warnings: [] };
       submission = v1.toTenantSubmission(parsed.config);
       source = { format: 'console', config: parsed.config };
     } else if (source.format === 'console') {
       const parsed = parseConsoleConfig(source.config);
       if (!parsed.ok) return { ok: false, errors: parsed.errors, warnings: [] };
       consoleConfig = parsed.config;
-      const keyErrors = missingKeys(parsed.config, await keysSet(ctx.tenant.installationId));
-      if (keyErrors.length) return { ok: false, errors: keyErrors, warnings: [] };
       submission = toTenantSubmission(parsed.config);
       source = { format: 'console', config: parsed.config };
     } else {
       submission = { config: source.config, prompts: prompts ?? {} };
     }
     const result = compileTenantConfig(submission, { appId: ctx.appId }, repositoryIds(ctx));
+    // Every agent an enabled repository can start needs its key set now, or its jobs would fail,
+    // unless a subscription takes every trigger that needs it (dispatch then never hands the job
+    // that key: jobs/launch.ts). Which triggers it takes is read from the compiled rules.
+    const keys = await keysSet(ctx.tenant.installationId);
+    const coverage = result.ok ? await subscriptionCoverage(await readSubscriptions(ctx.tenant.installationId), result.dispatch) : NO_COVERAGE;
+    const usable = new Set([...keys, ...coverage.covered]);
+    // The console's own key rule first, on the agent the person edits, as before.
+    const keyErrors = consoleConfig ? missingKeys(consoleConfig, usable, coverage.notes) : v1Config ? v1.missingKeys(v1Config, usable, coverage.notes) : [];
+    if (keyErrors.length) return { ok: false, errors: keyErrors, warnings: [] };
     const map = (issues: ConfigIssue[]) =>
       consoleConfig ? issues.map((i) => ({ ...i, path: toConsolePath(i.path, consoleConfig) })) : v1Config ? issues.map((i) => ({ ...i, path: v1.toConsolePath(i.path, v1Config) })) : issues;
     if (!result.ok) return { ok: false, errors: map(result.errors), warnings: [] };
-    // Whatever it was written as (a tenant-admin version being re-activated included): every agent
-    // an enabled repository can start needs its key set now, or its jobs would fail.
-    const keys = await keysSet(ctx.tenant.installationId);
-    const unset = result.keys.filter((k) => !keys.has(k.key)).map((k) => ({ path: k.path, message: `set the tenant's ${k.key} first: jobs run this agent with your own key` }));
+    // Whatever it was written as (a tenant-admin version being re-activated included).
+    const unset = result.keys.filter((k) => !usable.has(k.key)).map((k) => ({ path: k.path, message: coverage.notes.get(k.key) ?? `set the tenant's ${k.key} first: jobs run this agent with your own key` }));
     if (unset.length) return { ok: false, errors: map(unset), warnings: [] };
-    return { ok: true, compiled: { submission, source, yaml: result.files['config.yaml']!, warnings: map(result.warnings) } };
+    return { ok: true, compiled: { submission, source, yaml: result.files['config.yaml']!, warnings: [...map(result.warnings), ...coverage.warnings] } };
+  }
+
+  /** The installation's subscription routing as dispatch reads it; unreadable: none (keys are then required). */
+  async function readSubscriptions(installationId: number): Promise<SubscriptionBindings | undefined> {
+    if (!subscriptions) return undefined;
+    try {
+      return await subscriptions(installationId);
+    } catch {
+      return undefined;
+    }
   }
 
   async function activeSource(installationId: number, active: number | undefined): Promise<ConfigSource | null> {

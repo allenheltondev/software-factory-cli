@@ -130,6 +130,13 @@ const parameter = async (name: string): Promise<string | null> => {
 const killSwitch = createKillSwitch({ read: () => parameter(process.env.KILL_SWITCH_PARAMETER || KILL_SWITCH_PARAMETER) });
 const jobImageParameter = process.env.JOB_IMAGE_VERSION_PARAMETER ?? '';
 const native = store ? nativeAws(store) : undefined;
+/** Claude's subscription binding as dispatch reads it: the pinned route for its installation, else the managed session. */
+const claudeBinding = async (id: number) => {
+  const binding = native?.launch?.route.installationId === id ? native.launch : await native?.resolveNative?.(id);
+  return binding ? nativeBindingOf(binding) : undefined;
+};
+/** Codex on a ChatGPT plan (#196): the binding dispatch resolves (resolveCodex), read the same way. */
+const codexBinding = native?.resolveCodex ? async (id: number) => nativeBindingOf(await native.resolveCodex!(id), 'codex') : undefined;
 
 const agentKeyService =
   store && github
@@ -220,7 +227,9 @@ const app = createApp({
           ...(retryFunction ? { requestRetry, requestQueueCancel } : {}),
           queue: createDynamoQueueStore(tableName),
         }),
-        ...(bucket ? { config: createConfigService({ store, github, objects }) } : {}),
+        // A key a subscription stands in for (on every trigger that needs it) is not required.
+        ...(bucket ? { config: createConfigService({ store, github, objects,
+          subscriptions: async (id) => ({ claude: await claudeBinding(id), ...(codexBinding ? { codex: await codexBinding(id) } : {}) }) }) } : {}),
         readiness: createReadinessService({
           store,
           github,
@@ -229,13 +238,8 @@ const app = createApp({
           killSwitch,
           queue: createDynamoQueueStore(tableName),
           ...(jobImageParameter ? { imageVersion: async () => (await parameter(jobImageParameter))?.trim() || null } : {}),
-          native: async (id) => {
-            // The binding dispatch would use: the pinned route for its installation, else the managed session.
-            const binding = native?.launch?.route.installationId === id ? native.launch : await native?.resolveNative?.(id);
-            return binding ? nativeBindingOf(binding) : undefined;
-          },
-          // Codex on a ChatGPT plan (#196): the binding dispatch resolves (resolveCodex), read the same way.
-          ...(native?.resolveCodex ? { codex: async (id: number) => nativeBindingOf(await native.resolveCodex!(id), 'codex') } : {}),
+          native: claudeBinding,
+          ...(codexBinding ? { codex: codexBinding } : {}),
         }),
         // Insights: the tenant's shared state database, read only (tenants/*/state/state.db).
         telemetry: createTelemetryService({ store, github, secrets: createSecretsManagerPort(), check: checkHoneycombKey() }),
