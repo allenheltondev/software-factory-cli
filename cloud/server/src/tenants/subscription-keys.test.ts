@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NativeReadiness } from '../jobs/launch.js';
 import { createGitHubFlows, type GitHubFlows } from '../flows/github.js';
 import type { GitHubApi } from '../github/client.js';
@@ -8,6 +8,7 @@ import { createMemoryStore, type Store, type Tenant } from '../store/store.js';
 import { createConfigService, type ObjectStore } from './config-service.js';
 import { defaultConsoleConfig } from './console.js';
 import type { NativeBinding, SubscriptionBindings } from './readiness-service.js';
+import type { SubscriptionLookups } from './subscription-keys.js';
 
 /**
  * Subscription routing stands in for the provider's API key in config validation, as it does in
@@ -53,7 +54,14 @@ let store: Store;
 let flows: GitHubFlows;
 let bindings: SubscriptionBindings | undefined;
 const objects: ObjectStore = { get: async () => null, put: async () => {} };
-const service = () => createConfigService({ store, github: flows, objects, now: () => NOW, subscriptions: async () => bindings });
+/** Each provider looked up on its own, as lambda.ts wires it: a provider absent from `bindings` has none. */
+const lookups = (): SubscriptionLookups => ({ claude: async () => bindings?.claude, codex: async () => bindings?.codex });
+const service = (subscriptions: SubscriptionLookups = lookups()) => createConfigService({ store, github: flows, objects, now: () => NOW, subscriptions });
+const dropKey = async (name: string) => {
+  const meta = await store.getAgentKeyMeta(ID, name);
+  if (meta) await store.deleteAgentKeyMeta(ID, name, meta);
+};
+const failing = async (): Promise<never> => { throw new Error('mode table unreadable'); };
 
 beforeEach(async () => {
   store = createMemoryStore();
@@ -126,8 +134,52 @@ describe('agent keys under subscription routing', () => {
     ]);
   });
 
-  it('requires the key when the subscription routing cannot be read', async () => {
-    const out = await createConfigService({ store, github: flows, objects, now: () => NOW, subscriptions: async () => { throw new Error('down'); } }).preview(OWNER, ID, config());
-    expect(out.ok).toBe(false);
+  it('requires the key when the subscription routing cannot be read, and says so', async () => {
+    const out = await service({ claude: failing }).preview(OWNER, ID, config());
+    expect(!out.ok && out.errors).toEqual([
+      expect.objectContaining({ path: 'agents.claude', message: expect.stringMatching(/add your ANTHROPIC_API_KEY: Claude subscription routing could not be read just now/) }),
+    ]);
+  });
+
+  it("keeps Claude's coverage when Codex's lookup fails: a Claude-only config still validates", async () => {
+    // Codex's routing unreadable (its mode or image check failing) must not cost Claude its proven
+    // coverage; dispatch, too, lets Claude-only work proceed then (jobs/launch.ts).
+    const d = config();
+    // Codex off: its reviewer is Claude too, which review allows only with allowSameAgent.
+    const w = d.workflows.implement!;
+    const claudeOnly = { ...d, agents: { ...d.agents, codex: { ...d.agents.codex!, enabled: false } }, workflows: { ...d.workflows, implement: { ...w, review: { ...w.review, allowSameAgent: true } } } };
+    await dropKey('CODEX_API_KEY');
+    const out = await service({ claude: async () => claude(), codex: failing }).preview(OWNER, ID, claudeOnly);
+    expect(out).toMatchObject({ ok: true, warnings: [] });
+  });
+
+  it("keeps Claude's coverage when Codex's lookup fails, and requires only Codex's key where Codex is used", async () => {
+    await dropKey('CODEX_API_KEY');
+    const out = await service({ claude: async () => claude(), codex: failing }).preview(OWNER, ID, config());
+    expect(!out.ok && out.errors).toEqual([
+      expect.objectContaining({ path: 'agents.codex', message: expect.stringMatching(/add your CODEX_API_KEY: Codex subscription routing could not be read just now/) }),
+    ]);
+  });
+
+  it("keeps Codex's coverage when Claude's lookup fails", async () => {
+    // The inverse: Codex on the ChatGPT plan for the trigger, no CODEX_API_KEY; Claude's key set,
+    // and Claude's routing unreadable.
+    await dropKey('CODEX_API_KEY');
+    await store.putAgentKeyMeta(ID, { name: 'ANTHROPIC_API_KEY', updatedAt: tenant.createdAt, updatedBy: 'owner' });
+    const codex: NativeBinding = { enabled: true, triggers: [{ repositoryId: 99, repository: 'owner/app', label: 'updraft' }], explicitTriggers: true, readiness: async () => 'ready' };
+    const out = await service({ claude: failing, codex: async () => codex }).preview(OWNER, ID, config());
+    expect(out).toMatchObject({ ok: true, warnings: [] });
+  });
+
+  it('bounds a lookup that never answers: only that provider loses coverage', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await store.putAgentKeyMeta(ID, { name: 'CODEX_API_KEY', updatedAt: tenant.createdAt, updatedBy: 'owner' });
+      const pending = service({ claude: async () => claude(), codex: () => new Promise<never>(() => {}) }).preview(OWNER, ID, config());
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await pending).toMatchObject({ ok: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -2,7 +2,7 @@ import { readinessAction, type NativeReadiness } from '../jobs/launch.js';
 import { providerKeys, type NativeProvider } from '../native/provider.js';
 import type { DispatchRules } from '../store/store.js';
 import type { ConfigIssue } from './config.js';
-import { subscriptionsTaking, type SubscriptionBindings } from './readiness-service.js';
+import { subscriptionsTaking, type NativeBinding, type SubscriptionBindings } from './readiness-service.js';
 
 /**
  * Which agent keys an installation's subscriptions stand in for, for config validation
@@ -36,24 +36,56 @@ function describeReadiness(r: NativeReadiness): string {
   return 'not ready yet';
 }
 
-async function readinessOf(read: () => Promise<NativeReadiness>): Promise<NativeReadiness | undefined> {
+/** A read that never throws and never takes longer than READ_TIMEOUT_MS: `failed` when it did either. */
+async function bounded<T>(read: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([read(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), READ_TIMEOUT_MS); })]);
+    const value = await Promise.race([read(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), READ_TIMEOUT_MS); })]);
+    return { ok: true, value };
   } catch {
-    return undefined;
+    return { ok: false };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function subscriptionCoverage(bindings: SubscriptionBindings | undefined, rules: DispatchRules): Promise<SubscriptionCoverage> {
-  if (!bindings) return NO_COVERAGE;
+/** How each provider's subscription binding is read, as dispatch reads it; a provider not deployed has none. */
+export type SubscriptionLookups = Partial<Record<NativeProvider, (installationId: number) => Promise<NativeBinding | undefined>>>;
+
+/** The bindings read, and the providers whose routing could not be read (failed or timed out). */
+export interface SubscriptionsRead {
+  bindings: SubscriptionBindings;
+  unreadable: Set<NativeProvider>;
+}
+
+/**
+ * Each provider's binding, read on its own and concurrently: one that fails or times out never
+ * costs the other its coverage (dispatch, too, lets Claude-only work proceed with Codex's routing
+ * unreadable: jobs/launch.ts). Only the unreadable provider's key stays required.
+ */
+export async function readSubscriptions(lookups: SubscriptionLookups | undefined, installationId: number): Promise<SubscriptionsRead> {
+  const out: SubscriptionsRead = { bindings: {}, unreadable: new Set() };
+  if (!lookups) return out;
+  await Promise.all(PROVIDERS.map(async (provider) => {
+    const lookup = lookups[provider];
+    if (!lookup) return;
+    const read = await bounded(() => lookup(installationId));
+    if (read.ok) out.bindings[provider] = read.value;
+    else out.unreadable.add(provider);
+  }));
+  return out;
+}
+
+export async function subscriptionCoverage(read: SubscriptionsRead, rules: DispatchRules): Promise<SubscriptionCoverage> {
+  const { bindings, unreadable } = read;
   const out: SubscriptionCoverage = { covered: new Set(), notes: new Map(), warnings: [] };
   for (const provider of PROVIDERS) {
     const binding = bindings[provider];
-    if (!binding) continue;
     const { apiKey, name } = providerKeys(provider);
+    if (!binding) {
+      if (unreadable.has(provider)) out.notes.set(apiKey, `add your ${apiKey}: ${name} subscription routing could not be read just now, so it cannot stand in for the key (try again)`);
+      continue;
+    }
     // Every trigger of an enabled repository whose workflow needs this provider's key.
     const needing: { repository: string; label: string; taken: boolean }[] = [];
     for (const [repository, rule] of Object.entries(rules.repositories)) {
@@ -79,7 +111,8 @@ export async function subscriptionCoverage(bindings: SubscriptionBindings | unde
       out.warnings.push({ path: `subscriptions.${provider}`, message: `${binding.unavailable}. Jobs routed to the ${name} subscription wait until it can run them; they are never run on ${apiKey}.` });
       continue;
     }
-    const readiness = await readinessOf(binding.readiness);
+    const r = await bounded(binding.readiness);
+    const readiness = r.ok ? r.value : undefined;
     if (readiness === 'ready') continue;
     out.warnings.push({
       path: `subscriptions.${provider}`,

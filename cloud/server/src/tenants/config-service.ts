@@ -10,8 +10,7 @@ import type { CloudAgent } from './agents.js';
 import { DEFAULT_PROMPTS } from './default-prompts.js';
 import { configPrefix, SOURCE_FILE } from './paths.js';
 import { publishTenantConfig, type ConfigSource } from './publish.js';
-import type { SubscriptionBindings } from './readiness-service.js';
-import { NO_COVERAGE, subscriptionCoverage } from './subscription-keys.js';
+import { NO_COVERAGE, readSubscriptions, subscriptionCoverage, type SubscriptionLookups } from './subscription-keys.js';
 
 /**
  * A tenant's configuration in the console (#69), for its members only: what the editor loads,
@@ -46,11 +45,12 @@ export interface ConfigServiceDeps {
   objects: ObjectStore;
   now?: () => number;
   /**
-   * The installation's subscription bindings, as dispatch reads them (readiness-service.ts
-   * nativeBindingOf): a key a subscription stands in for on every trigger is not required.
+   * How each provider's subscription binding is read, as dispatch reads it (readiness-service.ts
+   * nativeBindingOf): a key a subscription stands in for on every trigger is not required. Each
+   * provider is read on its own; one that cannot be read leaves only its own key required.
    * Absent: every agent needs its key.
    */
-  subscriptions?: (installationId: number) => Promise<SubscriptionBindings | undefined>;
+  subscriptions?: SubscriptionLookups;
 }
 
 export interface VersionSummary {
@@ -163,7 +163,7 @@ export function createConfigService({ store, github, objects, now = () => Date.n
     // unless a subscription takes every trigger that needs it (dispatch then never hands the job
     // that key: jobs/launch.ts). Which triggers it takes is read from the compiled rules.
     const keys = await keysSet(ctx.tenant.installationId);
-    const coverage = result.ok ? await subscriptionCoverage(await readSubscriptions(ctx.tenant.installationId), result.dispatch) : NO_COVERAGE;
+    const coverage = result.ok ? await subscriptionCoverage(await readSubscriptions(subscriptions, ctx.tenant.installationId), result.dispatch) : NO_COVERAGE;
     const usable = new Set([...keys, ...coverage.covered]);
     // The console's own key rule first, on the agent the person edits, as before.
     const keyErrors = consoleConfig ? missingKeys(consoleConfig, usable, coverage.notes) : v1Config ? v1.missingKeys(v1Config, usable, coverage.notes) : [];
@@ -175,16 +175,6 @@ export function createConfigService({ store, github, objects, now = () => Date.n
     const unset = result.keys.filter((k) => !usable.has(k.key)).map((k) => ({ path: k.path, message: coverage.notes.get(k.key) ?? `set the tenant's ${k.key} first: jobs run this agent with your own key` }));
     if (unset.length) return { ok: false, errors: map(unset), warnings: [] };
     return { ok: true, compiled: { submission, source, yaml: result.files['config.yaml']!, warnings: [...map(result.warnings), ...coverage.warnings] } };
-  }
-
-  /** The installation's subscription routing as dispatch reads it; unreadable: none (keys are then required). */
-  async function readSubscriptions(installationId: number): Promise<SubscriptionBindings | undefined> {
-    if (!subscriptions) return undefined;
-    try {
-      return await subscriptions(installationId);
-    } catch {
-      return undefined;
-    }
   }
 
   async function activeSource(installationId: number, active: number | undefined): Promise<ConfigSource | null> {

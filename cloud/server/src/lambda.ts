@@ -229,7 +229,7 @@ const app = createApp({
         }),
         // A key a subscription stands in for (on every trigger that needs it) is not required.
         ...(bucket ? { config: createConfigService({ store, github, objects,
-          subscriptions: async (id) => ({ claude: await claudeBinding(id), ...(codexBinding ? { codex: await codexBinding(id) } : {}) }) }) } : {}),
+          subscriptions: { claude: claudeBinding, ...(codexBinding ? { codex: codexBinding } : {}) } }) } : {}),
         readiness: createReadinessService({
           store,
           github,
