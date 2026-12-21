@@ -1147,4 +1147,14 @@ describe('finishDetail (#71)', () => {
     expect(finishDetail({ benchmark: { runId: 'r', caseId: 'c', arm: 'a' }, summary: {}, logs: [] }).routing).toEqual({ source: 'fixed', pool: 'benchmark' });
     expect(finishDetail({ summary: { routing }, logs: [] }).routing).toEqual(routing);
   });
+
+  it("reports a team run's team as its pool, and the issue its agent was given", async () => {
+    const { finishDetail, qualityOf } = await import('../image/runner/job.mjs');
+    const benchmark = { runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha' };
+    expect(finishDetail({ benchmark, summary: {}, logs: [] }).routing).toEqual({ source: 'fixed', pool: 'alpha' });
+    const summary = { baseSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' };
+    expect(qualityOf({ benchmark, summary })).toEqual({ startingSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' });
+    // Only a benchmark job reports either.
+    expect(qualityOf({ summary })).toBeUndefined();
+  });
 });

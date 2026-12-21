@@ -143,6 +143,22 @@ describe('finished job enrichment', () => {
     const [plain] = await send({ M: identity });
     expect(plain?.benchmark).toEqual({ runId: 'pilot', caseId: 'issue-17', arm: 'fast' });
   });
+
+  it('tags a team run with its benchmarkId, taskId, team and trial, and says what it ran with', async () => {
+    const S = (s: string) => ({ S: s });
+    const benchmark = { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('alpha'), team: S('alpha'), trial: { N: '2' } } };
+    const quality = { M: { startingSha: S('a'.repeat(40)), issueFingerprint: S('0123456789abcdef') } };
+    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, benchmark, detail: { M: { quality } } } } }], 'test', async () => true);
+    expect(event).toMatchObject({
+      tags: { benchmarkId: 'pilot', taskId: 'task-1', team: 'alpha', trial: 2 },
+      ran: { baseSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' },
+      quality: { startingSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' },
+    });
+    // A job of the per-agent dispatch is tagged with its arm; a job that is no benchmark's has no tags.
+    const [arm] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, benchmark: { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('fast') } } } } }], 'test', async () => true);
+    expect(arm).toMatchObject({ tags: { benchmarkId: 'pilot', taskId: 'task-1', arm: 'fast' }, ran: {} });
+    expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('tags');
+  });
 });
 
 describe('quality signals', () => {

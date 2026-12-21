@@ -817,6 +817,14 @@ export interface Store {
   /** First dispatch owns this run/case, including concurrent arms. */
   pinBenchmarkCase(installation: number, run: string, caseId: string, pin: string): Promise<boolean>;
   /**
+   * A team run's inputs for one task and trial of a benchmark (team-runs.ts): the first request
+   * stores `pin` and every later one gets it back, so teams started later (a retry after a
+   * throttle) run on what the first ones did. Returns the stored pin, ours or an earlier one.
+   */
+  pinTeamRun(installation: number, benchmarkId: string, task: string, pin: string): Promise<string>;
+  /** The pin pinTeamRun stored for this task and trial, or null. */
+  getTeamRunPin(installation: number, benchmarkId: string, task: string): Promise<string | null>;
+  /**
    * The launcher is about to call RunMicrovm: the job's active entry becomes `launching`, and is
    * no longer reclaimable. Throws when there is no `reserved` entry (it was reclaimed): no launch.
    */
@@ -1035,6 +1043,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
   const refusals: { id: number; r: DispatchRefusal }[] = [];
   const deliveries2: { id: number; d: DeliveryRecord }[] = [];
   const casePins = new Map<string, string>();
+  const teamRunPins = new Map<string, string>();
   const jobs = new Map<string, Job>();
   const pauses = new Map<string, WorkflowPause>();
   /** `<installationId>/<repositoryId>/<commentId>` -> a GitHub command's audit record (#135). */
@@ -1514,6 +1523,14 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     },
     async listDueCleanups(now) {
       return [...cleanups.values()].filter((c) => c.deleteAfter <= now).map((c) => ({ ...c }));
+    },
+    async pinTeamRun(installation, benchmarkId, task, pin) {
+      const key = JSON.stringify([installation, benchmarkId, task]);
+      if (!teamRunPins.has(key)) teamRunPins.set(key, pin);
+      return teamRunPins.get(key)!;
+    },
+    async getTeamRunPin(installation, benchmarkId, task) {
+      return teamRunPins.get(JSON.stringify([installation, benchmarkId, task])) ?? null;
     },
     async pinBenchmarkCase(installation, run, caseId, pin) {
       const key = JSON.stringify([installation, run, caseId]);

@@ -835,6 +835,15 @@ Resources:
             Method: post
             Auth:
               Authorizer: NONE
+        # Team runs: one job per team on an issue (server/src/benchmarks/team-runs.ts).
+        BenchmarkRuns:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /api/benchmark/runs
+            Method: post
+            Auth:
+              Authorizer: NONE
         # What a benchmark can be built from (server/src/benchmarks/catalog.ts, #235).
         BenchmarkCatalog:
           Type: Api

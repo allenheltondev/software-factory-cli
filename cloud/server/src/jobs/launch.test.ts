@@ -6,6 +6,7 @@ import { jobBranchName } from '../../../../src/git/worktree.js';
 import { eventJobId } from '../../../../src/poller/webhook.js';
 import { BENCHMARK_LABEL } from '../benchmarks/config.js';
 import { createBenchmarkDispatch } from '../benchmarks/dispatch.js';
+import { createTeamRunDispatch } from '../benchmarks/team-runs.js';
 import { createBenchmarkValidation } from '../benchmarks/validation.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBroker, hashToken } from '../broker/broker.js';
@@ -595,6 +596,166 @@ describe('the launcher', () => {
       }
     }
     expect(handed).toEqual({ fast: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'], deep: ['CODEX_API_KEY'] });
+  });
+
+  it('starts one job per team, each with its review loop as published, auto-merge off, and its own keys, state and branch', async () => {
+    const published = {
+      version: 1, dispatch: { allowedActors: ['pat'] },
+      agents: { fast: { adapter: 'claude', model: 'fast-1' }, deep: { adapter: 'codex', model: 'deep-2' }, critic: { adapter: 'kiro', model: 'critic-3' },
+        off: { adapter: 'claude', enabled: false } },
+      pools: { alpha: { agents: ['fast'] }, beta: { agents: ['deep'] }, reviewers: { agents: ['critic'] }, idle: { agents: ['off'] } },
+      actions: { build: { prompt: 'prompts/build.md', reviewPrompt: 'prompts/review.md', revisePrompt: 'prompts/revise.md' } },
+      repositories: { 'acme/web': { id: 9, autoMerge: 'squash', review: { pool: 'reviewers' }, revise: true, maxRevisions: 2, ciFix: true,
+        workflows: [{ id: 'build', action: 'build', pool: 'alpha', trigger: { event: 'issue.labeled', label: BENCHMARK_LABEL } }] } },
+    };
+    const version = await store.createConfigVersion(55, { sha256: 'teams', files: ['config.yaml'], publishedAt: '', publishedBy: 's',
+      dispatch: dispatchRules(published, { keysFor: () => ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'] }) });
+    await store.markConfigReady(55, version as number);
+    await store.activateConfig(55, version as number);
+    for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'KIRO_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
+    await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
+    const resolved: string[] = [];
+    const dispatch = createTeamRunDispatch({ installationId: 55, repositoryId: 9, store, launch: createLauncher(deps),
+      readConfig: async () => stringify(published), issueOpenWithMarker: async () => true, commitAvailable: async () => true,
+      resolveCommit: async (_i, _r, _id, ref) => { resolved.push(ref); return 'a'.repeat(40); } });
+    const request = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], tags: { benchmarkId: 'pilot', taskId: 'task-1' } };
+
+    // Every team is checked before any starts: a pool that is not there, or has no enabled agent, starts nothing.
+    expect(await dispatch({ ...request, teams: ['alpha', 'gamma'] })).toEqual({ status: 400, disposition: 'invalid_team', team: 'gamma' });
+    expect(await dispatch({ ...request, teams: ['idle'] })).toEqual({ status: 400, disposition: 'invalid_team', team: 'idle' });
+    expect(await dispatch({ ...request, teams: ['alpha', 'alpha'] })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });
+    expect(await dispatch({ ...request, tags: { ...request.tags, extra: 'x' } })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });
+    expect(runs).toHaveLength(0);
+
+    const first = await dispatch(request);
+    expect(first).toMatchObject({ status: 200, disposition: 'dispatched', baseSha: 'a'.repeat(40),
+      runs: [{ team: 'alpha', status: 202, disposition: 'launched' }, { team: 'beta', status: 202, disposition: 'launched' }] });
+    expect(resolved).toEqual(['HEAD']);
+    const jobIds = (first as { runs: { jobId: string }[] }).runs.map((r) => r.jobId);
+    // Sent again as it was: each team's job is already there.
+    expect(await dispatch(request)).toMatchObject({ runs: [{ team: 'alpha', disposition: 'duplicate', jobId: jobIds[0] }, { team: 'beta', disposition: 'duplicate', jobId: jobIds[1] }] });
+    // Another trial is another job per team.
+    const second = await dispatch({ ...request, teams: ['alpha'], tags: { ...request.tags, trial: 2 } });
+    expect(second).toMatchObject({ runs: [{ team: 'alpha', status: 202 }] });
+    expect(runs).toHaveLength(3);
+
+    expect(await store.getJob(jobIds[0]!)).toMatchObject({ benchmark: { runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha' },
+      benchmarkBaseSha: 'a'.repeat(40), agentKeys: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'] });
+    expect(await store.getJob(jobIds[1]!)).toMatchObject({ agentKeys: ['CODEX_API_KEY', 'KIRO_API_KEY'] });
+
+    const broker = createBroker({
+      store, loadSettings: async () => null, github: { createInstallationToken: vi.fn(), getBotUser: vi.fn() },
+      assumeRole: async () => ({ accessKeyId: 'ASIA', secretAccessKey: 's', sessionToken: 't', expiration: new Date(NOW + 3600_000).toISOString() }),
+      terminateMicrovm: async () => {}, microvmState: async () => 'RUNNING',
+      policy: { bucket: 'tenant-bucket', partition: 'aws', region: 'us-east-1', accountId: '123456789012' },
+      now: () => NOW,
+    });
+    const stateKeys = new Set<string>();
+    const branches = new Set<string>();
+    for (const run of runs) {
+      const { jobId, jobToken } = JSON.parse(run.runHookPayload).broker;
+      const response = await broker({ action: 'start', jobId, token: jobToken, benchmarkProtocol: 2 });
+      if (!response.ok || !('descriptor' in response)) throw new Error('Expected a benchmark descriptor');
+      const { descriptor } = response;
+      stateKeys.add(descriptor.stateKey);
+      const team = descriptor.benchmark!.team!;
+      const config = parse(events[descriptor.benchmarkConfigKey!]!);
+      const workflow = config.repositories['acme/web'].workflows[0];
+      branches.add(jobBranchName({ id: eventJobId(9, workflow.id, 'same-github-label-event'), issueNumber: 12 }, 1));
+      expect(workflow.pool).toBe(team);
+      // The review loop runs as published; nothing reaches past the job.
+      expect(config.repositories['acme/web']).toMatchObject({ review: { pool: 'reviewers' }, revise: true, maxRevisions: 2 });
+      for (const off of ['autoMerge', 'ciFix']) expect(config.repositories['acme/web']).not.toHaveProperty(off);
+      expect(Object.keys(descriptor.agentKeySecrets).sort()).toEqual(team === 'alpha' ? ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'] : ['CODEX_API_KEY', 'KIRO_API_KEY']);
+    }
+    expect(stateKeys.size).toBe(3);
+    expect(branches.size).toBe(3);
+  });
+
+  describe('team run retries', () => {
+    const published = (pool: string) => ({
+      version: 1, dispatch: { allowedActors: ['pat'] },
+      agents: { fast: { adapter: 'claude', model: 'fast-1' }, deep: { adapter: 'codex', model: 'deep-2' } },
+      pools: { alpha: { agents: ['fast'] }, beta: { agents: ['deep'] } },
+      actions: { build: { prompt: 'prompts/build.md' } },
+      repositories: { 'acme/web': { id: 9,
+        workflows: [{ id: 'build', action: 'build', pool, trigger: { event: 'issue.labeled', label: BENCHMARK_LABEL } }] } },
+    });
+    const publish = async (config: object, sha: string) => {
+      const version = await store.createConfigVersion(55, { sha256: sha, files: ['config.yaml'], publishedAt: '', publishedBy: 's',
+        dispatch: dispatchRules(config as Parameters<typeof dispatchRules>[0], { keysFor: () => ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] }) });
+      await store.markConfigReady(55, version as number);
+      await store.activateConfig(55, version as number);
+      return version as number;
+    };
+    const request = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], tags: { benchmarkId: 'pilot', taskId: 'task-1' } };
+
+    beforeEach(async () => {
+      for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
+      await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
+    });
+
+    it('starts a team throttled on the first request from the commit and config the first teams ran on', async () => {
+      const configs: Record<number, object> = {};
+      const v1 = await publish(published('alpha'), 'v1');
+      configs[v1] = published('alpha');
+      let head = 'a'.repeat(40);
+      const real = createLauncher(deps);
+      let throttleBeta = true;
+      const dispatch = createTeamRunDispatch({ installationId: 55, repositoryId: 9, store,
+        launch: async (req) => (throttleBeta && req.benchmark?.identity.team === 'beta' ? { status: 200, disposition: 'throttled', reason: 'microvm_minutes' } : real(req)),
+        readConfig: async (_i, version) => stringify(configs[version]), issueOpenWithMarker: async () => true, commitAvailable: async () => true,
+        resolveCommit: async () => head });
+
+      expect(await dispatch(request)).toMatchObject({ baseSha: 'a'.repeat(40), runs: [{ team: 'alpha', status: 202 }, { team: 'beta', status: 429, disposition: 'throttled' }] });
+      // Between the two: the branch moves and a new version is published.
+      head = 'b'.repeat(40);
+      const v2 = await publish(published('beta'), 'v2');
+      configs[v2] = published('beta');
+      expect(v2).not.toBe(v1);
+      throttleBeta = false;
+      const retried = await dispatch(request);
+      expect(retried).toMatchObject({ baseSha: 'a'.repeat(40), runs: [{ team: 'alpha', disposition: 'duplicate' }, { team: 'beta', status: 202 }] });
+      const beta = await store.getJob((retried as { runs: { jobId: string }[] }).runs[1]!.jobId);
+      expect(beta).toMatchObject({ benchmarkBaseSha: 'a'.repeat(40), configVersion: v1 });
+      // Explicit inputs that differ from the pin are refused, and start nothing.
+      expect(await dispatch({ ...request, baseSha: 'b'.repeat(40) })).toEqual({ status: 409, disposition: 'team_run_conflict' });
+      expect(await dispatch({ ...request, configVersion: v2 })).toEqual({ status: 409, disposition: 'team_run_conflict' });
+      expect(await dispatch({ ...request, issue: 13 })).toEqual({ status: 409, disposition: 'team_run_conflict' });
+      // Another trial is pinned afresh: the commit and version of now.
+      const next = await dispatch({ ...request, teams: ['alpha'], tags: { ...request.tags, trial: 2 } });
+      expect(next).toMatchObject({ baseSha: 'b'.repeat(40), runs: [{ team: 'alpha', status: 202 }] });
+      expect(await store.getJob((next as { runs: { jobId: string }[] }).runs[0]!.jobId)).toMatchObject({ configVersion: v2 });
+      expect(runs).toHaveLength(3);
+    });
+
+    it('answers a request that finds a team launch claimed but no job yet as in progress, not as a duplicate', async () => {
+      const config = published('alpha');
+      await publish(config, 'v1');
+      // The first request holds the delivery's claim while its quota check waits, then is refused.
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let entered!: () => void;
+      const reached = new Promise<void>((resolve) => { entered = resolve; });
+      const reserve = vi.spyOn(store, 'reserveJob').mockImplementationOnce(async () => {
+        entered();
+        await gate;
+        return { ok: false, limit: 'microvm_minutes' };
+      });
+      const dispatch = createTeamRunDispatch({ installationId: 55, repositoryId: 9, store, launch: createLauncher(deps),
+        readConfig: async () => stringify(config), issueOpenWithMarker: async () => true, commitAvailable: async () => true,
+        resolveCommit: async () => 'a'.repeat(40) });
+      const single = { ...request, teams: ['alpha'] };
+      const first = dispatch(single);
+      await reached;
+      expect(await dispatch(single)).toMatchObject({ runs: [{ team: 'alpha', status: 409, disposition: 'benchmark_dispatch_in_progress' }] });
+      release();
+      expect(await first).toMatchObject({ runs: [{ team: 'alpha', status: 429, disposition: 'throttled' }] });
+      reserve.mockRestore();
+      // With the claim given back, the same request starts the job.
+      expect(await dispatch(single)).toMatchObject({ runs: [{ team: 'alpha', status: 202, disposition: 'launched' }] });
+      expect(runs).toHaveLength(1);
+    });
   });
 
   it('runs a case validation through the real launcher and broker with no agent key, and keeps its result (#236)', async () => {

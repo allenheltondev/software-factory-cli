@@ -33,7 +33,7 @@ describe('benchmark routes (#241)', () => {
   });
 
   it('checks the key on every benchmark route, whichever installation turned benchmarks on', async () => {
-    for (const [resource, method] of [['/api/benchmark/jobs', 'POST'], ['/api/benchmark/validations', 'POST'], ['/api/benchmark/validations/{validationId}', 'GET']] as const) {
+    for (const [resource, method] of [['/api/benchmark/jobs', 'POST'], ['/api/benchmark/runs', 'POST'], ['/api/benchmark/validations', 'POST'], ['/api/benchmark/validations/{validationId}', 'GET']] as const) {
       const res = await handler(event(resource, method));
       expect(res.statusCode).toBe(401);
       expect(JSON.parse(res.body)).toEqual({ disposition: 'unauthorized' });

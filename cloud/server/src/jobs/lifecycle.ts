@@ -162,6 +162,8 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
  */
 export interface JobQuality {
   startingSha?: string;
+  /** A benchmark job's issue as its agent was given it: the title and body's fingerprint (src/agents/acceptance.ts). */
+  issueFingerprint?: string;
   caseFingerprint?: string;
   rubric?: { implementation: number; tests: number; security: number; conventions: number };
   /** The final review's mandatory criteria by status, and its optional ones (not-applicable in none). */
@@ -191,6 +193,7 @@ function countsOf<K extends string>(raw: unknown, keys: readonly K[]): Record<K,
 /** One builder per part of what the runner reports under `detail.quality`. */
 const QUALITY_PARTS = {
   startingSha: (raw: unknown) => typeof raw === 'string' && /^[a-f0-9]{40}$/.test(raw) ? raw : undefined,
+  issueFingerprint: (raw: unknown) => typeof raw === 'string' && /^[a-f0-9]{16}$/.test(raw) ? raw : undefined,
   caseFingerprint: (raw: unknown) => typeof raw === 'string' && /^[a-f0-9]{64}$/.test(raw) ? raw : undefined,
   rubric: (raw: unknown) => {
     const scores = countsOf(raw, ['implementation', 'tests', 'security', 'conventions']);
