@@ -1,6 +1,7 @@
 import { parse } from 'yaml';
 import { describe, expect, it } from 'vitest';
-import { bundleHash, compileTenantConfig, SANDBOX_CONTAINER, TOKEN_FILE, type TenantSubmission } from './config.js';
+import { LIMIT_CEILING } from '../jobs/quotas.js';
+import { bundleHash, CEILINGS, compileTenantConfig, SANDBOX_CONTAINER, TOKEN_FILE, type TenantSubmission } from './config.js';
 
 const PLATFORM = { appId: 4242 };
 const REPOS = new Map([['acme/web', 99]]);
@@ -45,6 +46,40 @@ describe('compileTenantConfig', () => {
     expect(r.sha256).toBe(bundleHash(r.files));
   });
 
+  describe('concurrency', () => {
+    const two = { agents: { claude: {}, codex: {} }, pools: { general: { agents: ['claude'] }, reviewers: { agents: ['codex'] } } };
+    const compiled = (over: Record<string, unknown>) => {
+      const r = compileTenantConfig(submission(over), PLATFORM, REPOS);
+      if (!r.ok) throw new Error(JSON.stringify(r.errors));
+      return r;
+    };
+
+    it('writes what is set, and an agent without its own takes the global one', () => {
+      const r = compiled({ ...two, maxConcurrent: 9, agents: { claude: { maxConcurrent: 3 }, codex: {} } });
+      expect(parse(r.files['config.yaml']!)).toMatchObject({ maxConcurrent: 9, agents: { claude: { maxConcurrent: 3 }, codex: { maxConcurrent: 9 } } });
+      expect(r.dispatch.concurrency).toEqual({ jobs: 9, agents: { claude: 3 } });
+      expect(r.dispatch.repositories['acme/web']!.triggers[0]!.agents).toEqual(['claude']);
+    });
+
+    it('writes 1 everywhere when nothing is set, and adds nothing to the dispatch rules', () => {
+      const r = compiled(two);
+      expect(r.files['config.yaml']!.split('\n').filter((l) => l.includes('maxConcurrent'))).toEqual(['maxConcurrent: 1', '    maxConcurrent: 1', '    maxConcurrent: 1']);
+      expect(r.dispatch).not.toHaveProperty('concurrency');
+      expect(JSON.stringify(r.dispatch)).not.toContain('"agents"');
+    });
+
+    it('accepts no more than an admin can grant, so no accepted value is out of reach', () => {
+      expect(CEILINGS.maxConcurrent).toBe(LIMIT_CEILING.concurrentJobs);
+    });
+
+    it.each([0, -1, 1.5, '3', 21])('refuses maxConcurrent %j', (v) => {
+      expect(errorsOf(submission({ maxConcurrent: v }))).toEqual([{ path: 'maxConcurrent', message: 'a whole number from 1 to 20' }]);
+    });
+    it.each([0, -1, 1.5, '3', 17])("refuses an agent's maxConcurrent %j", (v) => {
+      expect(errorsOf(submission({ agents: { claude: { maxConcurrent: v } } }))).toEqual([{ path: 'agents.claude.maxConcurrent', message: 'a whole number from 1 to 16' }]);
+    });
+  });
+
   it('gives each agent only its own key', () => {
     const r = compileTenantConfig(
       submission({ agents: { claude: {}, codex: {} }, pools: { general: { agents: ['claude'] }, reviewers: { agents: ['codex'] } } }),
@@ -61,7 +96,6 @@ describe('compileTenantConfig', () => {
   it.each([
     ['github', { github: { app: { appId: 1, privateKeyPath: 'k.pem' } } }, 'github', /platform GitHub App/],
     ['execution', { execution: { mode: 'log-only' } }, 'execution', /run live/],
-    ['maxConcurrent', { maxConcurrent: 8 }, 'maxConcurrent', /one job/],
     ['capacity', { capacity: {} }, 'capacity', /local subscriptions/],
     ['an unknown key', { surprise: true }, 'surprise', /not a setting/],
   ])('rejects tenant input for %s', (_what, over, path, message) => {

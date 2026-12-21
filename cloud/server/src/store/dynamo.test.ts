@@ -72,6 +72,7 @@ function fakeTable() {
     if (expr === '#v = :v AND microvmId = :vm AND attribute_not_exists(active) AND attribute_not_exists(settling)') {
       return item?.version === values[':v'] && item?.microvmId === values[':vm'] && !item?.active && !item?.settling;
     }
+    if (expr === 'attribute_not_exists(pk) OR #version = :guard') return !item || item.version === values[':guard'];
     if (expr === 'attribute_not_exists(pk)') return !item;
     if (expr === 'attribute_exists(pk)') return Boolean(item);
     if (
@@ -300,6 +301,69 @@ async function seeded() {
   const memberTtls = () => ['sub-a', 'sub-b'].map((s) => table.items.get(`TENANT#55|MEMBER#${s}`)?.ttl);
   return { table, store, memberTtls };
 }
+
+describe('dynamo store: named limits within the slots', () => {
+  const quotas: Quotas = { concurrentJobs: 9, platformConcurrentJobs: 20, jobsPerDay: 100, microvmMinutesPerMonth: 10_000 };
+  const setup = () => {
+    const table = fakeTable();
+    const store = createDynamoStore('T', table.client);
+    const until = Date.now() + 3_600_000;
+    const reserve = (jobId: string, limits?: Record<string, number>, q = quotas) =>
+      store.reserveJob({ installationId: 55, jobId, holdUntil: until, day: '2026-12-21', month: '2026-12', quotas: q, ...(limits ? { limits } : {}) });
+    return { table, store, reserve, until };
+  };
+  const granted = (rs: { ok: boolean }[]) => rs.filter((r) => r.ok).length;
+
+  it('admits exactly the limit when reservations race, and other work beside it', async () => {
+    const { store, reserve } = setup();
+    const rs = await Promise.all([
+      ...Array.from({ length: 6 }, (_, i) => reserve(`job_a${i}`, { 'agent:a': 3 })),
+      ...Array.from({ length: 4 }, (_, i) => reserve(`job_b${i}`, { 'agent:b': 4 })),
+    ]);
+    expect(granted(rs.slice(0, 6))).toBe(3);
+    expect(granted(rs.slice(6))).toBe(4);
+    expect(rs.slice(0, 6).filter((r) => !r.ok)).toEqual(Array(3).fill({ ok: false, limit: 'agent_concurrency' }));
+    expect(await store.heldLimits(55)).toEqual({ 'agent:a': 3, 'agent:b': 4 });
+  });
+
+  it('admits the whole global limit when as many jobs start together', async () => {
+    const { reserve } = setup();
+    const rs = await Promise.all(Array.from({ length: 14 }, (_, i) => reserve(`job_${i}`)));
+    expect(granted(rs)).toBe(9);
+    expect(rs.filter((r) => !r.ok)).toEqual(Array(5).fill({ ok: false, limit: 'concurrent_jobs' }));
+  });
+
+  it('writes no guard and no names for a job without limits', async () => {
+    const { table, reserve } = setup();
+    await reserve('job_plain');
+    expect(table.items.has('TENANT#55|SLOTLIMITS')).toBe(false);
+    expect(table.items.get('TENANT#55|SLOT#0000')).not.toHaveProperty('holds');
+  });
+
+  it('counts jobs still in higher slots after the limit is lowered', async () => {
+    const { table, reserve } = setup();
+    for (let i = 0; i < 4; i++) await reserve(`job_${i}`);
+    table.items.delete('TENANT#55|SLOT#0000');
+    expect(await reserve('job_next', undefined, { ...quotas, concurrentJobs: 3 })).toEqual({ ok: false, limit: 'concurrent_jobs' });
+  });
+
+  it('keeps the names while the slot is held again, and frees them with it', async () => {
+    const { store, reserve, until } = setup();
+    const r = await reserve('job_kept', { 'agent:a': 1 });
+    if (!r.ok) throw new Error('refused');
+    const job: Job = { jobId: 'job_kept', installationId: 55, repositoryId: 99, repository: 'acme/web', issue: 1, tokenHash: 'h', configVersion: 1, deliveryId: 'd',
+      eventName: 'issues', status: 'launched', createdAt: new Date().toISOString(), expiresAt: until, imageVersion: '3', tenantSlot: r.tenantSlot, platformSlot: r.platformSlot, holds: ['agent:a'] };
+    await store.putJob(job);
+    const kept = (await store.getJob('job_kept'))!;
+    expect(kept.holds).toEqual(['agent:a']);
+    expect(await store.holdSlots(kept, until + 1000)).toBe(true);
+    expect(await store.heldLimits(55)).toEqual({ 'agent:a': 1 });
+    expect(await reserve('job_other', { 'agent:a': 1 })).toEqual({ ok: false, limit: 'agent_concurrency' });
+    await store.releaseJob(kept);
+    expect(await store.heldLimits(55)).toEqual({});
+    expect(await reserve('job_other', { 'agent:a': 1 })).toMatchObject({ ok: true });
+  });
+});
 
 describe('dynamo store: native queue admission', () => {
   async function cancellationFixture() {

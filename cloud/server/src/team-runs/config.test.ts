@@ -51,10 +51,11 @@ describe('a job stored before team runs', () => {
 
 describe('team run configuration', () => {
   it('runs the workflow with the team writing the code, on the team run label, and its review loop as published', () => {
-    const config = published();
+    const config = { ...published(), maxConcurrent: 9 };
     const pinned = pinTeamRunConfig(config, { repository: 'owner/sandbox', workflowId: 'build', team: 'deep', executionId: 'team-1' });
     expect(configSchema.parse(pinned)).toMatchObject({
-      maxConcurrent: 1,
+      // As published, not a 1 of its own.
+      maxConcurrent: 9,
       repositories: { 'owner/sandbox': { publish: 'pr', review: { pool: 'reviewers' }, revise: true, maxRevisions: 2,
         workflows: [{ id: 'team-1', pool: 'deep', trigger: { event: 'issue.labeled', label: TEAM_RUN_LABEL } }] } },
     });
@@ -65,7 +66,7 @@ describe('team run configuration', () => {
     for (const off of ['autoMerge', 'autoMergeRequiredChecks', 'autoMergeWaitMinutes', 'ciFix', 'dependencies']) expect(repo).not.toHaveProperty(off);
     expect(repo.workflows[0]).not.toHaveProperty('tiers');
     // The published config is not changed.
-    expect(config).toEqual(published());
+    expect(config).toEqual({ ...published(), maxConcurrent: 9 });
   });
 
   it('refuses a team that is no pool, or has no enabled agent, and a workflow that is not published', () => {

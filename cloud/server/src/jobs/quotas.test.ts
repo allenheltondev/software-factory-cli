@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createKillSwitch, isEngagedValue } from './kill-switch.js';
-import { DEFAULT_QUOTAS, dayOf, installationPage, limitProblems, monthOf, quotasFromEnv, tenantQuotas, throttleCommentPermissions, throttledComment } from './quotas.js';
+import { agentLimits, DEFAULT_QUOTAS, dayOf, installationPage, launchQuotas, limitProblems, monthOf, pullRequestAgents, quotasFromEnv, tenantQuotas, throttleCommentPermissions, throttledComment } from './quotas.js';
 
 describe('quotas', () => {
   it("reads the stack's defaults, falling back on anything that is not a positive whole number", () => {
@@ -15,6 +15,24 @@ describe('quotas', () => {
   it("applies a tenant's overrides, each on its own", () => {
     expect(tenantQuotas(DEFAULT_QUOTAS, undefined)).toEqual(DEFAULT_QUOTAS);
     expect(tenantQuotas(DEFAULT_QUOTAS, { jobsPerDay: 5 })).toEqual({ ...DEFAULT_QUOTAS, jobsPerDay: 5 });
+  });
+
+  it("takes the lower of the quota and the tenant's own maxConcurrent", () => {
+    expect(launchQuotas(DEFAULT_QUOTAS, { concurrentJobs: 12 }, undefined).concurrentJobs).toBe(12);
+    expect(launchQuotas(DEFAULT_QUOTAS, { concurrentJobs: 12 }, { jobs: 9 }).concurrentJobs).toBe(9);
+    expect(launchQuotas(DEFAULT_QUOTAS, undefined, { jobs: 9 }).concurrentJobs).toBe(1);
+    expect(launchQuotas(DEFAULT_QUOTAS, { concurrentJobs: 12 }, { agents: { a: 3 } }).concurrentJobs).toBe(12);
+  });
+
+  it('limits only the agents that have a limit of their own, and a pull request job by its workflow', () => {
+    expect(agentLimits({ agents: { a: 3 } }, ['a', 'b', 'constructor'])).toEqual({ 'agent:a': 3 });
+    expect(agentLimits(undefined, ['a'])).toEqual({});
+    const rules = { allowedActors: [], concurrency: { agents: { a: 3, b: 2 } }, repositories: { 'acme/web': { id: 9, triggers: [{ label: 'go', agents: ['a'] }, { label: 'free' }] } } } as never;
+    expect(pullRequestAgents(rules, 'Acme/Web', 'Go')).toEqual(['a']);
+    expect(pullRequestAgents(rules, 'acme/web', 'free')).toEqual([]);
+    // Its workflow is not known: every limit counts, so none is passed.
+    expect(pullRequestAgents(rules, 'acme/web', undefined)).toEqual(['a', 'b']);
+    expect(pullRequestAgents(rules, 'acme/web', 'gone')).toEqual(['a', 'b']);
   });
 
   it("checks an admin's overrides", () => {
@@ -40,6 +58,7 @@ describe('quotas', () => {
     expect(throttledComment('jobs_per_day', DEFAULT_QUOTAS)).toContain('its 20 Updraft jobs for today');
     expect(throttledComment('microvm_minutes', DEFAULT_QUOTAS)).toContain('1200 minutes');
     expect(throttledComment('platform_concurrency', DEFAULT_QUOTAS)).toContain('in a few minutes');
+    expect(throttledComment('agent_concurrency', DEFAULT_QUOTAS)).toContain('once one of those jobs finishes');
   });
 
   it('asks in two sentences, with the console link when the deployment has one (#173)', () => {

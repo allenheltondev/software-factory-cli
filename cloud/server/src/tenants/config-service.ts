@@ -1,7 +1,8 @@
 import type { Caller } from '../caller.js';
 import { FlowError, type ConfigContext, type GitHubFlows, type TenantSummary } from '../flows/github.js';
 import type { GitHubRepository } from '../github/client.js';
-import type { ConfigVersion, Store } from '../store/store.js';
+import type { ConfigVersion, DispatchRules, Quotas, Store } from '../store/store.js';
+import { tenantQuotas } from '../jobs/quotas.js';
 import { AGENT_KEY_NAMES } from './agent-keys.js';
 import { CEILINGS, compileTenantConfig, type ConfigIssue, type TenantSubmission } from './config.js';
 import { CONSOLE_AGENTS, CONSOLE_LIMITS, defaultConsoleConfig, missingKeys, parseConsoleConfig, toConsolePath, toTenantSubmission, upgradeNotes, type ConsoleConfig } from './console.js';
@@ -51,6 +52,8 @@ export interface ConfigServiceDeps {
    * Absent: every agent needs its key.
    */
   subscriptions?: SubscriptionLookups;
+  /** The stack's default quotas: a maxConcurrent above what they (or an admin's overrides) allow is warned about. */
+  quotas?: Quotas;
 }
 
 export interface VersionSummary {
@@ -114,7 +117,7 @@ function autoMergeRepositories(source: ConfigSource | null): Map<string, string>
   return out;
 }
 
-export function createConfigService({ store, github, objects, now = () => Date.now(), subscriptions }: ConfigServiceDeps) {
+export function createConfigService({ store, github, objects, now = () => Date.now(), subscriptions, quotas: defaults }: ConfigServiceDeps) {
   /** What a version was written as; null for one published before versions kept it. */
   async function readSource(v: ConfigVersion): Promise<ConfigSource | null> {
     // Only files the version lists are read, so a missing object is never asked for.
@@ -135,6 +138,17 @@ export function createConfigService({ store, github, objects, now = () => Date.n
   }
 
   const repositoryIds = (ctx: ConfigContext) => new Map(ctx.repositories.map((r) => [r.fullName.toLowerCase(), r.id]));
+
+  /** A maxConcurrent the installation's quota, or the platform's ceiling, keeps from taking effect: said, never silently capped. */
+  function concurrencyWarnings(ctx: ConfigContext, concurrency: DispatchRules['concurrency']): ConfigIssue[] {
+    const jobs = concurrency?.jobs;
+    if (!defaults || jobs === undefined) return [];
+    const quotas = tenantQuotas(defaults, ctx.tenant.limits);
+    const out: ConfigIssue[] = [];
+    if (jobs > quotas.concurrentJobs) out.push({ path: 'maxConcurrent', message: `this installation's quota is ${quotas.concurrentJobs} concurrent job${quotas.concurrentJobs === 1 ? '' : 's'}, so no more than that run at once until an Updraft admin raises it` });
+    if (jobs > quotas.platformConcurrentJobs) out.push({ path: 'maxConcurrent', message: `Updraft Cloud runs at most ${quotas.platformConcurrentJobs} jobs at once for every installation together` });
+    return out;
+  }
 
   /** Everything a publish checks, without storing anything. */
   async function compile(ctx: ConfigContext, source: ConfigSource, prompts: Record<string, string> | null): Promise<{ ok: true; compiled: Compiled } | { ok: false; errors: ConfigIssue[]; warnings: ConfigIssue[] }> {
@@ -174,7 +188,7 @@ export function createConfigService({ store, github, objects, now = () => Date.n
     // Whatever it was written as (a tenant-admin version being re-activated included).
     const unset = result.keys.filter((k) => !usable.has(k.key)).map((k) => ({ path: k.path, message: coverage.notes.get(k.key) ?? `set the tenant's ${k.key} first: jobs run this agent with your own key` }));
     if (unset.length) return { ok: false, errors: map(unset), warnings: [] };
-    return { ok: true, compiled: { submission, source, yaml: result.files['config.yaml']!, warnings: [...map(result.warnings), ...coverage.warnings] } };
+    return { ok: true, compiled: { submission, source, yaml: result.files['config.yaml']!, warnings: [...map(result.warnings), ...concurrencyWarnings(ctx, result.dispatch.concurrency), ...coverage.warnings] } };
   }
 
   async function activeSource(installationId: number, active: number | undefined): Promise<ConfigSource | null> {

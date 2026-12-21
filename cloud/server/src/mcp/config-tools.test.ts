@@ -183,6 +183,20 @@ describe('config tools', () => {
     expect(published).toEqual([]);
   });
 
+  it('previews, publishes and reads back the concurrency settings, and names the path of a bad one', async () => {
+    const { connect } = setup();
+    const client = await connect(['config:read', 'config:write']);
+    const config = (await client.callTool({ name: 'get_config', arguments: {} }).then(data)).config as ConsoleConfig;
+    const [agent] = Object.keys(config.agents);
+    const next = { ...config, maxConcurrent: 9, agents: { ...config.agents, [agent!]: { ...config.agents[agent!]!, maxConcurrent: 3 } } };
+    const bad = await client.callTool({ name: 'preview_config', arguments: { config: { ...next, maxConcurrent: 0 } } });
+    expect(JSON.stringify(bad)).toContain('maxConcurrent');
+    expect(data(bad)).toMatchObject({ ok: false, errors: [{ path: 'maxConcurrent', message: 'a whole number from 1 to 20' }] });
+    expect(data(await client.callTool({ name: 'preview_config', arguments: { config: next } }))).toMatchObject({ ok: true });
+    expect(data(await client.callTool({ name: 'publish_config', arguments: { config: next, base_version: 3, confirm: true } }))).toMatchObject({ version: 4 });
+    expect(data(await client.callTool({ name: 'get_config', arguments: {} })).config).toMatchObject({ maxConcurrent: 9, agents: { [agent!]: { maxConcurrent: 3 } } });
+  });
+
   it('keeps an explicit null base_version for the first version', async () => {
     const { connect, published } = setup({ active: null });
     const client = await connect(['config:write']);

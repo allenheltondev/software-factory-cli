@@ -26,9 +26,9 @@ export const isWaiting = (e: Pick<QueueEntry, 'state'>) => WAITING_STATES.has(e.
 
 /**
  * Why an entry waits: the tenant's concurrency is full, the platform's is, or earlier queued work of
- * the tenant goes first (FIFO). Each is a temporary capacity wait, never a budget or a refusal.
+ * the tenant goes first (FIFO), or an agent (or the subscription worker) it uses is at its limit. Each is a temporary capacity wait, never a budget or a refusal.
  */
-export type QueueWaitReason = 'concurrent_jobs' | 'platform_concurrency' | 'queue_ahead' | 'retrying';
+export type QueueWaitReason = 'concurrent_jobs' | 'platform_concurrency' | 'agent_concurrency' | 'queue_ahead' | 'retrying';
 
 export interface QueueEntry {
   /** The job's stable id: the queued job is admitted under it, and its console link works throughout. */
@@ -57,6 +57,8 @@ export interface QueueEntry {
   /** The config version active at enqueue (provenance); admission checks the version active then. */
   configVersion: number;
   reason: QueueWaitReason;
+  /** The named limits it counts against (Job.holds), as of its enqueue: whether to try it now is a hint. */
+  holds?: string[];
   /**
    * The subscriptions the job was queued to run on, ordered. Absent: an entry queued before the
    * shared session, whose route names its one provider (`standard`: none).

@@ -102,7 +102,7 @@ export const reviews = (config: ConsoleConfig, repo: ConsoleRepository) => repo.
 /** Which editor section a field path belongs to. */
 export type Section = 'repositories' | 'workflows' | 'agents';
 export const sectionOf = (path: string): Section =>
-  path.startsWith('agents') || path.startsWith('pools') ? 'agents' : path.startsWith('workflows') ? 'workflows' : 'repositories';
+  path === 'maxConcurrent' || path.startsWith('agents') || path.startsWith('pools') ? 'agents' : path.startsWith('workflows') ? 'workflows' : 'repositories';
 
 /**
  * The settings with CI repair dropped from repositories none of whose workflows review any more:

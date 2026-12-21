@@ -403,6 +403,74 @@ describe('the admission queue', () => {
     expect((await store.getJob(b.jobId!))?.native).toMatchObject({ workerId: 'worker-1', generation: 'g2' });
   });
 
+  describe('the concurrency a tenant sets', () => {
+    /** Two labels, one per agent, with these limits. */
+    const limited = async (concurrency: { jobs?: number; agents?: Record<string, number> }) => {
+      const dispatch = dispatchRules({
+        dispatch: { allowedActors: ['pat'] },
+        repositories: { 'acme/web': { id: 9, notifications: 'verbose', workflows: [{ trigger: { label: 'updraft' }, pool: 'a' }, { trigger: { label: 'other' }, pool: 'b' }] } },
+      }, { keysFor: () => [], concurrency, agentsFor: (_repo, wf) => [String(wf.pool)] });
+      const v = (await store.createConfigVersion(55, { sha256: 'y', files: ['config.yaml'], publishedBy: 's', publishedAt: '', dispatch })) as number;
+      await store.markConfigReady(55, v);
+      await store.activateConfig(55, v);
+    };
+
+    it('starts jobs up to it, queues the rest, and starts them as slots free', async () => {
+      quotas = { ...ONE_AT_A_TIME, concurrentJobs: 5 };
+      await limited({ jobs: 3 });
+      const launch = createLauncher(deps());
+      const out = [];
+      for (let n = 1; n <= 5; n++) {
+        clock += 1000;
+        out.push(await launch(request(n, `d${n}`)));
+      }
+      expect(out.map((r) => r.disposition)).toEqual(['launched', 'launched', 'launched', 'queued', 'queued']);
+      const dispatcher = dispatcherFor(launch, { capacity: { store, quotas } });
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 0, waiting: 2, tenantsAtCapacity: 1 });
+      await finish(out[1]!.jobId!);
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 1, waiting: 1 });
+      expect(runs.at(-1)!.clientToken).toBe(out[3]!.jobId);
+    });
+
+    it.each([true, false])("passes over work whose agent is at its limit, and keeps its place (capacity read first: %s)", async (hint) => {
+      quotas = { ...ONE_AT_A_TIME, concurrentJobs: 5 };
+      await limited({ jobs: 2, agents: { a: 1 } });
+      const launch = createLauncher(deps());
+      const a1 = await launch(request(1, 'a1'));
+      const a2 = await launch(request(2, 'a2'));
+      expect(a2).toMatchObject({ disposition: 'queued', reason: 'agent_concurrency' });
+      expect(comments[0]!.body).toContain('already running as many jobs as it may at once');
+      clock += 1000;
+      const b1 = await launch(request(3, 'b1', { label: 'other' }));
+      expect(b1).toMatchObject({ disposition: 'queued', reason: 'queue_ahead' });
+      const dispatcher = dispatcherFor(launch, hint ? { capacity: { store, quotas } } : {});
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 1, waiting: 1 });
+      expect(runs.map((r) => r.clientToken)).toEqual([a1.jobId, b1.jobId]);
+      await finish(a1.jobId!);
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 1, waiting: 0 });
+      expect(runs.at(-1)!.clientToken).toBe(a2.jobId);
+    });
+
+    it('gives a subscription worker one job at a time, and leaves the other slots to other work', async () => {
+      quotas = { ...ONE_AT_A_TIME, concurrentJobs: 5 };
+      const native: NonNullable<LaunchDeps['native']> = {
+        route: { installationId: 55, repositoryId: 9, repository: 'acme/web', labels: ['updraft'], workerId: 'worker-1', microvmId: 'mvm-1', imageVersion: '7', generation: 'g1',
+          controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/test-abcdef' },
+        secret: async () => 'worker-control-credential-01234567890123456789',
+        enabled: async () => true,
+      };
+      const launch = createLauncher(deps({ native }));
+      // Nothing set: what the quota admits is assigned to the worker, as before.
+      const before = [await launch(request(1, 'd1')), await launch(request(2, 'd2'))];
+      expect(before.map((r) => r.disposition)).toEqual(['launched', 'launched']);
+      for (const r of before) await finish(r.jobId!);
+      await limited({ jobs: 5 });
+      expect(await launch(request(3, 'd3'))).toMatchObject({ disposition: 'launched' });
+      expect(await launch(request(4, 'd4'))).toMatchObject({ disposition: 'queued', reason: 'agent_concurrency' });
+      expect(await store.heldLimits(55)).toEqual({ 'worker:worker-1': 1 });
+    });
+  });
+
   it('refuses queued work whose execution route changed, never rerouting it', async () => {
     const launch = createLauncher(deps());
     const a = await launch(request(1, 'delivery-a'));

@@ -52,6 +52,11 @@ export function poolAgentKeys(compiled: { agents?: unknown; pools?: unknown }, p
   return out;
 }
 
+/** The enabled agents a job of this workflow can run, as coder or reviewer, sorted. */
+export function workflowAgents(compiled: { agents?: unknown; pools?: unknown }, repo: Obj, wf: Obj): string[] {
+  return [...new Set(workflowPools(repo, wf).flatMap((pool) => poolAgentKeys(compiled, pool).map((a) => a.agent)))].sort();
+}
+
 /** The key names a job of this workflow can need, sorted: the agents of every pool it can run. */
 export function workflowKeys(compiled: { agents?: unknown; pools?: unknown }, repo: Obj, wf: Obj): string[] {
   const keys = new Set<string>();

@@ -37,8 +37,9 @@ export function teamUses(config: ConsoleConfig, team: string): { workflow: strin
 /** The configuration as people talk about it: agents, teams and where they are used, labels, repositories. */
 export function teamView(config: ConsoleConfig, agentKeys: Record<string, boolean> = {}, keyFor: Record<string, string> = {}) {
   return {
+    ...(config.maxConcurrent !== undefined ? { maxConcurrent: config.maxConcurrent } : {}),
     agents: Object.entries(config.agents).map(([name, a]) => ({
-      name, provider: a.adapter, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), enabled: a.enabled,
+      name, provider: a.adapter, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.maxConcurrent !== undefined ? { maxConcurrent: a.maxConcurrent } : {}), enabled: a.enabled,
       ...(keyFor[a.adapter] ? { keySet: agentKeys[keyFor[a.adapter]!] === true } : {}),
       teams: Object.entries(config.pools).filter(([, p]) => p.agents.includes(name)).map(([n]) => n),
     })),

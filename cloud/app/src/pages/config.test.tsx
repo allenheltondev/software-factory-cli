@@ -754,6 +754,22 @@ describe('the full editor', () => {
     expect(sent.pools).toEqual({ builders: { agents: ['claude', 'codex', 'claude-2'] }, reviewers: { agents: ['claude', 'codex'] }, fast: { agents: ['claude', 'claude-2'] } });
   });
 
+  it('sets jobs at once for the installation and one agent, and drops them when emptied', async () => {
+    const base = published({ config: { ...beyondSimple(), maxConcurrent: 4 }, agentKeys: { ANTHROPIC_API_KEY: true, CODEX_API_KEY: true } });
+    const limits = { ...base.limits, ceilings: { ...base.limits.ceilings, maxConcurrent: 20, agentMaxConcurrent: 16 } };
+    const api = fakeApi({ config: vi.fn().mockResolvedValue({ ...base, limits }), publishConfig: publishedOk(2) });
+    configPage(api);
+    await userEvent.click(await screen.findByRole('button', { name: 'Agents and pools' }));
+    const all = screen.getByLabelText('Jobs at once, for the installation');
+    expect(all).toHaveValue(4);
+    await userEvent.type(within(screen.getByTestId('agent-claude')).getByLabelText('Jobs at once'), '3');
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(sentConfig(api)).toMatchObject({ maxConcurrent: 4, agents: { claude: { maxConcurrent: 3 } } });
+    await userEvent.clear(all);
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(sentConfig(api, 1)).not.toHaveProperty('maxConcurrent');
+  });
+
   it('turns an agent off instead of adding its key', async () => {
     const api = fakeApi({ config: vi.fn().mockResolvedValue(published({ config: beyondSimple(), agentKeys: { ANTHROPIC_API_KEY: true, CODEX_API_KEY: false } })) });
     configPage(api);

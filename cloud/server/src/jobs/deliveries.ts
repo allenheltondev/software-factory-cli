@@ -13,7 +13,7 @@ import type { LaunchResult } from './launch.js';
  *   coalesced      folded into another delivery's job: a pull request event within a few
  *                  seconds of one that started a job for the same pull request (launch.ts)
  *   queued         eligible, and kept in the admission queue (queue.ts) until capacity frees; the
- *                  reason is why it waits (concurrent_jobs, platform_concurrency, queue_ahead) and
+ *                  reason is why it waits (concurrent_jobs, platform_concurrency, agent_concurrency, queue_ahead) and
  *                  jobId the job it starts as. A redelivery or relabel of queued work is `deduped`
  *                  (already_queued)
  *   throttled      over a budget, or the queue's bound (queue_full); the reason is the limit

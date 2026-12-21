@@ -178,7 +178,7 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
   // ---- config: read ----
   r.register('config', 'get_config', {
     title: 'Get the configuration', annotations: READ, input: { installation_id: installationId },
-    description: "The installation's configuration as the console's editor loads it: settings, repositories with their trigger labels and agents, and which agent keys are set (never their values).",
+    description: "The installation's configuration as the console's editor loads it: settings, repositories with their trigger labels and agents, and which agent keys are set (never their values). config.maxConcurrent (jobs at once) and config.agents.<name>.maxConcurrent appear once set; limits.ceilings has the most each may be.",
     run: async ({ installation_id }) => get(`${await base(installation_id)}/config`),
   });
   r.register('config', 'list_config_versions', {

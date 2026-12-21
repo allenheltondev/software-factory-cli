@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { ConfigIssue } from '../tenants/config.js';
+import { CEILINGS, type ConfigIssue } from '../tenants/config.js';
 import type { ConsoleConfig } from '../tenants/console.js';
 import { ToolError } from './backend.js';
 import {
@@ -50,6 +50,8 @@ const confirmShape = {
 const autoMergeConfirm = { confirm_auto_merge: z.boolean().optional().describe('Required (true) when the change turns auto-merge on for a repository: Updraft then merges pull requests its reviewer approves') };
 const minutes = (what: string) => z.number().int().min(1).max(1440).nullable().optional().describe(`${what}, minutes; null: the default`);
 
+const WHOLE_CONFIG = 'The whole settings object, as get_config returns under config. Optional concurrency: maxConcurrent (jobs at once, 1 to ' + CEILINGS.maxConcurrent + ', within the quota an admin gives the installation) ' +
+  'and agents.<name>.maxConcurrent (jobs at once that can run that agent, 1 to ' + CEILINGS.agentMaxConcurrent + '; left out: only the global one applies)';
 const NEXT = 'Nothing is published yet. Show the person these changes (and any problems); if they agree, call again with the same arguments plus confirm: true and this base_version.';
 
 export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext) {
@@ -124,7 +126,7 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
   });
   r.register('config', 'preview_config', {
     title: 'Preview a whole configuration', annotations: READ,
-    input: { installation_id: installationId, config: z.record(z.string(), z.unknown()).describe('The whole settings object, as get_config returns under config') },
+    input: { installation_id: installationId, config: z.record(z.string(), z.unknown()).describe(WHOLE_CONFIG) },
     description: 'Validate a whole configuration and see the YAML it compiles to, or every problem with the setting each is about. Publishes nothing.',
     run: async ({ installation_id, config }) => post(`${await base(installation_id)}/config/preview`, { config }),
   });
@@ -301,7 +303,7 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
     title: 'Publish a whole configuration', annotations: WRITE,
     input: {
       installation_id: installationId,
-      config: z.record(z.string(), z.unknown()).describe('The whole settings object, as get_config returns under config'),
+      config: z.record(z.string(), z.unknown()).describe(WHOLE_CONFIG),
       base_version: z.number().int().positive().nullable().describe('The activeVersion it was edited from: refused if another was published since'),
       ...autoMergeConfirm,
     },

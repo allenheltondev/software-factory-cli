@@ -143,7 +143,7 @@ the person belongs to one installation.
 | `set_workflow` / `remove_workflow` | `config:write` | A label that starts work: its teams, review (self-review, acceptance), revisions, time limit, prompts. |
 | `set_repository` / `remove_repository` | `config:write` | On or paused, labels, who may start work, branch, draft or ready pull requests, verify commands, auto-merge, CI, notifications, suggestions. |
 | `set_allowed_actors` | `config:write` | Who may start work, installation-wide. |
-| `publish_config` / `reactivate_config_version` | `config:write` | Publish a whole settings object, or a copy of an earlier version. |
+| `publish_config` / `reactivate_config_version` | `config:write` | Publish a whole settings object, or a copy of an earlier version. The concurrency settings, `maxConcurrent` and `agents.<name>.maxConcurrent`, are set here ([Concurrency](../cloud/README.md#concurrency)). |
 | `update_telemetry` / `set_package_registries` / `set_subscription_routing` | `config:write` | Telemetry on or off (and content capture), registry hosts (owners), subscription routing on or off. |
 | `get_insights` | `insights:read` | Outcomes over a window (`24h`, `7d`, `30d`, `90d`, `all`), as `updraft stats` gives them. |
 

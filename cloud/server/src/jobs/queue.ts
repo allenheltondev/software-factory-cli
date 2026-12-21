@@ -2,11 +2,12 @@ import type { GitHubApi } from '../github/client.js';
 import { GitHubError } from '../github/client.js';
 import { appJwt } from '../github/jwt.js';
 import type { LoadSettings } from '../github/settings.js';
-import type { Quotas, Store } from '../store/store.js';
+import { atLimit, lowestFreeSlot, type Quotas, type Store } from '../store/store.js';
 import type { WorkflowRecorder } from '../workflows/recorder.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
 import type { LaunchRequest, LaunchResult } from './launch.js';
 import { providerOfWorker, type NativeProvider } from '../native/provider.js';
+import { launchQuotas, limitsOfHolds } from './quotas.js';
 import { isWaiting, type QueueEntry, type QueueState, type QueueStore, type QueueWaitReason } from './queue-store.js';
 import { mayReplace, parseStatusMarker, renderStatusComment, STATUS_STAGE, statusLinkLine } from '../../../../src/publish/status-marker.js';
 
@@ -34,8 +35,8 @@ import { mayReplace, parseStatusMarker, renderStatusComment, STATUS_STAGE, statu
  *                missing keys, disabled routing or configuration: actionable, never retried in a
  *                loop), expired (it waited QUEUE_EXPIRY_MS).
  *
- * Queue policy (cloud/README.md, "Admission queue"): FIFO within a tenant, round robin across
- * tenants; QUEUE_MAX_PER_TENANT waiting entries; QUEUE_EXPIRY_MS; one waiting entry per issue or
+ * Queue policy (cloud/README.md, "Admission queue"): FIFO within a tenant (an entry whose agent is at
+ * its own limit is passed over, not waited behind), round robin across tenants; QUEUE_MAX_PER_TENANT waiting entries; QUEUE_EXPIRY_MS; one waiting entry per issue or
  * pull request (a relabel or a redelivery joins it; a later pull request event replaces its
  * event, so the newest is the one run); budgets (jobs per day, microVM minutes) are not waited
  * out: they refuse, as before, with the existing comment, so no work runs by surprise at a reset.
@@ -69,6 +70,7 @@ export const DISPATCH_SCAN = 500;
 const WAIT_WORDS: Record<QueueWaitReason, string> = {
   concurrent_jobs: "Your account's current execution slot is occupied.",
   platform_concurrency: 'Updraft Cloud is running as many jobs as it can right now.',
+  agent_concurrency: 'An agent or subscription this work uses is already running as many jobs as it may at once.',
   queue_ahead: 'Earlier queued work for your account starts first.',
   retrying: 'An earlier attempt to start it did not complete; Updraft tries again automatically.',
 };
@@ -262,6 +264,8 @@ export interface EnqueueInput {
   logins?: NativeProvider[];
   configVersion: number;
   reason: QueueWaitReason;
+  /** The named limits the job counts against (Job.holds). */
+  holds?: string[];
   /** repositories.R.notifications at enqueue (#173). Absent: verbose, as before. */
   notifications?: 'quiet' | 'verbose';
   /** Called once the entry's write has committed (whatever its result), before any side effect. */
@@ -336,6 +340,7 @@ export function createAdmissionQueue(deps: {
         configVersion: input.configVersion,
         ...(input.notifications ? { notifications: input.notifications } : {}),
         reason: input.reason,
+        ...(input.holds?.length ? { holds: input.holds } : {}),
         state: 'queued',
         enqueuedAt: at,
         expiresAt: at + (deps.expiryMs ?? QUEUE_EXPIRY_MS),
@@ -562,12 +567,12 @@ export interface DispatcherDeps {
    * launch, so it neither spends an attempt nor holds up tenants with room. Only a hint: the
    * launcher's atomic reservation decides. Absent: every due entry is tried.
    */
-  capacity?: { store: Pick<Store, 'getTenant' | 'heldSlots'>; quotas: Quotas };
+  capacity?: { store: Pick<Store, 'getTenant' | 'heldSlots' | 'heldLimits' | 'getConfigVersion'>; quotas: Quotas };
   now?: () => number;
   log?: (entry: Record<string, unknown>) => void;
 }
 
-type Step = 'admitted' | 'ended' | 'tenant_full' | 'platform_full' | 'hold';
+type Step = 'admitted' | 'ended' | 'tenant_full' | 'platform_full' | 'agent_full' | 'hold';
 
 /** Launch dispositions that end a queued entry as refused: a person has to change something. */
 const REFUSALS: Record<string, string> = {
@@ -626,22 +631,20 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
     }
   }
 
-  /** Whether the tenant, and the platform, have a slot free now (a hint; reserveJob decides). */
-  async function capacityFor(installationId: number): Promise<'free' | 'tenant_full' | 'platform_full'> {
+  /** Whether the tenant, the platform and the entry's agents have room now (a hint; reserveJob decides). */
+  async function capacityFor({ installationId, holds }: QueueEntry): Promise<'free' | 'tenant_full' | 'platform_full' | 'agent_full'> {
     const c = deps.capacity;
     if (!c) return 'free';
-    const full = (held: number[], count: number) => {
-      const set = new Set(held);
-      for (let n = 0; n < count; n++) if (!set.has(n)) return false;
-      return true;
-    };
+    const full = (held: number[], count: number) => lowestFreeSlot(held, count) === null;
     const tenant = await c.store.getTenant(installationId);
     // No tenant, or not active: the launch says why, and ends the entry.
     if (!tenant || tenant.status !== 'active') return 'free';
-    // As quotas.ts tenantQuotas: the defaults, with the tenant's overrides.
-    const quotas: Quotas = { ...c.quotas, ...Object.fromEntries(Object.entries(tenant.limits ?? {}).filter(([, v]) => typeof v === 'number')) };
+    const active = tenant.activeConfigVersion === undefined ? null : await c.store.getConfigVersion(installationId, tenant.activeConfigVersion);
+    const concurrency = active?.dispatch?.concurrency;
+    const quotas = launchQuotas(c.quotas, tenant.limits, concurrency);
     if (full(await c.store.heldSlots(installationId), quotas.concurrentJobs)) return 'tenant_full';
     if (full(await c.store.heldSlots('platform'), quotas.platformConcurrentJobs)) return 'platform_full';
+    if (holds?.length && atLimit(limitsOfHolds(concurrency, holds), await c.store.heldLimits(installationId))) return 'agent_full';
     return 'free';
   }
 
@@ -663,7 +666,7 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
     // (A stale `admitting` entry is taken whatever the slots say: its earlier attempt's job, if
     // any, may be what holds them, and its record ends the entry.)
     if (!expired && first.state === 'queued') {
-      const room = await capacityFor(first.installationId);
+      const room = await capacityFor(first);
       if (room !== 'free') {
         // Nothing taken, nothing asked of GitHub: the entry keeps its place and its attempts.
         await ackMissing(first);
@@ -737,7 +740,8 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
       case 'capacity_wait':
         // Capacity went again between the release and this launch: back in line, at its place.
         // A wait, not a failed attempt.
-        await release(e, 0, r.reason === 'platform_concurrency' ? 'platform_concurrency' : 'concurrent_jobs', true);
+        await release(e, 0, r.reason === 'platform_concurrency' || r.reason === 'agent_concurrency' ? r.reason : 'concurrent_jobs', true);
+        if (r.reason === 'agent_concurrency') return 'agent_full';
         return r.reason === 'platform_concurrency' ? 'platform_full' : 'tenant_full';
       case 'coalesced': {
         // A job of the pull request is starting and reads it as it is then: this event is in it.
@@ -830,6 +834,8 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
     const lines = new Map<number, typeof items>();
     for (const item of items) lines.set(item.installationId, [...(lines.get(item.installationId) ?? []), item]);
     const blocked = new Set<number>();
+    /** Entries whose agents are at their own limit: they keep their place, and later work of other agents goes on. */
+    const passed: typeof items = [];
     let progress = true;
     while (progress && !report.platformAtCapacity && now() - started < (deps.budgetMs ?? DISPATCH_BUDGET_MS)) {
       progress = false;
@@ -853,7 +859,10 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
           log({ installationId: item.installationId, jobId: item.jobId, error: 'queue dispatch failed', name: (err as Error)?.name, message: (err as Error)?.message });
           step = 'hold';
         }
-        if (step === 'admitted' || step === 'ended') {
+        if (step === 'agent_full') {
+          passed.push(line.shift()!);
+          progress = true;
+        } else if (step === 'admitted' || step === 'ended') {
           report[step === 'admitted' ? 'admitted' : 'ended']++;
           line.shift();
           progress = true;
@@ -867,7 +876,7 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
         }
       }
     }
-    const left = [...lines.values()].flat();
+    const left = [...[...lines.values()].flat(), ...passed];
     report.waiting = left.length;
     const oldest = left.reduce((m, i) => Math.min(m, i.enqueuedAt), Number.POSITIVE_INFINITY);
     if (Number.isFinite(oldest)) report.oldestWaitSeconds = Math.max(0, Math.round((now() - oldest) / 1000));

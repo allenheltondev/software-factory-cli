@@ -1,5 +1,5 @@
 import { AGENT_KEY_ENV, SUPPORTED_AGENT_KEY_ENV, type CloudAgent } from './agents.js';
-import { CEILINGS, type ConfigIssue, type TenantSubmission } from './config.js';
+import { CEILINGS, concurrencyProblem, type ConfigIssue, type TenantSubmission } from './config.js';
 import { DEFAULT_PROMPTS } from './default-prompts.js';
 
 /**
@@ -10,6 +10,7 @@ import { DEFAULT_PROMPTS } from './default-prompts.js';
  *
  * The model (version 2):
  *
+ *   maxConcurrent   jobs at once, for the installation; an agent may have a lower limit of its own
  *   agents          the installation's roster: a provider, a model and an effort, on or off
  *   pools           named groups of agents that take turns (round robin); a new installation
  *                   starts with `builders` and `reviewers`, each holding every agent offered
@@ -82,6 +83,8 @@ export interface ConsoleAgent {
   effort?: string;
   /** false: never chosen, and its key is not needed. */
   enabled: boolean;
+  /** Jobs at once that can run it, as coder or reviewer. Absent: only the global maxConcurrent bounds it. */
+  maxConcurrent?: number;
 }
 
 export interface ConsolePool {
@@ -196,6 +199,8 @@ export interface ConsoleLegacy {
 
 export interface ConsoleConfig {
   version: typeof CONSOLE_VERSION;
+  /** Jobs the installation runs at once, within the quota an admin gives it. Absent: the quota alone (1 by default). */
+  maxConcurrent?: number;
   agents: Record<string, ConsoleAgent>;
   pools: Record<string, ConsolePool>;
   /** GitHub logins whose labels start work, and whose change requests are acted on. */
@@ -308,6 +313,14 @@ function count(c: Check, path: string, v: unknown, max: number): number | undefi
   return v;
 }
 
+/** Unlike `count`, an empty string is a mistake, not "unset": a limit someone typed is never dropped. */
+function concurrency(c: Check, path: string, v: unknown, max: number): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  const problem = concurrencyProblem(v, max);
+  if (problem) c.err(path, problem);
+  return problem ? undefined : (v as number);
+}
+
 function prompt(c: Check, path: string, v: unknown): string {
   if (typeof v !== 'string' || v.trim() === '') {
     c.err(path, 'required: the prompt tells the agent what to do');
@@ -359,7 +372,7 @@ export function parseConsoleConfig(input: unknown): { ok: true; config: ConsoleC
   const c: Check = { errors: [], err: (path, message) => c.errors.push({ path, message }) };
   if (!isObject(input)) return { ok: false, errors: [{ path: '(root)', message: 'the settings must be a mapping' }] };
   const raw = input.version === 1 ? upgradeV1(input) : input;
-  only(c, '', raw, ['version', 'agents', 'pools', 'allowedActors', 'workflows', 'repositories', 'legacy']);
+  only(c, '', raw, ['version', 'maxConcurrent', 'agents', 'pools', 'allowedActors', 'workflows', 'repositories', 'legacy']);
   let legacy: ConsoleLegacy | undefined;
   if (raw.legacy !== undefined) {
     const l = isObject(raw.legacy) ? raw.legacy : {};
@@ -383,6 +396,8 @@ export function parseConsoleConfig(input: unknown): { ok: true; config: ConsoleC
   }
   if (raw.version !== CONSOLE_VERSION) c.err('version', `must be ${CONSOLE_VERSION}`);
 
+  const maxConcurrent = concurrency(c, 'maxConcurrent', raw.maxConcurrent, CEILINGS.maxConcurrent);
+
   // Agents.
   const agents: Record<string, ConsoleAgent> = {};
   if (!isObject(raw.agents)) c.err('agents', 'must be a mapping');
@@ -398,7 +413,8 @@ export function parseConsoleConfig(input: unknown): { ok: true; config: ConsoleC
         c.err(path, 'must be a mapping');
         continue;
       }
-      only(c, path, v, ['adapter', 'model', 'effort', 'enabled']);
+      only(c, path, v, ['adapter', 'model', 'effort', 'enabled', 'maxConcurrent']);
+      const limit = concurrency(c, `${path}.maxConcurrent`, v.maxConcurrent, CEILINGS.agentMaxConcurrent);
       // Any agent Updraft Cloud knows: a saved config that names one this deployment no longer
       // runs still loads. Whether it is offered is checked where it would run (config.ts).
       const known = typeof v.adapter === 'string' && Object.hasOwn(SUPPORTED_AGENT_KEY_ENV, v.adapter);
@@ -410,6 +426,7 @@ export function parseConsoleConfig(input: unknown): { ok: true; config: ConsoleC
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         enabled: bool(c, `${path}.enabled`, v.enabled, true),
+        ...(limit !== undefined ? { maxConcurrent: limit } : {}),
       };
     }
   }
@@ -614,7 +631,7 @@ export function parseConsoleConfig(input: unknown): { ok: true; config: ConsoleC
   }
 
   if (c.errors.length) return { ok: false, errors: c.errors };
-  const config: ConsoleConfig = { version: CONSOLE_VERSION, agents, pools, allowedActors, workflows, repositories, ...(legacy ? { legacy } : {}) };
+  const config: ConsoleConfig = { version: CONSOLE_VERSION, ...(maxConcurrent !== undefined ? { maxConcurrent } : {}), agents, pools, allowedActors, workflows, repositories, ...(legacy ? { legacy } : {}) };
   checkMeaning(config, c);
   if (c.errors.length) return { ok: false, errors: c.errors };
   return { ok: true, config };
@@ -924,7 +941,7 @@ export function toTenantSubmission(config: ConsoleConfig): TenantSubmission {
   const pooled = new Set(Object.values(pools as Record<string, { agents: string[] }>).flatMap((p) => p.agents));
   for (const [name, a] of Object.entries(config.agents)) {
     if (!pooled.has(name)) continue;
-    agents[name] = { adapter: a.adapter, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.enabled ? {} : { enabled: false }) };
+    agents[name] = { adapter: a.adapter, ...(a.model ? { model: a.model } : {}), ...(a.effort ? { effort: a.effort } : {}), ...(a.enabled ? {} : { enabled: false }), ...(a.maxConcurrent !== undefined ? { maxConcurrent: a.maxConcurrent } : {}) };
   }
 
   // Only the prompt files an action references, and one file for identical text (a workflow
@@ -1006,7 +1023,7 @@ export function toTenantSubmission(config: ConsoleConfig): TenantSubmission {
 
   return {
     // Every workflow names its own actors; this is only the CLI's fallback, which nothing uses.
-    config: { dispatch: { allowedActors: [...everyone.values()] }, agents, pools, actions, repositories },
+    config: { ...(config.maxConcurrent !== undefined ? { maxConcurrent: config.maxConcurrent } : {}), dispatch: { allowedActors: [...everyone.values()] }, agents, pools, actions, repositories },
     prompts,
   };
 }

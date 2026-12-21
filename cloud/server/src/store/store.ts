@@ -133,7 +133,29 @@ export interface Quotas {
 }
 
 /** Which quota stopped a launch. */
-export type QuotaLimit = 'concurrent_jobs' | 'jobs_per_day' | 'microvm_minutes' | 'platform_concurrency';
+export type QuotaLimit = 'concurrent_jobs' | 'jobs_per_day' | 'microvm_minutes' | 'platform_concurrency' | 'agent_concurrency';
+
+/**
+ * The lowest free slot of `count`, or null when as many as that are held. Counted, not only looked
+ * up: after a limit is lowered, jobs still in the higher slots count against it until they end.
+ */
+export function lowestFreeSlot(held: number[], count: number): number | null {
+  if (held.length >= count) return null;
+  const taken = new Set(held);
+  for (let n = 0; n < count; n++) if (!taken.has(n)) return n;
+  return null;
+}
+
+/** How many of these jobs count against each named limit. */
+export function countHolds(holds: (readonly string[] | undefined)[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const name of holds.flatMap((h) => h ?? [])) out[name] = (Object.hasOwn(out, name) ? out[name]! : 0) + 1;
+  return out;
+}
+
+/** Whether one more job would pass any of these limits. */
+export const atLimit = (limits: Record<string, number>, held: Record<string, number>): boolean =>
+  Object.entries(limits).some(([name, max]) => (Object.hasOwn(held, name) ? held[name]! : 0) >= max);
 
 /** What reserveJob took for a job: its slots, and the day and month it counts against (UTC). */
 export interface Reservation {
@@ -290,7 +312,13 @@ export interface DispatchRules {
    * `verbose`: repositories.R.notifications is verbose: the queue posts its acknowledgement as a
    * separate comment, as before #173. Absent: quiet (the default), one live status comment.
    */
-  repositories: Record<string, { id: number; paused?: boolean; actors?: string[]; keys?: string[]; review?: true; revise?: true; ci?: true; verbose?: true; triggers: { label: string; actors?: string[]; keys?: string[] }[] }>;
+  repositories: Record<string, { id: number; paused?: boolean; actors?: string[]; keys?: string[]; review?: true; revise?: true; ci?: true; verbose?: true; triggers: { label: string; actors?: string[]; keys?: string[]; agents?: string[] }[] }>;
+  /**
+   * The concurrency the tenant set, which the launcher enforces (jobs/quotas.ts): `jobs` at once,
+   * and per agent the jobs at once that can run it. A trigger's `agents` are those with a limit
+   * that its jobs can run. Absent: nothing set, and only the quotas apply.
+   */
+  concurrency?: { jobs?: number; agents?: Record<string, number> };
   /** The rules record each repository's review loop (`review`, `revise`); absent on versions published before pull request events started jobs. */
   loop?: true;
 }
@@ -483,6 +511,8 @@ export interface Job {
   /** Its places in the tenant's and the platform's concurrency (reserveJob). */
   tenantSlot?: number;
   platformSlot?: number;
+  /** The limits it counts against while it holds its tenant slot (reserveJob `limits`), kept on that slot. */
+  holds?: string[];
   /**
    * MicroVM seconds charged to the month of `createdAt` when it starts (its maximum duration);
    * what it did not use is refunded once its microVM is seen stopping (releaseJob).
@@ -916,7 +946,7 @@ export interface Store {
    * until it is seen terminated, or runs out. False when another job holds one of them: this job's
    * microVM runs outside the quota.
    */
-  holdSlots(job: Pick<Job, 'installationId' | 'jobId' | 'tenantSlot' | 'platformSlot'>, until: number): Promise<boolean>;
+  holdSlots(job: Pick<Job, 'installationId' | 'jobId' | 'tenantSlot' | 'platformSlot' | 'holds'>, until: number): Promise<boolean>;
   /** The platform's unexpired slots and the jobs holding them. */
   listPlatformSlots(): Promise<{ jobId: string; expiresAt: number }[]>;
   /**
@@ -924,6 +954,8 @@ export interface Store {
    * (the admission queue skips a full tenant without calling GitHub). reserveJob alone takes slots.
    */
   heldSlots(scope: number | 'platform'): Promise<number[]>;
+  /** How many of the tenant's running jobs count against each named limit (Job.holds): a hint, like heldSlots. */
+  heldLimits(installationId: number): Promise<Record<string, number>>;
   /** The reservations not yet released (reserveJob to releaseJob): what reconciliation looks at. */
   listActiveJobs(): Promise<ActiveJob[]>;
   /** An active entry whose job is gone, past its maximum duration: frees its slots and drops it. */
@@ -934,9 +966,11 @@ export interface Store {
    * platform's, both held until `holdUntil` (epoch ms, the job's maximum duration), counts the job
    * against the day and the month, and records a `reserved` active entry for reconciliation, in
    * one transaction, while the day's jobs and the month's microVM seconds are under their quotas.
-   * Or says which quota stopped it, and takes nothing.
+   * Or says which quota stopped it, and takes nothing. `limits`: named limits within the tenant's
+   * slots (an agent's, a subscription worker's), each the most jobs that may hold that name at
+   * once; the job takes every one of them with its slot, or is refused with `agent_concurrency`.
    */
-  reserveJob(input: { installationId: number; jobId: string; holdUntil: number; day: string; month: string; quotas: Quotas }): Promise<
+  reserveJob(input: { installationId: number; jobId: string; holdUntil: number; day: string; month: string; quotas: Quotas; limits?: Record<string, number> }): Promise<
     { ok: true; tenantSlot: number; platformSlot: number } | { ok: false; limit: QuotaLimit }
   >;
   /**
@@ -1026,7 +1060,10 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
   /** `<installationId>/<deliveryId>` -> expiry (epoch ms) and the job holding the claim. */
   const deliveries = new Map<string, { expiresAt: number; jobId: string }>();
   /** `<installationId>/<n>` or `platform/<n>` -> the job holding the slot, and until when (epoch ms). */
-  const slots = new Map<string, { expiresAt: number; jobId: string }>();
+  const slots = new Map<string, { expiresAt: number; jobId: string; holds?: string[] }>();
+  const limitsHeld = (id: number, now: number) => countHolds([...slots.entries()].filter(([key, s]) => key.startsWith(`${id}/`) && s.expiresAt >= now).map(([, s]) => s.holds));
+  /** The tenant's slot keeps the limits the job counts against; the platform's has none. */
+  const heldBy = (key: string, job: Pick<Job, 'jobId' | 'holds'>, expiresAt: number) => ({ expiresAt, jobId: job.jobId, ...(job.holds?.length && !key.startsWith('platform/') ? { holds: job.holds } : {}) });
   const days = new Map<string, number>();
   const months = new Map<string, { jobs: number; seconds: number; throttled: number }>();
   const notices = new Set<string>();
@@ -1260,7 +1297,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const monthKey = `${job.installationId}/${job.createdAt.slice(0, 7)}`;
       if (job.reservedSeconds && job.quotas && month(monthKey).seconds >= job.quotas.microvmMinutesPerMonth * 60) return { result: 'throttled', limit: 'microvm_minutes' };
       deliveries.set(claimKey, { expiresAt: holdUntil, jobId: job.jobId });
-      for (const key of slotKeys(job)) slots.set(key, { expiresAt: holdUntil, jobId: job.jobId });
+      for (const key of slotKeys(job)) slots.set(key, heldBy(key, job, holdUntil));
       if (job.reservedSeconds) months.set(monthKey, { ...month(monthKey), seconds: month(monthKey).seconds + job.reservedSeconds });
       jobs.set(job.jobId, { ...current, startedAt: now });
       return { result: 'started' };
@@ -1359,7 +1396,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       if (!current || current.releasedAt !== undefined) return true;
       let all = true;
       for (const key of slotKeys(job)) {
-        if (mine(key, job.jobId, now)) slots.set(key, { expiresAt: until, jobId: job.jobId });
+        if (mine(key, job.jobId, now)) slots.set(key, heldBy(key, job, until));
         else all = false;
       }
       return all;
@@ -1385,6 +1422,9 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const prefix = scope === 'platform' ? 'platform/' : `${scope}/`;
       return [...slots.entries()].filter(([key, s]) => key.startsWith(prefix) && s.expiresAt >= now).map(([key]) => Number(key.slice(prefix.length)));
     },
+    async heldLimits(id) {
+      return limitsHeld(id, Date.now());
+    },
     async listPlatformSlots() {
       const now = Date.now();
       return [...slots.entries()].filter(([key, s]) => key.startsWith('platform/') && s.expiresAt >= now).map(([, s]) => ({ ...s }));
@@ -1405,17 +1445,19 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     async releaseJobSlots(job) {
       for (const key of slotKeys(job)) if (slots.get(key)?.jobId === job.jobId) slots.delete(key);
     },
-    async reserveJob({ installationId: id, jobId, holdUntil, day, month: m, quotas }) {
+    async reserveJob({ installationId: id, jobId, holdUntil, day, month: m, quotas, limits = {} }) {
       const now = Date.now();
-      const tenantSlot = [...Array(quotas.concurrentJobs).keys()].find((n) => free(`${id}/${n}`, now));
+      const tenantSlot = lowestFreeSlot([...slots.entries()].filter(([key, s]) => key.startsWith(`${id}/`) && s.expiresAt >= now).map(([key]) => Number(key.slice(`${id}/`.length))), quotas.concurrentJobs) ?? undefined;
       if (tenantSlot === undefined) return { ok: false, limit: 'concurrent_jobs' };
+      const names = Object.keys(limits);
+      if (atLimit(limits, limitsHeld(id, now))) return { ok: false, limit: 'agent_concurrency' };
       const platformSlot = [...Array(quotas.platformConcurrentJobs).keys()].find((n) => free(`platform/${n}`, now));
       if (platformSlot === undefined) return { ok: false, limit: 'platform_concurrency' };
       const dayKey = `${id}/${day}`;
       if ((days.get(dayKey) ?? 0) >= quotas.jobsPerDay) return { ok: false, limit: 'jobs_per_day' };
       const monthKey = `${id}/${m}`;
       if (month(monthKey).seconds >= quotas.microvmMinutesPerMonth * 60) return { ok: false, limit: 'microvm_minutes' };
-      slots.set(`${id}/${tenantSlot}`, { expiresAt: holdUntil, jobId });
+      slots.set(`${id}/${tenantSlot}`, { expiresAt: holdUntil, jobId, ...(names.length ? { holds: names } : {}) });
       slots.set(`platform/${platformSlot}`, { expiresAt: holdUntil, jobId });
       days.set(dayKey, (days.get(dayKey) ?? 0) + 1);
       months.set(monthKey, { ...month(monthKey), jobs: month(monthKey).jobs + 1 });
