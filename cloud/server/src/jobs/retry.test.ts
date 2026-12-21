@@ -45,12 +45,12 @@ const ask = (jobId = 'job_retry00001', installationId = 55) => ({ updraftRetry: 
 
 describe('retrying a job (jobs/retry.ts)', () => {
   it.each([
-    { benchmark: { runId: 'pilot', caseId: 'case', arm: 'a' } },
-    { label: 'Updraft:Benchmark' },
-  ])('refuses a benchmark retry without depending on dispatch configuration', async (jobOver) => {
+    { teamRun: { runKey: 'pilot:case:1', team: 'a', tags: {} } },
+    { label: 'Updraft:Team-Run' },
+  ])('refuses the retry of a team run job without depending on dispatch configuration', async (jobOver) => {
     const { store, retry, launch, readEvent, j } = await setup({ jobOver });
     expect(retryable((await store.getJobSummary(j.installationId, j.jobId))!)).toBe(false);
-    expect(await retry(ask())).toMatchObject({ status: 409, code: 'not_retryable', message: expect.stringContaining('fresh arm') });
+    expect(await retry(ask())).toMatchObject({ status: 409, code: 'not_retryable', message: expect.stringContaining('new run key') });
     expect(readEvent).not.toHaveBeenCalled();
     expect(launch).not.toHaveBeenCalled();
   });

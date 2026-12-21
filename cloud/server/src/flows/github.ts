@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Caller } from '../caller.js';
 import { GitHubError, type GitHubApi, type GitHubInstallation, type GitHubRepository, type GitHubUser } from '../github/client.js';
 import { appJwt } from '../github/jwt.js';
-import { isBenchmarkLabel } from '../benchmarks/config.js';
+import { isTeamRunLabel } from '../team-runs/config.js';
 import type { AppSettings, LoadSettings } from '../github/settings.js';
 import type { RetryErrorCode } from '../jobs/retry.js';
 import { CONSOLE_START_TTL_MS, type GitHubLink, type Member, type OAuthKind, type OfferedInstallation, type Store, type Tenant } from '../store/store.js';
@@ -88,12 +88,10 @@ export type FlowErrorCode =
   | 'invalid_key'
   | 'key_changed'
   | 'invalid_routine'
-  // Benchmark API keys (benchmarks/key-service.ts).
-  | 'invalid_benchmark_key'
-  | 'invalid_benchmark_repository'
+  // Team run API keys (team-runs/key-service.ts).
+  | 'invalid_team_run_key'
   | 'invalid_mcp_key'
-  | 'sign_in_again'
-  | 'benchmark_unavailable';
+  | 'sign_in_again';
 
 export class FlowError extends Error {
   readonly code: FlowErrorCode;
@@ -497,14 +495,10 @@ export function createGitHubFlows({ store, github, loadSettings, now = () => Dat
       if (rules.paused) throw new FlowError('not_startable', 409, `${input.repository} is paused in the active configuration`);
       const trigger = rules.triggers.find((t) => t.label === input.label.toLowerCase());
       if (!trigger) throw new FlowError('not_startable', 400, `"${input.label}" is not a trigger label of ${input.repository}`);
-      // The launcher refuses both (jobs/launch.ts): say so now, before the issue is touched, rather
-      // than label it and post a note for a job that never starts. Read strongly: benchmarks may
-      // have just been turned on for this repository.
-      if (isBenchmarkLabel(trigger.label)) {
-        throw new FlowError('not_startable', 400, `"${trigger.label}" is reserved for benchmark runs; a benchmark harness starts those`);
-      }
-      if ((await store.getTenant(installationId, { consistent: true }))?.benchmark?.repositoryId === rules.id) {
-        throw new FlowError('not_startable', 409, `${input.repository} is this installation's benchmark repository: only benchmark jobs run there`);
+      // The launcher refuses it (jobs/launch.ts): say so now, before the issue is touched, rather
+      // than label it and post a note for a job that never starts.
+      if (isTeamRunLabel(trigger.label)) {
+        throw new FlowError('not_startable', 400, `"${trigger.label}" is reserved for team runs; a team run request starts those`);
       }
       const login = link.githubLogin.toLowerCase();
       if (!(trigger.actors ?? rules.actors ?? []).includes(login)) {

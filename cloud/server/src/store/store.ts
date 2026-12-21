@@ -115,19 +115,6 @@ export interface Tenant {
   /** When its first job started (the broker's first committed start), kept for good: setup is done. */
   firstJobAt?: string;
   publishJobFinishedEvents?: boolean;
-  /**
-   * The installation's benchmark repository (docs/benchmark-dispatch.md), set by a member in the
-   * console. Absent: benchmarks are off for it. Team runs start only there, and its benchmark API
-   * keys reach only it; its ordinary trigger labels and routines work as in any repository.
-   */
-  benchmark?: TenantBenchmark;
-}
-
-export interface TenantBenchmark {
-  repositoryId: number;
-  repository: string;
-  enabledAt: string;
-  enabledBy: string;
 }
 
 /** Per-tenant quotas an admin may override. Each one absent: the stack's default. */
@@ -186,8 +173,9 @@ export interface Usage {
 /** A job as the admin view lists it: what started it and how it ended. */
 export interface JobSummary {
   stop?: JobStop;
-  benchmarkBaseSha?: string;
-  benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
+  /** A team run's job starts from this commit, not from where its base branch is. */
+  pinnedBaseSha?: string;
+  teamRun?: import('../team-runs/config.js').TeamRunIdentity;
   executionMode?: 'subscription' | 'standard';
   jobId: string;
   repository: string;
@@ -448,8 +436,9 @@ export interface Job {
   /** Explicit console retry allowed through a pause owned by its stopped parent. */
   resumeOf?: string;
   workflowIssue?: number;
-  benchmarkBaseSha?: string;
-  benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
+  /** A team run's job starts from this commit, not from where its base branch is. */
+  pinnedBaseSha?: string;
+  teamRun?: import('../team-runs/config.js').TeamRunIdentity;
   /**
    * Started from the console (#start-from-console): the App applied the trigger label, at the
    * request of `actor` (an allowed actor, recorded as the job's `sender`). `via` is the App's bot
@@ -683,8 +672,6 @@ export interface Store {
   /** An admin's quota overrides; null removes them (the stack's defaults again). */
   setTenantLimits(installationId: number, limits: TenantLimits | null): Promise<'updated' | 'no_tenant'>;
   setJobFinishedEvents(installationId: number, enabled: boolean): Promise<'updated' | 'no_tenant'>;
-  /** Turns benchmarks on with this repository, or off (null). */
-  setTenantBenchmark(installationId: number, benchmark: TenantBenchmark | null): Promise<'updated' | 'no_tenant'>;
   /**
    * An admin disables the tenant (jobs stop at once: the launcher and the broker read its status)
    * or enables it again. Enabling makes it active only if GitHub has it active too.
@@ -800,13 +787,13 @@ export interface Store {
    */
   putJob(job: Job): Promise<void>;
   /**
-   * A team run's inputs for one task and trial of a benchmark (team-runs.ts): the first request
-   * stores `pin` and every later one gets it back, so teams started later (a retry after a
-   * throttle) run on what the first ones did. Returns the stored pin, ours or an earlier one.
+   * A team run's inputs (team-runs.ts), by its run key: the first request stores `pin` and every
+   * later one gets it back, so teams started later (a retry after a throttle) run on what the
+   * first ones did. Returns the stored pin, ours or an earlier one.
    */
-  pinTeamRun(installation: number, benchmarkId: string, task: string, pin: string): Promise<string>;
-  /** The pin pinTeamRun stored for this task and trial, or null. */
-  getTeamRunPin(installation: number, benchmarkId: string, task: string): Promise<string | null>;
+  pinTeamRun(installation: number, runKey: string, pin: string): Promise<string>;
+  /** The pin pinTeamRun stored for this run, or null. */
+  getTeamRunPin(installation: number, runKey: string): Promise<string | null>;
   /**
    * The launcher is about to call RunMicrovm: the job's active entry becomes `launching`, and is
    * no longer reclaimable. Throws when there is no `reserved` entry (it was reclaimed): no launch.
@@ -1184,15 +1171,6 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       tenants.set(id, { ...tenant, publishJobFinishedEvents: enabled });
       return 'updated';
     },
-    async setTenantBenchmark(id, benchmark) {
-      const tenant = tenants.get(id);
-      if (!tenant || tenant.disabledReason === 'uninstalled') return 'no_tenant';
-      const next = { ...tenant };
-      if (benchmark) next.benchmark = { ...benchmark };
-      else delete next.benchmark;
-      tenants.set(id, next);
-      return 'updated';
-    },
     async setSuspended(id, suspended) {
       const t = tenants.get(id);
       if (!t) return 'no_tenant';
@@ -1506,21 +1484,21 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     async listDueCleanups(now) {
       return [...cleanups.values()].filter((c) => c.deleteAfter <= now).map((c) => ({ ...c }));
     },
-    async pinTeamRun(installation, benchmarkId, task, pin) {
-      const key = JSON.stringify([installation, benchmarkId, task]);
+    async pinTeamRun(installation, runKey, pin) {
+      const key = JSON.stringify([installation, runKey]);
       if (!teamRunPins.has(key)) teamRunPins.set(key, pin);
       return teamRunPins.get(key)!;
     },
-    async getTeamRunPin(installation, benchmarkId, task) {
-      return teamRunPins.get(JSON.stringify([installation, benchmarkId, task])) ?? null;
+    async getTeamRunPin(installation, runKey) {
+      return teamRunPins.get(JSON.stringify([installation, runKey])) ?? null;
     },
     async putJob(job) {
       jobs.set(job.jobId, { ...job });
       summaries.set(job.jobId, {
         installationId: job.installationId,
         jobId: job.jobId,
-        ...(job.benchmark ? { benchmark: job.benchmark } : {}),
-        ...(job.benchmarkBaseSha ? { benchmarkBaseSha: job.benchmarkBaseSha } : {}),
+        ...(job.teamRun ? { teamRun: job.teamRun } : {}),
+        ...(job.pinnedBaseSha ? { pinnedBaseSha: job.pinnedBaseSha } : {}),
         repository: job.repository,
         ...(job.issue !== undefined ? { issue: job.issue } : {}),
         ...(job.pullRequest !== undefined ? { pullRequest: job.pullRequest } : {}),

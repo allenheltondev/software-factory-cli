@@ -58,7 +58,7 @@ export function renderReviewPrompt(
   acceptance: AcceptanceSnapshot | null = null,
   /** A clean copy of the pull request's base commit (src/worker/base-check.ts), or null. */
   baseCheck: BaseCheckPrompt | null = null,
-  /** Ask for the benchmark rubric (a benchmark job's review), whether or not acceptance is on. */
+  /** Ask for the review rubric (a team run job's review), whether or not acceptance is on. */
   options: { rubric?: boolean } = {},
 ): string {
   const { pullRequest } = review;
@@ -139,7 +139,7 @@ export function renderReviewPrompt(
     ...findingsBlockInstructions(),
     '',
     ...reviewerAcceptanceInstructions(acceptance),
-    ...(options.rubric || acceptance?.benchmark ? [
+    ...(options.rubric ? [
       'Include a rubric object in the same findings JSON. Score each dimension independently with an integer from 0 to 4.',
       '0 = absent or unsafe, 1 = major gaps, 2 = partial with material gaps, 3 = sound with minor gaps, 4 = complete.',
       'Use exactly these keys: implementation (clarity, scope, maintainability), tests (meaningful regression and edge cases),',

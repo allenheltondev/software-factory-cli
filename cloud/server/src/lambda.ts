@@ -14,8 +14,8 @@ import { dynamoFinishedSummaries, dynamoReplayLock, eventBridgePut } from './adm
 import { createApp } from './app.js';
 import { createRoutineService } from './routines/service.js';
 import { createDynamoRoutineRuleStore } from './routines/rules.js';
-import { createBenchmarkKeyService } from './benchmarks/key-service.js';
-import { createDynamoBenchmarkKeyStore } from './benchmarks/api-keys.js';
+import { createTeamRunKeyService } from './team-runs/key-service.js';
+import { createDynamoTeamRunKeyStore } from './team-runs/api-keys.js';
 import { callerFromClaims, groupsFrom, type Claims } from './caller.js';
 import { createGitHubFlows } from './flows/github.js';
 import { createGitHubApi } from './github/client.js';
@@ -187,7 +187,7 @@ const app = createApp({
         github,
         agentKeys: agentKeyService,
         routines: createRoutineService({ store, github, rules: createDynamoRoutineRuleStore(tableName), secrets: createSecretsManagerPort() }),
-        benchmarkKeys: createBenchmarkKeyService({ github, store, keys: createDynamoBenchmarkKeyStore(tableName) }),
+        teamRunKeys: createTeamRunKeyService({ github, keys: createDynamoTeamRunKeyStore(tableName) }),
         nativeClaude: createNativeSettingsService({ github, store,
           ...(managedWorker ? { managed: { ...managedWorker, grant: (route) => browserLoginGrant(managedWorker.imageArn, route) } } : {}),
           route: nativeRoute(process.env.NATIVE_WORKER_ROUTE),

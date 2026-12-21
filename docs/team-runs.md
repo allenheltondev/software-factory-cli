@@ -1,0 +1,214 @@
+# Team runs
+
+A team run starts one job per team on the same issue, from the same commit, and stamps each job
+with the caller's tags. It exists so that teams of agents can be compared on the same work.
+
+**Who does what.** Updraft executes and measures: it runs each team's agents on the issue,
+with the repository's review loop and CI, and reports what happened in Job Finished (outcome,
+steps, models, tokens, cost, tool calls and errors, the commit the job started from and the
+pull request head it left). Whoever starts the runs decides what they mean. An evaluation
+harness (Nimbus, `llm-eval-harness`) owns its benchmarks: their tasks, hidden tests and
+reference solutions, the grading of each job, and the comparison of the teams. Updraft has no
+notion of a benchmark. It is never given a hidden test, a reference solution, a judge or a
+case definition; it keeps the caller's tags as given and reads none of them.
+
+The caller uses Updraft's well-known URL, `https://updraft.<domain>/api/team-runs`
+(CloudFront forwards `/api/*` to the API), with a **team run API key** in the `x-api-key` header
+([#241](https://github.com/allenheltondev/software-factory-cli/issues/241)). No AWS credentials, no
+SigV4 and no execute-api URL: the caller can run in any account.
+
+## Team run API keys
+
+A member opens **Installation settings → Team runs** (`/installations/<id>/team-run-keys`) and
+creates a key with a name and one or more scopes. The key
+(`updraft_tr_<installationId>_<keyId>_<secret>`) is shown once; Updraft keeps only a SHA-256 of
+its secret. The page lists each key's name, scopes, prefix
+(`updraft_tr_<installationId>_<keyId>`), creator, creation time and last use (recorded at most once a
+minute), and **Revoke** refuses it at once. Up to 10 keys per installation.
+
+| Route | Scope |
+| --- | --- |
+| `GET /api/team-runs/catalog` | `team-runs:read` |
+| `POST /api/team-runs` | `team-runs:start` |
+
+```http
+POST /api/team-runs HTTP/1.1
+Host: updraft.readysetcloud.io
+x-api-key: updraft_tr_123_0123456789abcdef_<secret>
+content-type: application/json
+```
+
+Refusals, before anything is read or started:
+- `401 {"disposition":"unauthorized"}`: no key, a malformed, unknown or revoked key, a wrong secret,
+  or a key whose installation was uninstalled;
+- `403 {"disposition":"scope_missing","scope":"team-runs:start"}`: the key lacks the route's scope
+  (`scope` names the one it needs).
+
+A key reaches only its installation: the repositories of its published config. The key is never
+logged; the API's redaction removes anything shaped like one (`server/src/tenants/redact.ts`).
+Keys are managed only through the console's API (`GET`/`POST
+/api/v1/installations/:id/team-run-keys`, `DELETE .../team-run-keys/:keyId`), members only, with a
+Ready, Set, Cloud sign-in. Treat a key like a password: anyone holding one with `team-runs:start`
+can start jobs on the installation's agents and keys.
+
+## Starting a team run
+
+Use a key with `team-runs:start`.
+
+```http
+POST /api/team-runs HTTP/1.1
+x-api-key: updraft_tr_123_0123456789abcdef_<secret>
+content-type: application/json
+
+{
+  "repository": "example/sandbox",
+  "issue": 17,
+  "workflow": "build",
+  "actor": "octocat",
+  "teams": ["sonnet-team", "codex-team"],
+  "runKey": "pilot:issue-17:1",
+  "tags": { "benchmarkId": "pilot", "taskId": "issue-17", "trial": 1 }
+}
+```
+
+The fields:
+
+- `repository` is any repository of the published config, and `workflow` one of its workflows.
+- `teams` lists 1 to 16 pools of the published config, each with an enabled agent. Each team
+  gets its own job, which writes the code from that pool. A pool of one agent fixes the agent;
+  a pool of several takes them in turn.
+- `runKey` names the run (`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$`). There is one job per run key
+  and team, so the same key sent again starts nothing twice, and a new key is a new run.
+- `tags` is optional: up to 16 of the caller's own names
+  (`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`), each a printable string of up to 128 characters or a whole
+  number. Updraft stores them and reports them in Job Finished unchanged. `team` is not accepted:
+  Updraft adds it.
+- `baseSha` is optional. Every team starts from it, or from where the repository's base branch
+  (`baseBranch`, else the default branch) is when the request arrives. The answer says which.
+- `configVersion` is optional and defaults to the active version.
+
+Each job runs the repository's review loop as published:
+- its review, with the workflow's `reviewPool`, else `review.pool`, else the team itself;
+- revisions, up to `maxRevisions`;
+- acceptance criteria and suggestions, assessed as for any other job.
+
+Three things are turned off, because they would reach past the job:
+- **Auto-merge.** A team run's job is never merged; a head the reviewer finds ready is only
+  marked ready for review.
+- **`ciFix`.** CI results arrive as later jobs, which would run outside the team's own state.
+- **Dependency waits.**
+
+Each job gets its own state, branch and pull request, and the keys of its team and its reviewer.
+It runs on API keys, never on a subscription worker. It is not retried from the console: start
+the run again under a new run key.
+
+The answer is `200 { "disposition": "dispatched", "baseSha", "runs": [...] }`, with one entry per
+team in the order asked: `{ team, status, disposition, jobId }`. Each entry is `launched` (202),
+`duplicate` (200, the job already exists), or what the launcher refused, such as `throttled`
+(429) or `missing_key` (409).
+
+If some teams were throttled, send the same request again: the teams that started answer
+`duplicate`, and the rest start. A team whose launch another request is making at that moment
+answers `409 team_run_in_progress`; send it again shortly.
+
+The first request for a run key pins what every team of it runs on: the repository, issue,
+workflow, base commit and config version. Every later request for it uses the pin, including a
+retry after a throttle and a team added later, even if the branch has moved or a new version was
+published since. A later request whose repository, issue, workflow, `baseSha` or `configVersion`
+differs from the pin is refused with `409 team_run_conflict`, and starts nothing. Pins are kept
+30 days.
+
+Refused as a whole, with nothing started:
+- `400 invalid_team_run`: a malformed body, run key or tags.
+- `400 invalid_base_sha`: `baseSha` is not a full commit id.
+- `400 invalid_team` with `team`: a team that is not a pool with an enabled agent. Every team is
+  checked before any starts.
+- `404 workflow_not_found`: the published config has no such repository, or no such workflow
+  in it.
+- `403 actor_not_allowed`: `actor` may not start that workflow.
+- `409 issue_needs_team_run_label`: the issue is not open, or does not carry the
+  `updraft:team-run` label.
+- `409 base_unavailable`: the base commit cannot be found.
+
+### The `updraft:team-run` label
+
+Label the issue `updraft:team-run`, as `actor`, before starting a team run on it. Updraft starts
+no job without a label that an allowed actor applied: the job matches itself to that label's
+application on the issue, as an ordinary job does to its trigger label's, and checks that the
+issue has not been edited since by anyone who may not start the workflow. The label never starts
+a job by itself, so any of the repository's workflows can be a team run's without its own
+trigger label starting an ordinary job as well. The dispatch rules of the workflow's own trigger
+(repository, allowed actors, pauses) still apply.
+
+A repository team runs start in is not otherwise special: its ordinary trigger labels and
+routines work as in any repository.
+
+## In Job Finished
+
+A team run job's event has:
+- `tags`: the caller's tags as given, and `team`;
+- `ran`: what the job ran with:
+  - `baseSha`, the commit it started from;
+  - `issueFingerprint`, the issue's title and body as its agent was given them
+    (`src/agents/acceptance.ts`), when the repository's review assesses acceptance criteria.
+
+A job that is no team run's has neither. Two teams' jobs of one run compare when their `ran`
+values match. Which agents and models wrote and reviewed the code, and their verdicts and costs,
+are in `steps`. The review's counts are in `quality.acceptance` and `quality.findings`, and a
+team run job's review also scores the code on the rubric (`quality.rubric`: `implementation`,
+`tests`, `security`, `conventions`, 0 to 4 each).
+
+`pr.headSha` is the pull request head the job left. A harness that grades the work fetches that
+commit and runs its own tests on it, outside Updraft. A job that opened no pull request has no
+`pr`.
+
+**Keep grading material out of reach.** Hidden tests and reference solutions belong in a
+repository this installation's GitHub App cannot read. A job's agents work with the
+installation's token, so anything that token can fetch is not hidden from them.
+
+## The catalog
+
+`GET /api/team-runs/catalog`, with a key that has `team-runs:read`, says what a team run can use:
+- `configVersion`: the active config version, the one a team run uses unless it names another;
+- `teams`: each pool with an enabled agent, with its `agents` (name, adapter, model, effort);
+- `repositories`: each repository of the config, with its `workflows` (`id` and the `actors`
+  allowed to start it).
+
+With `?repository=owner/name`, or when the config has only one repository, it also has, for that
+repository:
+- `repository` and `workflows`;
+- `issues`: its open `updraft:team-run` issues, up to 300, each with `number` and `title`;
+  `issuesTruncated` says whether the list was cut short.
+
+A repository the config does not have is `404 repository_not_found`. Reading the catalog starts
+nothing. Issues are read with a token scoped to that repository that can only read issues.
+
+## What this replaced
+
+Team runs were first built as "benchmark mode". Updraft no longer has that concept, and these
+are gone:
+- the `/api/benchmark/*` routes, the `benchmark:read` and `benchmark:dispatch` scopes and the
+  `updraft_bk_` keys (create a team run key in their place);
+- the per-installation benchmark repository, and with it the limit of one repository;
+- the `updraft:benchmark` label (now `updraft:team-run`);
+- the fixed `benchmarkId`, `taskId` and `trial` tags (any tags are kept; the run is named by
+  `runKey`), and Job Finished's `benchmark` field;
+- the stricter acceptance assessment of benchmark jobs (no added criteria, none waived);
+- everything built for grading inside Updraft: per-agent jobs, judges, hidden tests and case
+  validations.
+
+Jobs started before the change keep working and keep their meaning:
+- A job stored as a benchmark job (a `benchmark` identity, a `benchmarkBaseSha`) is read as the
+  team run it was. One still queued starts from its pinned commit with its own state and
+  config, where they were put then; one that finishes, or whose event an admin replays, is
+  reported with the tags it had (`benchmarkId`, `taskId`, `team` or `arm`, `trial`) and its
+  `benchmark` field, so a reader never files it as a production job.
+- A job whose microVM was already running that time's runner when the broker was updated is
+  answered as that runner expects (its `benchmarkProtocol` handshake; `benchmark`,
+  `benchmarkBaseSha` and `benchmarkConfigKey` in its descriptor), so it runs to its end. Only
+  a job stored as a benchmark job is answered this way; a team run needs the current runner.
+- Job identities are not carried over. A job of the old routes was named from its benchmark,
+  task, team and trial; a team run's is named from its run key and team, and its pin is kept
+  under the run key. Sending an old benchmark's cells to `/api/team-runs` therefore starts new
+  jobs. The caller must not resume across the change: Nimbus refuses to, and says to run what
+  is left under a new benchmark id.

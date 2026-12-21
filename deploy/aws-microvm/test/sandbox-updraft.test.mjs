@@ -224,8 +224,8 @@ describe.runIf(sandbox.usable)('the base checkout, in the sandbox', { timeout: 1
     insertQueuedJob(db, { repoId: 42, fullName: 'octo/widgets', issue: 8 });
     const c = claimNextJob(db, config, { workerId: 'wrk_test', hostname: hostname(), leaseSeconds: 60, runsDir: paths.runsDir });
     const baseSha = f.git(f.clone, 'rev-parse', 'HEAD');
-    f.pushCommit('main', 'README.md', 'newer than the benchmark\n');
-    const env = { ...process.env, UPDRAFT_BENCHMARK_BASE_SHA: baseSha };
+    f.pushCommit('main', 'README.md', 'newer than the pin\n');
+    const env = { ...process.env, UPDRAFT_BASE_SHA: baseSha };
     const result = await new LiveExecutor({ env, locate: () => { throw new Error('host discovery for a contained agent'); } }).execute(c, {
       config,
       paths,

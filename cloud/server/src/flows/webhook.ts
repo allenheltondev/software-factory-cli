@@ -1,4 +1,4 @@
-import { isBenchmarkLabel } from '../benchmarks/config.js';
+import { isTeamRunLabel } from '../team-runs/config.js';
 import type { GitHubApi } from '../github/client.js';
 import { appJwt } from '../github/jwt.js';
 import { verifySignature } from '../github/signature.js';
@@ -145,9 +145,8 @@ export function createWebhookHandler({
       }
     }
     const launches = (event === 'issues' && action === 'labeled') || (Object.hasOwn(PULL_REQUEST_ACTIONS, event) && PULL_REQUEST_ACTIONS[event]!.includes(action));
-    // The benchmark label is reserved: only a benchmark dispatch starts that work. (The benchmark
-    // repository's ordinary labels are refused by the launcher, which reads the tenant.)
-    if (launches && event === 'issues' && isBenchmarkLabel(payload.label?.name)) return done('not_dispatched');
+    // The team run label is reserved: only a team run request starts that work.
+    if (launches && event === 'issues' && isTeamRunLabel(payload.label?.name)) return done('not_dispatched');
     if (event === 'issues' && action === 'labeled' && validInstallation && routines) {
       const routed = await routines({ installationId, deliveryId: delivery, eventName: event, payload });
       if (routed) {

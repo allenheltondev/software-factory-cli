@@ -79,18 +79,26 @@ export interface JobPaths {
   configPrefix: string;
   resultKeyPrefix: string;
   stateKey: string;
-  benchmarkConfigKey?: string;
+  teamRunConfigKey?: string;
+}
+
+/** The same paths as the runner of before team runs named them: its config copy is `benchmarkConfigKey`. */
+export function legacyRunnerPaths(job: Parameters<typeof jobPaths>[0]): Omit<JobPaths, 'teamRunConfigKey'> & { benchmarkConfigKey?: string } {
+  const { teamRunConfigKey, ...paths } = jobPaths(job);
+  return { ...paths, ...(teamRunConfigKey ? { benchmarkConfigKey: teamRunConfigKey } : {}) };
 }
 
 /** Where a job's data is, all under its tenant's prefix of the tenant bucket. */
-export function jobPaths(job: Pick<Job, 'installationId' | 'configVersion' | 'deliveryId' | 'benchmark'>): JobPaths {
+export function jobPaths(job: Pick<Job, 'installationId' | 'configVersion' | 'deliveryId' | 'teamRun'>): JobPaths {
   const base = `tenants/${job.installationId}/`;
   return {
     eventKey: `${base}events/${job.deliveryId}/event.json`,
     configPrefix: configPrefix(job.installationId, job.configVersion),
     resultKeyPrefix: `${base}results/${job.deliveryId}/`,
-    stateKey: job.benchmark ? `${base}state/benchmark/${job.deliveryId}/state.db` : `${base}state/state.db`,
-    ...(job.benchmark ? { benchmarkConfigKey: `${base}events/${job.deliveryId}/benchmark-config.yaml` } : {}),
+    // A team run's job keeps its own state and reads its own copy of the config (team-runs/config.ts).
+    // One started as a benchmark job, before team runs, has them where they were put then.
+    stateKey: job.teamRun ? `${base}state/${job.teamRun.legacy ? 'benchmark' : 'team-runs'}/${job.deliveryId}/state.db` : `${base}state/state.db`,
+    ...(job.teamRun ? { teamRunConfigKey: `${base}events/${job.deliveryId}/${job.teamRun.legacy ? 'benchmark' : 'team-run'}-config.yaml` } : {}),
   };
 }
 
@@ -108,13 +116,13 @@ export interface PolicyContext {
  * subscription logins' CLIs, so never those providers' keys (a job on Claude no ANTHROPIC_API_KEY,
  * on Codex no CODEX_API_KEY, #125: its `native.logins`, or its worker's provider); a native job with none
  * recorded gets none.
- * A benchmark job is recorded with its arm's key and, with a judge (#228), its judge's: handed to the
- * job as a reviewer's key is to any job, and kept to each agent's own step by its sandbox.
+ * A team run's job is recorded with its team's keys and its reviewer's: handed to the job as a
+ * reviewer's key is to any job, and kept to each agent's own step by its sandbox.
  * null: an ordinary job recorded without them (launched before keys were recorded, or a pull
  * request job whose workflow is not known here), handed every key the tenant may have set.
  */
-export function jobAgentKeys(job: Pick<Job, 'native' | 'agentKeys' | 'benchmark'>): string[] | null {
-  if (job.benchmark) return job.agentKeys ?? [];
+export function jobAgentKeys(job: Pick<Job, 'native' | 'agentKeys' | 'teamRun'>): string[] | null {
+  if (job.teamRun) return job.agentKeys ?? [];
   if (job.native) {
     // Every login the job runs on (a shared session's job may run both, docs/shared-subscription-worker.md).
     const own = new Set<string>(jobLogins(job.native).map((login) => providerKeys(login).apiKey));
@@ -130,7 +138,7 @@ export function jobAgentKeys(job: Pick<Job, 'native' | 'agentKeys' | 'benchmark'
  * and, when it sends telemetry, the telemetry key.
  */
 export function jobSessionPolicy(
-  job: Pick<Job, 'installationId' | 'configVersion' | 'deliveryId' | 'native' | 'agentKeys' | 'benchmark'>,
+  job: Pick<Job, 'installationId' | 'configVersion' | 'deliveryId' | 'native' | 'agentKeys' | 'teamRun'>,
   ctx: PolicyContext,
   opts: { telemetry?: boolean; agentKeySecrets?: Record<string, string> } = {},
 ) {
@@ -143,7 +151,7 @@ export function jobSessionPolicy(
   return {
     Version: '2012-10-17',
     Statement: [
-      { Effect: 'Allow', Action: 's3:GetObject', Resource: [`${bucketArn}/${p.eventKey}`, `${bucketArn}/${p.configPrefix}*`, ...(p.benchmarkConfigKey ? [`${bucketArn}/${p.benchmarkConfigKey}`] : [])] },
+      { Effect: 'Allow', Action: 's3:GetObject', Resource: [`${bucketArn}/${p.eventKey}`, `${bucketArn}/${p.configPrefix}*`, ...(p.teamRunConfigKey ? [`${bucketArn}/${p.teamRunConfigKey}`] : [])] },
       // Listing is how the runner learns the config's file names and whether a state database exists.
       { Effect: 'Allow', Action: 's3:ListBucket', Resource: bucketArn, Condition: { StringLike: { 's3:prefix': [`${p.configPrefix}*`, `${statePrefix}*`] } } },
       { Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject'], Resource: `${bucketArn}/${statePrefix}*` },
@@ -215,7 +223,7 @@ export interface BrokerDeps {
 }
 
 export type BrokerResponse =
-  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; benchmark?: Job['benchmark']; benchmarkBaseSha?: string }; credentials: ScopedCredentials }
+  | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; teamRun?: Job['teamRun']; pinnedBaseSha?: string }; credentials: ScopedCredentials }
   | { ok: true; tokenFile: Record<string, unknown> }
   | { ok: true; finished: true }
   | { ok: true; terminated: true }
@@ -279,7 +287,7 @@ export function createBroker(deps: BrokerDeps) {
     const notice = number !== undefined ? { repositoryId: job.repositoryId, issue: number, day: dayOf(at) } : undefined;
     const first = await deps.store.recordThrottle(job.installationId, job.createdAt.slice(0, 7), notice);
     log({ jobId: job.jobId, installationId: job.installationId, throttled: limit, at: 'start' });
-    if (first && !job.benchmark && number !== undefined && job.quotas && deps.notifyThrottled) {
+    if (first && !job.teamRun && number !== undefined && job.quotas && deps.notifyThrottled) {
       await deps
         .notifyThrottled({ installationId: job.installationId, repository: job.repository, repositoryId: job.repositoryId, issue: number, ...(job.issue === undefined ? { pullRequest: true } : {}), limit, quotas: job.quotas })
         .catch((err: unknown) => log({ jobId: job.jobId, warning: `could not comment on the issue: ${(err as Error)?.message}` }));
@@ -288,13 +296,19 @@ export function createBroker(deps: BrokerDeps) {
 
   return async function handle(request: unknown): Promise<BrokerResponse> {
     if (typeof request !== 'object' || request === null) return { ok: false, error: 'bad_request' };
-    const { action, jobId, token, outcome, detail, benchmarkProtocol } = request as Record<string, unknown>;
+    const { action, jobId, token, outcome, detail, teamRunProtocol, benchmarkProtocol } = request as Record<string, unknown>;
     if (action !== 'start' && action !== 'credentials' && action !== 'github-token' && action !== 'finish' && action !== 'terminate') {
       return { ok: false, error: 'bad_request' };
     }
     const job = await verify(jobId, token);
     if (!job) return REFUSED;
-    if (job.benchmark && action === 'start' && benchmarkProtocol !== 2 && (benchmarkProtocol !== 1 || !!job.benchmarkBaseSha)) return REFUSED;
+    // A runner that does not know team runs would start from the base branch and share state: refused.
+    // The one exception is a job launched as a benchmark job before team runs, whose microVM was
+    // already running the runner of that time when this broker was deployed: it is answered as it
+    // was then (`legacyRunner`), or the job would be lost at its first call.
+    const legacyRunner = Boolean(job.teamRun?.legacy) && teamRunProtocol !== 1
+      && (benchmarkProtocol === 2 || (benchmarkProtocol === 1 && !job.pinnedBaseSha));
+    if (job.teamRun && action === 'start' && teamRunProtocol !== 1 && !legacyRunner) return REFUSED;
 
     // Stopping the job's own microVM is allowed whatever the job's state (finished, expired, its
     // tenant suspended): it only ever ends that one microVM, which the launcher recorded. The
@@ -488,9 +502,11 @@ export function createBroker(deps: BrokerDeps) {
       return {
         ok: true,
         descriptor: {
-          ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets,
-          ...(job.benchmark ? { benchmark: job.benchmark } : {}),
-          ...(job.benchmarkBaseSha ? { benchmarkBaseSha: job.benchmarkBaseSha } : {}),
+          ...(legacyRunner ? legacyRunnerPaths(job) : jobPaths(job)), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets,
+          // The runner of before team runs reads its job's identity and base under their old names.
+          ...(legacyRunner
+            ? { benchmark: job.teamRun?.legacy, ...(job.pinnedBaseSha ? { benchmarkBaseSha: job.pinnedBaseSha } : {}) }
+            : { ...(job.teamRun ? { teamRun: job.teamRun } : {}), ...(job.pinnedBaseSha ? { pinnedBaseSha: job.pinnedBaseSha } : {}) }),
           ...(telemetry ? { telemetry } : {}),
         },
         credentials,

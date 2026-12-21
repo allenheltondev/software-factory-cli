@@ -17,7 +17,7 @@ const record = { eventName: 'MODIFY', dynamodb: { NewImage: row, OldImage: { sta
 
 describe('old case validation summaries', () => {
   it('are never Job Finished events', async () => {
-    const image = { ...row, benchmarkValidation: { BOOL: true }, benchmark: { M: { runId: { S: 'validation' }, caseId: { S: 'v1' }, arm: { S: 'reference' } } } };
+    const image = { ...row, benchmarkValidation: { BOOL: true } };
     expect(await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true)).toEqual([]);
     expect(jobFinishedDetail(image, 'test')).toBeUndefined();
   });
@@ -52,16 +52,15 @@ describe('finished job enrichment', () => {
     expect(optedIn).not.toHaveBeenCalled();
   });
 
-  it('includes the benchmark arm from the stored summary even when no runner detail exists', async () => {
+  it('includes a team run\'s tags from the stored summary even when no runner detail exists', async () => {
     const { detail: _detail, ...summary } = row;
-    const benchmark = { M: { runId: { S: 'pilot' }, caseId: { S: 'issue-17' }, arm: { S: 'fast' } } };
-    const image = { ...summary, outcome: { S: 'launch_failed' }, benchmark };
-    expect(jobFinishedDetail(image, 'test')).not.toHaveProperty('benchmarkBase');
+    const teamRun = { M: { runKey: { S: 'pilot:issue-17:1' }, team: { S: 'fast' }, tags: { M: { benchmarkId: { S: 'pilot' } } } } };
+    const image = { ...summary, outcome: { S: 'launch_failed' }, teamRun };
     await expect(enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true))
-      .resolves.toMatchObject([{ outcome: 'launch_failed', benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } }]);
+      .resolves.toMatchObject([{ outcome: 'launch_failed', tags: { benchmarkId: 'pilot', team: 'fast' }, ran: {} }]);
   });
 
-  it('reports a judged benchmark arm: the judge\'s review step and the counts of its review (#228)', async () => {
+  it('reports a team run\'s review: the reviewer\'s step and the counts of its review (#228)', async () => {
     const S = (v: string) => ({ S: v });
     const N = (v: number) => ({ N: String(v) });
     const counts = (o: Record<string, number>) => ({ M: Object.fromEntries(Object.entries(o).map(([k, v]) => [k, N(v)])) });
@@ -73,15 +72,15 @@ describe('finished job enrichment', () => {
       ] },
       loop: { M: { rounds: N(0), reviews: N(1), verdict: S('changes-requested'), merged: { BOOL: false } } },
       quality: { M: { acceptance: counts(acceptance), findings: counts({ blocker: 2, suggestion: 1 }) } },
-      routing: { M: { source: S('fixed'), pool: S('benchmark') } },
+      routing: { M: { source: S('fixed'), pool: S('fast-team') } },
     } };
-    const benchmark = { M: { runId: S('pilot'), caseId: S('issue-17'), arm: S('fast'), trial: N(2) } };
-    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, detail, benchmark } } }], 'test', async () => true);
+    const teamRun = { M: { runKey: S('pilot:issue-17:2'), team: S('fast-team'), tags: { M: { trial: N(2) } } } };
+    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, detail, teamRun } } }], 'test', async () => true);
     expect(event).toMatchObject({
       kind: 'implement',
-      benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast', trial: 2 },
+      tags: { trial: 2, team: 'fast-team' },
       loop: { rounds: 0, reviews: 1, verdict: 'changes-requested', merged: false },
-      routing: { source: 'fixed', pool: 'benchmark' },
+      routing: { source: 'fixed', pool: 'fast-team' },
     });
     expect(event?.steps).toEqual([
       { kind: 'implement', agent: 'fast', adapter: 'claude', model: 'fast-1', modelSource: 'configured', outcome: 'succeeded' },
@@ -90,29 +89,39 @@ describe('finished job enrichment', () => {
     expect(event?.quality).toEqual({ acceptance, findings: { blocker: 2, suggestion: 1 } });
   });
 
-  it('carries a benchmark trial when the job has one, and none otherwise (#227)', async () => {
-    const identity = { runId: { S: 'pilot' }, caseId: { S: 'issue-17' }, arm: { S: 'fast' } };
-    const send = (benchmark: object) => enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, benchmark } } }], 'test', async () => true);
-    const [third] = await send({ M: { ...identity, trial: { N: '3' } } });
-    expect(third?.benchmark).toEqual({ runId: 'pilot', caseId: 'issue-17', arm: 'fast', trial: 3 });
-    const [plain] = await send({ M: identity });
-    expect(plain?.benchmark).toEqual({ runId: 'pilot', caseId: 'issue-17', arm: 'fast' });
-  });
-
-  it('tags a team run with its benchmarkId, taskId, team and trial, and says what it ran with', async () => {
+  it('tags a team run with its caller\'s tags and its team, and says what it ran with', async () => {
     const S = (s: string) => ({ S: s });
-    const benchmark = { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('alpha'), team: S('alpha'), trial: { N: '2' } } };
+    const teamRun = { M: { runKey: S('pilot:task-1:2'), team: S('alpha'), tags: { M: { benchmarkId: S('pilot'), taskId: S('task-1'), trial: { N: '2' }, cohort: S('nightly') } } } };
     const quality = { M: { startingSha: S('a'.repeat(40)), issueFingerprint: S('0123456789abcdef') } };
-    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, benchmark, detail: { M: { quality } } } } }], 'test', async () => true);
+    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, teamRun, detail: { M: { quality } } } } }], 'test', async () => true);
     expect(event).toMatchObject({
-      tags: { benchmarkId: 'pilot', taskId: 'task-1', team: 'alpha', trial: 2 },
       ran: { baseSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' },
       quality: { startingSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' },
     });
-    // A job of the per-agent dispatch is tagged with its arm; a job that is no benchmark's has no tags.
-    const [arm] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, benchmark: { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('fast') } } } } }], 'test', async () => true);
-    expect(arm).toMatchObject({ tags: { benchmarkId: 'pilot', taskId: 'task-1', arm: 'fast' }, ran: {} });
+    expect(event?.tags).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', trial: 2, cohort: 'nightly', team: 'alpha' });
+    // A team run without tags still names its team; a job that is no team run's has no tags.
+    const [bare] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, teamRun: { M: { runKey: S('r1'), team: S('alpha') } } } } }], 'test', async () => true);
+    expect(bare?.tags).toEqual({ team: 'alpha' });
     expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('tags');
+    expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('benchmark');
+  });
+
+  it('still classifies a job kept from before team runs as the benchmark job it was', () => {
+    const S = (s: string) => ({ S: s });
+    // A summary written by the benchmark routes: finishing now, or replayed by an admin, it is
+    // reported with the tags it had, so the reader never files it as a production job.
+    const team = { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('alpha'), team: S('alpha'), trial: { N: '2' } } };
+    const event = jobFinishedDetail({ ...row, benchmark: team, benchmarkBaseSha: S('a'.repeat(40)) }, 'test');
+    expect(event?.tags).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', team: 'alpha', trial: 2 });
+    expect(event?.benchmark).toEqual({ runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha', trial: 2 });
+    expect(event).toHaveProperty('ran');
+    // The per-agent dispatch before teams had an arm and no team.
+    const arm = jobFinishedDetail({ ...row, benchmark: { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('fast') } } }, 'test');
+    expect(arm?.tags).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', arm: 'fast' });
+    // A row with both is a team run's: what it is stored as now wins.
+    const both = jobFinishedDetail({ ...row, benchmark: team, teamRun: { M: { runKey: S('r1'), team: S('beta') } } }, 'test');
+    expect(both?.tags).toEqual({ team: 'beta' });
+    expect(both).not.toHaveProperty('benchmark');
   });
 });
 
@@ -134,7 +143,7 @@ describe('quality signals', () => {
     expect(JSON.stringify(jobFinishedDetail(row, 'test'))).toBe(
       '{"schemaVersion":1,"stack":"test","tenantId":"42","jobId":"job_example","kind":"implement","repository":"example/repo","issue":17,'
       + `"createdAt":"${time}","finishedAt":"${time}","status":"finished","outcome":"succeeded",`
-      + '"steps":[{"kind":"implement","model":"model-1","modelSource":"response","usage":{"inputTokens":123}}],"retriedAs":null,"benchmark":null}',
+      + '"steps":[{"kind":"implement","model":"model-1","modelSource":"response","usage":{"inputTokens":123}}],"retriedAs":null}',
     );
     expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('quality');
   });
@@ -193,10 +202,10 @@ describe('quality signals', () => {
       expect(published({ telemetry: { traceId, spans: 1, exported: 1, failed: 0, totals: older } })?.telemetry).not.toHaveProperty('cachedInputTokens');
     });
 
-    it("carries the issue's assessed difficulty tier on a benchmark job's fixed routing", () => {
-      const routing = { source: 'fixed', pool: 'benchmark', assessedTier: 'complex', assessedBy: 'heuristic', risk: 'medium' };
+    it("carries the issue's assessed difficulty tier on a team run job's fixed routing", () => {
+      const routing = { source: 'fixed', pool: 'alpha', assessedTier: 'complex', assessedBy: 'heuristic', risk: 'medium' };
       expect(published({ routing })?.routing).toEqual(routing);
-      expect(published({ routing: { ...routing, assessedTier: 'impossible', assessedBy: 'guess' } })?.routing).toEqual({ source: 'fixed', pool: 'benchmark', risk: 'medium' });
+      expect(published({ routing: { ...routing, assessedTier: 'impossible', assessedBy: 'guess' } })?.routing).toEqual({ source: 'fixed', pool: 'alpha', risk: 'medium' });
     });
 
   });

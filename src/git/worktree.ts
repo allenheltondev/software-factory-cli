@@ -146,7 +146,7 @@ export interface PrepareRequest {
    */
   atSha?: string | undefined;
   /** Immutable builder starting point, independent of the PR target branch. */
-  benchmarkBaseSha?: string;
+  pinnedBaseSha?: string;
   branch: string;
   worktreePath: string;
   git?: string;
@@ -228,11 +228,11 @@ export function prepareJobWorktree(req: PrepareRequest): Promise<PreparedWorktre
     await assertValidBranchName(baseBranch, opts);
     await assertValidBranchName(branch, opts);
     let baseSha = await fetchBranch(remote.name, baseBranch, net);
-    if (req.benchmarkBaseSha !== undefined) {
-      const pin = req.benchmarkBaseSha;
-      if (!/^[a-f0-9]{40}$/.test(pin)) throw new PrepareError('invalid benchmark base SHA');
+    if (req.pinnedBaseSha !== undefined) {
+      const pin = req.pinnedBaseSha;
+      if (!/^[a-f0-9]{40}$/.test(pin)) throw new PrepareError('invalid pinned base SHA');
       if ((await tryCommit(pin, opts)) !== pin) await runGit(['fetch', '--no-tags', remote.name, pin], net);
-      if ((await tryCommit(pin, opts)) !== pin) throw new PrepareError(`benchmark base ${pin} unavailable`);
+      if ((await tryCommit(pin, opts)) !== pin) throw new PrepareError(`pinned base ${pin} unavailable`);
       baseSha = pin;
     } else if (req.atSha !== undefined && req.atSha !== baseSha) {
       if (!/^[0-9a-f]{40,64}$/.test(req.atSha) || (await tryCommit(req.atSha, opts)) !== req.atSha) {
@@ -250,8 +250,8 @@ export function prepareJobWorktree(req: PrepareRequest): Promise<PreparedWorktre
     await mkdir(dirname(worktreePath), { recursive: true });
     try {
       await addWorktree(worktreePath, branch, baseSha, opts);
-      if (req.benchmarkBaseSha && (await tryCommit('HEAD', { ...opts, cwd: worktreePath })) !== baseSha) {
-        throw new PrepareError(`benchmark checkout did not start at ${baseSha}`);
+      if (req.pinnedBaseSha && (await tryCommit('HEAD', { ...opts, cwd: worktreePath })) !== baseSha) {
+        throw new PrepareError(`the checkout did not start at the pinned base ${baseSha}`);
       }
     } catch (err) {
       // Git can create the branch and worktree and still exit non-zero. Keep what it made

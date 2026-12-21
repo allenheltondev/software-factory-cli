@@ -4,8 +4,8 @@ import { waitingId } from '../native/sessions.js';
 import { parse, stringify } from 'yaml';
 import { jobBranchName } from '../../../../src/git/worktree.js';
 import { eventJobId } from '../../../../src/poller/webhook.js';
-import { BENCHMARK_LABEL } from '../benchmarks/config.js';
-import { createTeamRunDispatch } from '../benchmarks/team-runs.js';
+import { TEAM_RUN_LABEL } from '../team-runs/config.js';
+import { createTeamRunDispatch } from '../team-runs/team-runs.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBroker, hashToken } from '../broker/broker.js';
 import { createMemoryStore, type DispatchRules, type Tenant } from '../store/store.js';
@@ -478,21 +478,25 @@ describe('the launcher', () => {
     await store.markConfigReady(55, version as number);
     await store.activateConfig(55, version as number);
     for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY', 'KIRO_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
-    // The benchmark marker never starts a job by itself, before or after benchmarks are on.
-    expect(await createLauncher(deps)(request({ label: { name: 'Updraft:Benchmark' } }))).toMatchObject({ disposition: 'not_dispatched' });
-    await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
-    expect(await createLauncher(deps)(request({ label: { name: BENCHMARK_LABEL } }))).toMatchObject({ disposition: 'not_dispatched' });
+    // The team run label never starts a job by itself.
+    expect(await createLauncher(deps)(request({ label: { name: 'Updraft:Team-Run' } }))).toMatchObject({ disposition: 'not_dispatched' });
+    expect(await createLauncher(deps)(request({ label: { name: TEAM_RUN_LABEL } }))).toMatchObject({ disposition: 'not_dispatched' });
     const resolved: string[] = [];
-    const dispatch = createTeamRunDispatch({ installationId: 55, repositoryId: 9, store, launch: createLauncher(deps),
+    const dispatch = createTeamRunDispatch({ installationId: 55, store, launch: createLauncher(deps),
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true, commitAvailable: async () => true,
       resolveCommit: async (_i, _r, _id, ref) => { resolved.push(ref); return 'a'.repeat(40); } });
-    const teamRun = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], tags: { benchmarkId: 'pilot', taskId: 'task-1' } };
+    const teamRun = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], runKey: 'pilot:task-1:1', tags: { benchmarkId: 'pilot', taskId: 'task-1', cohort: 'nightly' } };
 
     // Every team is checked before any starts: a pool that is not there, or has no enabled agent, starts nothing.
     expect(await dispatch({ ...teamRun, teams: ['alpha', 'gamma'] })).toEqual({ status: 400, disposition: 'invalid_team', team: 'gamma' });
     expect(await dispatch({ ...teamRun, teams: ['idle'] })).toEqual({ status: 400, disposition: 'invalid_team', team: 'idle' });
     expect(await dispatch({ ...teamRun, teams: ['alpha', 'alpha'] })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });
-    expect(await dispatch({ ...teamRun, tags: { ...teamRun.tags, extra: 'x' } })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });
+    // Tags are the caller's, except `team`, which is the job's own; a run needs its key.
+    expect(await dispatch({ ...teamRun, tags: { ...teamRun.tags, team: 'x' } })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });
+    expect(await dispatch({ ...teamRun, runKey: undefined })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });
+    // A repository or workflow that is not published starts nothing either.
+    expect(await dispatch({ ...teamRun, repository: 'acme/other' })).toEqual({ status: 404, disposition: 'workflow_not_found' });
+    expect(await dispatch({ ...teamRun, workflow: 'missing' })).toEqual({ status: 404, disposition: 'workflow_not_found' });
     expect(runs).toHaveLength(0);
 
     const first = await dispatch(teamRun);
@@ -502,13 +506,13 @@ describe('the launcher', () => {
     const jobIds = (first as { runs: { jobId: string }[] }).runs.map((r) => r.jobId);
     // Sent again as it was: each team's job is already there.
     expect(await dispatch(teamRun)).toMatchObject({ runs: [{ team: 'alpha', disposition: 'duplicate', jobId: jobIds[0] }, { team: 'beta', disposition: 'duplicate', jobId: jobIds[1] }] });
-    // Another trial is another job per team.
-    const second = await dispatch({ ...teamRun, teams: ['alpha'], tags: { ...teamRun.tags, trial: 2 } });
+    // Another run key is another job per team.
+    const second = await dispatch({ ...teamRun, teams: ['alpha'], runKey: 'pilot:task-1:2', tags: { ...teamRun.tags, trial: 2 } });
     expect(second).toMatchObject({ runs: [{ team: 'alpha', status: 202 }] });
     expect(runs).toHaveLength(3);
 
-    expect(await store.getJob(jobIds[0]!)).toMatchObject({ benchmark: { runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha' },
-      benchmarkBaseSha: 'a'.repeat(40), agentKeys: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'] });
+    expect(await store.getJob(jobIds[0]!)).toMatchObject({ teamRun: { runKey: 'pilot:task-1:1', team: 'alpha', tags: { benchmarkId: 'pilot', taskId: 'task-1', cohort: 'nightly' } },
+      pinnedBaseSha: 'a'.repeat(40), agentKeys: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'] });
     expect(await store.getJob(jobIds[1]!)).toMatchObject({ agentKeys: ['CODEX_API_KEY', 'KIRO_API_KEY'] });
 
     const broker = createBroker({
@@ -522,18 +526,18 @@ describe('the launcher', () => {
     const branches = new Set<string>();
     for (const run of runs) {
       const { jobId, jobToken } = JSON.parse(run.runHookPayload).broker;
-      const response = await broker({ action: 'start', jobId, token: jobToken, benchmarkProtocol: 2 });
-      if (!response.ok || !('descriptor' in response)) throw new Error('Expected a benchmark descriptor');
+      const response = await broker({ action: 'start', jobId, token: jobToken, teamRunProtocol: 1 });
+      if (!response.ok || !('descriptor' in response)) throw new Error('Expected a team run descriptor');
       const { descriptor } = response;
       stateKeys.add(descriptor.stateKey);
-      const team = descriptor.benchmark!.team!;
-      const config = parse(events[descriptor.benchmarkConfigKey!]!);
+      const team = descriptor.teamRun!.team;
+      const config = parse(events[descriptor.teamRunConfigKey!]!);
       const workflow = config.repositories['acme/web'].workflows[0];
       branches.add(jobBranchName({ id: eventJobId(9, workflow.id, 'same-github-label-event'), issueNumber: 12 }, 1));
       expect(workflow.pool).toBe(team);
       // Any published workflow: its pinned copy is triggered by the marker the run-event matches.
-      expect(workflow.trigger.label).toBe(BENCHMARK_LABEL);
-      expect(descriptor).not.toHaveProperty('benchmarkWorkflow');
+      expect(workflow.trigger.label).toBe(TEAM_RUN_LABEL);
+      expect(descriptor.pinnedBaseSha).toBe('a'.repeat(40));
       // The review loop runs as published; nothing reaches past the job.
       expect(config.repositories['acme/web']).toMatchObject({ review: { pool: 'reviewers' }, revise: true, maxRevisions: 2 });
       for (const off of ['autoMerge', 'ciFix']) expect(config.repositories['acme/web']).not.toHaveProperty(off);
@@ -541,7 +545,7 @@ describe('the launcher', () => {
     }
     expect(stateKeys.size).toBe(3);
     expect(branches.size).toBe(3);
-    // The benchmark repository is not reserved: its ordinary trigger starts an ordinary job.
+    // A repository team runs start in is not reserved: its ordinary trigger starts an ordinary job.
     expect(await createLauncher(deps)(request({ label: { name: 'updraft:build' } }, 'delivery-ordinary'))).toMatchObject({ status: 202, disposition: 'launched' });
   });
 
@@ -552,7 +556,7 @@ describe('the launcher', () => {
       pools: { alpha: { agents: ['fast'] }, beta: { agents: ['deep'] } },
       actions: { build: { prompt: 'prompts/build.md' } },
       repositories: { 'acme/web': { id: 9,
-        workflows: [{ id: 'build', action: 'build', pool, trigger: { event: 'issue.labeled', label: BENCHMARK_LABEL } }] } },
+        workflows: [{ id: 'build', action: 'build', pool, trigger: { event: 'issue.labeled', label: TEAM_RUN_LABEL } }] } },
     });
     const publish = async (config: object, sha: string) => {
       const version = await store.createConfigVersion(55, { sha256: sha, files: ['config.yaml'], publishedAt: '', publishedBy: 's',
@@ -561,11 +565,10 @@ describe('the launcher', () => {
       await store.activateConfig(55, version as number);
       return version as number;
     };
-    const request = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], tags: { benchmarkId: 'pilot', taskId: 'task-1' } };
+    const request = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], runKey: 'pilot:task-1:1', tags: { benchmarkId: 'pilot', taskId: 'task-1' } };
 
     beforeEach(async () => {
       for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
-      await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
     });
 
     it('starts a team throttled on the first request from the commit and config the first teams ran on', async () => {
@@ -575,8 +578,8 @@ describe('the launcher', () => {
       let head = 'a'.repeat(40);
       const real = createLauncher(deps);
       let throttleBeta = true;
-      const dispatch = createTeamRunDispatch({ installationId: 55, repositoryId: 9, store,
-        launch: async (req) => (throttleBeta && req.benchmark?.identity.team === 'beta' ? { status: 200, disposition: 'throttled', reason: 'microvm_minutes' } : real(req)),
+      const dispatch = createTeamRunDispatch({ installationId: 55, store,
+        launch: async (req) => (throttleBeta && req.teamRun?.identity.team === 'beta' ? { status: 200, disposition: 'throttled', reason: 'microvm_minutes' } : real(req)),
         readConfig: async (_i, version) => stringify(configs[version]), issueOpenWithMarker: async () => true, commitAvailable: async () => true,
         resolveCommit: async () => head });
 
@@ -590,13 +593,13 @@ describe('the launcher', () => {
       const retried = await dispatch(request);
       expect(retried).toMatchObject({ baseSha: 'a'.repeat(40), runs: [{ team: 'alpha', disposition: 'duplicate' }, { team: 'beta', status: 202 }] });
       const beta = await store.getJob((retried as { runs: { jobId: string }[] }).runs[1]!.jobId);
-      expect(beta).toMatchObject({ benchmarkBaseSha: 'a'.repeat(40), configVersion: v1 });
+      expect(beta).toMatchObject({ pinnedBaseSha: 'a'.repeat(40), configVersion: v1 });
       // Explicit inputs that differ from the pin are refused, and start nothing.
       expect(await dispatch({ ...request, baseSha: 'b'.repeat(40) })).toEqual({ status: 409, disposition: 'team_run_conflict' });
       expect(await dispatch({ ...request, configVersion: v2 })).toEqual({ status: 409, disposition: 'team_run_conflict' });
       expect(await dispatch({ ...request, issue: 13 })).toEqual({ status: 409, disposition: 'team_run_conflict' });
-      // Another trial is pinned afresh: the commit and version of now.
-      const next = await dispatch({ ...request, teams: ['alpha'], tags: { ...request.tags, trial: 2 } });
+      // Another run is pinned afresh: the commit and version of now.
+      const next = await dispatch({ ...request, teams: ['alpha'], runKey: 'pilot:task-1:2' });
       expect(next).toMatchObject({ baseSha: 'b'.repeat(40), runs: [{ team: 'alpha', status: 202 }] });
       expect(await store.getJob((next as { runs: { jobId: string }[] }).runs[0]!.jobId)).toMatchObject({ configVersion: v2 });
       expect(runs).toHaveLength(3);
@@ -615,13 +618,13 @@ describe('the launcher', () => {
         await gate;
         return { ok: false, limit: 'microvm_minutes' };
       });
-      const dispatch = createTeamRunDispatch({ installationId: 55, repositoryId: 9, store, launch: createLauncher(deps),
+      const dispatch = createTeamRunDispatch({ installationId: 55, store, launch: createLauncher(deps),
         readConfig: async () => stringify(config), issueOpenWithMarker: async () => true, commitAvailable: async () => true,
         resolveCommit: async () => 'a'.repeat(40) });
       const single = { ...request, teams: ['alpha'] };
       const first = dispatch(single);
       await reached;
-      expect(await dispatch(single)).toMatchObject({ runs: [{ team: 'alpha', status: 409, disposition: 'benchmark_dispatch_in_progress' }] });
+      expect(await dispatch(single)).toMatchObject({ runs: [{ team: 'alpha', status: 409, disposition: 'team_run_in_progress' }] });
       release();
       expect(await first).toMatchObject({ runs: [{ team: 'alpha', status: 429, disposition: 'throttled' }] });
       reserve.mockRestore();

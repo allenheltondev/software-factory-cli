@@ -28,7 +28,7 @@ export function navItems(pathname: string, search: string, tenant?: TenantSummar
       { id: 'insights', label: 'Insights', href: `${base}/insights`, active: pathname === `${base}/insights`, section: tenant.accountLogin },
       { id: 'config', label: 'Configuration', href: `${base}/config`, active: pathname === `${base}/config` || pathname.startsWith(`${base}/config/`), section: 'Installation settings' },
       { id: 'keys', label: 'Agent keys', href: `${base}/keys`, active: pathname === `${base}/keys`, section: 'Installation settings' },
-      { id: 'benchmark-keys', label: 'Benchmarks', href: `${base}/benchmark-keys`, active: pathname === `${base}/benchmark-keys`, section: 'Installation settings' },
+      { id: 'team-run-keys', label: 'Team runs', href: `${base}/team-run-keys`, active: pathname === `${base}/team-run-keys`, section: 'Installation settings' },
       { id: 'subscriptions', label: 'Subscriptions', href: `${base}/subscriptions`, active: pathname === `${base}/subscriptions` || pathname === `${base}/routines`, section: 'Installation settings' },
       { id: 'telemetry', label: 'Telemetry', href: `${base}/telemetry`, active: pathname === `${base}/telemetry`, section: 'Installation settings' },
     );

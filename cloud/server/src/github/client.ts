@@ -308,7 +308,7 @@ export function createGitHubApi(fetchImpl: typeof fetch = (...a) => fetch(...a))
       for (let page = 1; page <= MAX_PAGES; page++) {
         const batch = await json<Json[]>(await call(`${base}&page=${page}`, token), 'GET /repos/issues');
         for (const item of batch) {
-          // The issues listing includes pull requests; a benchmark case is an issue.
+          // The issues listing includes pull requests; a team run starts on an issue.
           if (item.pull_request || typeof item.number !== 'number') continue;
           if (issues.length === limit) return { issues, truncated: true };
           // A missing body is '', as the worker reads it (src/github/client.ts).

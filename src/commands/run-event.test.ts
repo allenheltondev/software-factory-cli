@@ -198,11 +198,11 @@ const JOB_ID = eventJobId(REPO_ID, 'wf', String(EVENT_ID));
 const BRANCH = `updraft/issue-${ISSUE}-${JOB_ID}`;
 
 describe('updraft run-event, end to end', { timeout: 120_000 }, () => {
-  it('publishes the benchmark branch directly from the pin even after main moves', async () => {
+  it('publishes the branch of a pinned job directly from the pin even after main moves', async () => {
     const w = world();
     const pin = remoteHead(w.f, 'main');
-    w.f.pushCommit('main', 'later.txt', 'not in the benchmark');
-    vi.stubEnv('UPDRAFT_BENCHMARK_BASE_SHA', pin);
+    w.f.pushCommit('main', 'later.txt', 'not in the pinned tree');
+    vi.stubEnv('UPDRAFT_BASE_SHA', pin);
     try {
       const { summary } = await vm(w, 'pinned').run({ deliveryId: 'pinned' });
       expect(summary).toMatchObject({ baseSha: pin, publication: 'published' });
@@ -497,13 +497,11 @@ describe("a review's own rubric (#244)", () => {
   const findings = (rubric: unknown) => ['Fine.', '', '```updraft-findings', JSON.stringify({ rubric }), '```'].join('\n');
   const scored = findings({ implementation: entry(4), tests: entry(2), security: entry(3), conventions: entry(0) });
 
-  it("is a benchmark review's own scores, and nothing for any other review", () => {
-    expect(ownRubric({ acceptance: { benchmark: true }, findings: scored })).toEqual({ rubric: { implementation: 4, tests: 2, security: 3, conventions: 0 } });
-    expect(ownRubric({ acceptance: { benchmark: false }, findings: scored })).toEqual({});
-    expect(ownRubric({ acceptance: null, findings: scored })).toEqual({});
-    // A benchmark review with acceptance off: asked for the rubric on its own.
-    expect(ownRubric({ rubric: true, acceptance: null, findings: scored })).toEqual({ rubric: { implementation: 4, tests: 2, security: 3, conventions: 0 } });
-    expect(ownRubric({ acceptance: { benchmark: true }, findings: findings({ implementation: entry(5) }) })).toEqual({});
+  it("is the own scores of a review that was asked for the rubric, and nothing for any other review", () => {
+    expect(ownRubric({ rubric: true, findings: scored })).toEqual({ rubric: { implementation: 4, tests: 2, security: 3, conventions: 0 } });
+    expect(ownRubric({ findings: scored })).toEqual({});
+    expect(ownRubric({ rubric: false, findings: scored })).toEqual({});
+    expect(ownRubric({ rubric: true, findings: findings({ implementation: entry(5) }) })).toEqual({});
     expect(ownRubric(undefined)).toEqual({});
   });
 });

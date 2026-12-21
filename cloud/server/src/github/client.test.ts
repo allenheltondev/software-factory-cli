@@ -45,8 +45,8 @@ describe('the GitHub client', () => {
       urls.push(String(url));
       return new Response(JSON.stringify(urls.length === 1 ? page(1, 100) : page(101, 3)), { status: 200 });
     });
-    const all = await api.openIssuesWithLabel!('ghs_x', 'acme/web', 'updraft:benchmark', 300);
-    expect(urls[0]).toBe('https://api.github.com/repos/acme/web/issues?state=open&labels=updraft%3Abenchmark&sort=created&direction=desc&per_page=100&page=1');
+    const all = await api.openIssuesWithLabel!('ghs_x', 'acme/web', 'updraft:team-run', 300);
+    expect(urls[0]).toBe('https://api.github.com/repos/acme/web/issues?state=open&labels=updraft%3Ateam-run&sort=created&direction=desc&per_page=100&page=1');
     expect(urls[1]).toContain('&page=2');
     expect(all.issues).toHaveLength(99 + 2);
     expect(all.issues[0]).toEqual({ number: 2, title: 'Issue 2', body: 'Body 2' });
@@ -55,7 +55,7 @@ describe('the GitHub client', () => {
     expect(all.truncated).toBe(false);
 
     urls.length = 0;
-    const capped = await api.openIssuesWithLabel!('ghs_x', 'acme/web', 'updraft:benchmark', 5);
+    const capped = await api.openIssuesWithLabel!('ghs_x', 'acme/web', 'updraft:team-run', 5);
     expect(capped.issues.map((issue) => issue.number)).toEqual([2, 3, 4, 5, 6]);
     expect(capped.truncated).toBe(true);
   });

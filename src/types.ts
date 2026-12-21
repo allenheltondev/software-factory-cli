@@ -452,7 +452,6 @@ export interface AcceptanceCriterion {
 
 /** The acceptance criteria a run was given, and the issue revision they came from. */
 export interface AcceptanceSnapshot {
-  benchmark?: boolean;
   /** sha256 (first 16 hex) of the issue title and body the criteria were read from. */
   fingerprint: string;
   source: AcceptanceSourceKind;
@@ -495,8 +494,8 @@ export interface ReviewResult {
    */
   acceptance?: AcceptanceSnapshot;
   /**
-   * The reviewer was asked to score the benchmark rubric (a benchmark job's review), whether or not
-   * acceptance is on. Older benchmark reviews say so as `acceptance.benchmark` instead.
+   * The reviewer was asked to score the review rubric (a team run job's review, UPDRAFT_REVIEW_RUBRIC),
+   * whether or not acceptance is on.
    */
   rubric?: true;
 }

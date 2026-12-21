@@ -110,6 +110,55 @@ describe('the job broker', () => {
     expect(JSON.stringify(policy)).not.toContain('tenants/55/config/2/');
   });
 
+  describe('a benchmark job whose microVM was launched before team runs', () => {
+    const SHA = 'a'.repeat(40);
+    const legacy = { runId: 'pilot', caseId: 'task-1', arm: 'alpha' };
+    const legacyJob = (over: Partial<Job> = {}): Job => ({
+      ...job, jobId: 'job_legacy001', deliveryId: 'bench-1', agentKeys: ['ANTHROPIC_API_KEY'],
+      teamRun: { runKey: 'pilot:task-1:1', team: 'alpha', tags: { benchmarkId: 'pilot', taskId: 'task-1' }, legacy },
+      pinnedBaseSha: SHA, ...over,
+    });
+
+    it("is started by that time's runner, and answered in that runner's words", async () => {
+      const old = legacyJob();
+      await store.putJob(old);
+      // What the previous image's start() sends: no teamRunProtocol.
+      const r = await handle({ action: 'start', jobId: old.jobId, token, benchmarkProtocol: 2 });
+      if (!r.ok || !('descriptor' in r)) throw new Error('not started');
+      expect(r.descriptor).toMatchObject({
+        stateKey: 'tenants/55/state/benchmark/bench-1/state.db',
+        benchmarkConfigKey: 'tenants/55/events/bench-1/benchmark-config.yaml',
+        benchmark: legacy,
+        benchmarkBaseSha: SHA,
+      });
+      for (const name of ['teamRun', 'teamRunConfigKey', 'pinnedBaseSha']) expect(r.descriptor).not.toHaveProperty(name);
+      // Its session can read the config copy it was given.
+      expect(assumeRole.mock.calls.at(-1)![0].policy).toContain('tenants/55/events/bench-1/benchmark-config.yaml');
+    });
+
+    it('is still started by the current runner, in its own words', async () => {
+      const old = legacyJob();
+      await store.putJob(old);
+      const r = await handle({ action: 'start', jobId: old.jobId, token, teamRunProtocol: 1 });
+      if (!r.ok || !('descriptor' in r)) throw new Error('not started');
+      expect(r.descriptor).toMatchObject({ teamRunConfigKey: 'tenants/55/events/bench-1/benchmark-config.yaml', pinnedBaseSha: SHA });
+      expect(r.descriptor).not.toHaveProperty('benchmark');
+    });
+
+    it('refuses a runner too old to start from a pinned commit, and any old runner for a team run', async () => {
+      const old = legacyJob();
+      await store.putJob(old);
+      expect(await handle({ action: 'start', jobId: old.jobId, token, benchmarkProtocol: 1 })).toEqual({ ok: false, error: 'refused' });
+      expect(await handle({ action: 'start', jobId: old.jobId, token })).toEqual({ ok: false, error: 'refused' });
+      const { pinnedBaseSha: _, ...unpinned } = legacyJob({ jobId: 'job_legacy002', deliveryId: 'bench-2' });
+      await store.putJob(unpinned);
+      expect(await handle({ action: 'start', jobId: unpinned.jobId, token, benchmarkProtocol: 1 })).toMatchObject({ ok: true });
+      const current = legacyJob({ jobId: 'job_team00001', deliveryId: 'team-1', teamRun: { runKey: 'r1', team: 'alpha', tags: {} } });
+      await store.putJob(current);
+      expect(await handle({ action: 'start', jobId: current.jobId, token, benchmarkProtocol: 2 })).toEqual({ ok: false, error: 'refused' });
+    });
+  });
+
   describe("the agent keys: the job's own, in the descriptor and the session policy alike", () => {
     const arn = (name: string) => `arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/tenants/55/agent-keys/${name}`;
     const startedWith = async (agentKeys: string[] | undefined, over: Partial<Job> = {}) => {
@@ -817,7 +866,7 @@ describe('jobAgentKeys', () => {
     expect(jobAgentKeys({})).toBeNull();
     expect(jobAgentKeys({ native: { workerId: 'w' }, agentKeys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] })).toEqual(['CODEX_API_KEY']);
     expect(jobAgentKeys({ native: { workerId: 'w' } })).toEqual([]);
-    expect(jobAgentKeys({ benchmark: {} as NonNullable<Job['benchmark']> })).toEqual([]);
+    expect(jobAgentKeys({ teamRun: {} as NonNullable<Job['teamRun']> })).toEqual([]);
   });
 });
 
@@ -827,5 +876,15 @@ describe('jobSessionPolicy', () => {
     const list = policy.Statement.find((s) => s.Action === 's3:ListBucket') as { Condition: { StringLike: { 's3:prefix': string[] } } };
     expect(list.Condition.StringLike['s3:prefix']).toEqual(['tenants/7/config/12/*', 'tenants/7/state/*']);
     expect(jobPaths({ installationId: 7, configVersion: 12, deliveryId: 'abc' }).configPrefix).toBe('tenants/7/config/12/');
+    // A job queued as a benchmark job before team runs still finds its private state and config.
+    const legacy = { runId: 'pilot', caseId: 'task-1', arm: 'alpha' };
+    expect(jobPaths({ installationId: 7, configVersion: 12, deliveryId: 'bench-1', teamRun: { runKey: 'pilot:task-1:1', team: 'alpha', tags: {}, legacy } })).toMatchObject({
+      stateKey: 'tenants/7/state/benchmark/bench-1/state.db',
+      teamRunConfigKey: 'tenants/7/events/bench-1/benchmark-config.yaml',
+    });
+    expect(jobPaths({ installationId: 7, configVersion: 12, deliveryId: 'team-1', teamRun: { runKey: 'r1', team: 'alpha', tags: {} } })).toMatchObject({
+      stateKey: 'tenants/7/state/team-runs/team-1/state.db',
+      teamRunConfigKey: 'tenants/7/events/team-1/team-run-config.yaml',
+    });
   });
 });

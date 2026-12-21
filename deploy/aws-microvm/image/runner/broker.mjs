@@ -91,7 +91,7 @@ export function createBrokerClient(broker, options = {}) {
 
   return {
     /** The descriptor and the first credentials. */
-    start: () => call('start', { benchmarkProtocol: 2 }),
+    start: () => call('start', { teamRunProtocol: 1 }),
     credentials: () => call('credentials'),
     /** The token file document (Updraft's github.app.tokenFile format). */
     githubToken: async () => (await call('github-token')).tokenFile,
@@ -141,8 +141,8 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
   for (const name of ['bucket', 'eventKey', 'configPrefix', 'resultKeyPrefix', 'stateKey']) {
     if (typeof d?.[name] !== 'string' || d[name] === '') throw new Error(`the job broker's descriptor has no ${name}`);
   }
-  if (d.benchmarkBaseSha !== undefined && (!d.benchmark || typeof d.benchmarkBaseSha !== 'string' ||
-      !/^[a-f0-9]{40}$/.test(d.benchmarkBaseSha))) throw new Error('invalid benchmark base descriptor');
+  if (d.pinnedBaseSha !== undefined && (!d.teamRun || typeof d.pinnedBaseSha !== 'string' ||
+      !/^[a-f0-9]{40}$/.test(d.pinnedBaseSha))) throw new Error('invalid pinned base descriptor');
   const filled = {
     ...payload,
     bucket: d.bucket,
@@ -150,9 +150,9 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
     configPrefix: d.configPrefix,
     resultKeyPrefix: d.resultKeyPrefix,
     stateKey: d.stateKey,
-    ...(typeof d.benchmarkConfigKey === 'string' ? { benchmarkConfigKey: d.benchmarkConfigKey } : {}),
-    ...(d.benchmarkBaseSha !== undefined ? { benchmarkBaseSha: d.benchmarkBaseSha } : {}),
-    ...(d.benchmark && typeof d.benchmark === 'object' ? { benchmark: d.benchmark } : {}),
+    ...(typeof d.teamRunConfigKey === 'string' ? { teamRunConfigKey: d.teamRunConfigKey } : {}),
+    ...(d.pinnedBaseSha !== undefined ? { pinnedBaseSha: d.pinnedBaseSha } : {}),
+    ...(d.teamRun && typeof d.teamRun === 'object' ? { teamRun: d.teamRun } : {}),
     agentKeySecrets: d.agentKeySecrets ?? {},
     // The tenant's agent telemetry (telemetry.mjs), when it is on: where to, and the key's secret.
     ...(d.telemetry && typeof d.telemetry === 'object' ? { telemetry: d.telemetry } : {}),

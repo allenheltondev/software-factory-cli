@@ -371,7 +371,7 @@ export function createRecovery(deps: {
     const outcome = job.status === 'finished' ? job.outcome : summary?.status === 'finished' ? summary.outcome : undefined;
     if (outcome !== 'microvm_gone') return forget(w, at);
     // A human stop always wins; a retry already asked for is the workflow's to follow.
-    if (job.stop || summary?.stop || summary?.retriedAs || job.benchmark) return forget(w, at);
+    if (job.stop || summary?.stop || summary?.retriedAs || job.teamRun) return forget(w, at);
     if (job.eventName !== 'issues' || job.issue === undefined || w.issue === undefined || job.issue !== w.issue) {
       return final('job_lost', 'A review-loop job stopped without reporting how it ended: its worker is gone. Updraft does not run review-loop jobs again by itself; the loop\'s own records decide what is left to do.', 'Push to the pull request or review it again on GitHub to continue the loop.');
     }

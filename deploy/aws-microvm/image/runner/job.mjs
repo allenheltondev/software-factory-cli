@@ -238,7 +238,7 @@ export async function runJob(request, deps) {
   const result = {
     deliveryId: payload.deliveryId,
     eventName: payload.eventName,
-    ...(payload.benchmark ? { benchmark: payload.benchmark } : {}),
+    ...(payload.teamRun ? { teamRun: payload.teamRun } : {}),
     microvmId,
     // succeeded | failed | timed_out | terminated | runner_error, or state_not_saved: the job
     // ran and what it changed in the shared state could not be saved (jobOutcome says how
@@ -678,8 +678,9 @@ async function prepare(payload, deps) {
     if (relative === CONFIG_FILE) sawConfig = true;
   }
   if (!sawConfig) throw new Error(`no ${CONFIG_FILE} at s3://${payload.bucket}/${payload.configPrefix}${CONFIG_FILE}`);
-  if (payload.benchmarkConfigKey) {
-    await fs.writeFile(path.join(stateDir, CONFIG_FILE), await deps.s3Get(payload.bucket, payload.benchmarkConfigKey), { mode: 0o600 });
+  // A team run's job reads its own copy of the config, with its team writing the code.
+  if (payload.teamRunConfigKey) {
+    await fs.writeFile(path.join(stateDir, CONFIG_FILE), await deps.s3Get(payload.bucket, payload.teamRunConfigKey), { mode: 0o600 });
   }
 
   if (payload.version === 2) {
@@ -829,12 +830,12 @@ export function finishDetail(result) {
   if (Number.isSafeInteger(result.summary?.prNumber)) detail.prNumber = result.summary.prNumber;
   const prHeadSha = prHeadOf(result.summary);
   if (prHeadSha) detail.prHeadSha = prHeadSha;
-  if (result.benchmark) {
-    // The arm's agent (or a team run's team) is fixed, but the issue's assessed difficulty is kept: results by tier.
+  if (result.teamRun) {
+    // A team run's team is fixed, but the issue's assessed difficulty is kept: results by tier.
     const r = result.summary?.routing;
     detail.routing = {
       source: 'fixed',
-      pool: result.benchmark.team ?? 'benchmark',
+      pool: result.teamRun.team,
       ...(r?.assessedTier ? { assessedTier: r.assessedTier, assessedBy: r.assessedBy } : {}),
       ...(r?.assessedTier && r.risk ? { risk: r.risk } : {}),
     };
@@ -966,11 +967,11 @@ function finalReviewOf(summary) {
 export function qualityOf(result) {
   const quality = {};
   const review = finalReviewOf(result.summary);
-  if (result.benchmark && /^[a-f0-9]{40}$/.test(result.summary?.baseSha)) quality.startingSha = result.summary.baseSha;
+  if (result.teamRun && /^[a-f0-9]{40}$/.test(result.summary?.baseSha)) quality.startingSha = result.summary.baseSha;
   // The issue as the agent was given it (title and body), so runs of one task can be told apart when it was edited.
-  if (result.benchmark && /^[a-f0-9]{16}$/.test(result.summary?.issueFingerprint)) quality.issueFingerprint = result.summary.issueFingerprint;
-  // A benchmark job's review scores its code on the rubric (src/agents/acceptance.ts).
-  if (result.benchmark && review?.rubric) quality.rubric = review.rubric;
+  if (result.teamRun && /^[a-f0-9]{16}$/.test(result.summary?.issueFingerprint)) quality.issueFingerprint = result.summary.issueFingerprint;
+  // A team run job's review scores its code on the rubric (src/agents/review-prompt.ts).
+  if (result.teamRun && review?.rubric) quality.rubric = review.rubric;
   if (review?.acceptance && typeof review.acceptance === 'object') quality.acceptance = review.acceptance;
   if (review?.findings && typeof review.findings === 'object') quality.findings = review.findings;
   const verify = (result.telemetry?.runs ?? []).map((run) => run?.verify).filter((v) => v && typeof v === 'object').pop();
@@ -1174,7 +1175,8 @@ function jobEnvironment(payload, stateDir, agentEnv, deps) {
     LANG: baseEnv.LANG ?? 'C.UTF-8',
     // Updraft reads its config from $UPDRAFT_HOME/config.yaml and keeps its state there.
     UPDRAFT_HOME: stateDir,
-    ...(payload.benchmarkBaseSha ? { UPDRAFT_BENCHMARK_BASE_SHA: payload.benchmarkBaseSha } : {}),
+    ...(payload.pinnedBaseSha ? { UPDRAFT_BASE_SHA: payload.pinnedBaseSha } : {}),
+    ...(payload.teamRun ? { UPDRAFT_REVIEW_RUBRIC: '1' } : {}),
     ...agentEnv,
   };
   if (baseEnv.TZ) env.TZ = baseEnv.TZ;

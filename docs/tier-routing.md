@@ -93,13 +93,13 @@ a recorded decision, and the worker's `job queued` log line carries `tier`, `ris
 Every issue job records the issue's difficulty at enqueue as `envelope.difficulty`
 (`{ tier, by, risk?, confidence? }`), whether or not tier routing chose its pool. With tier routing
 on it is the tier the router chose (`by`: `label`, `heuristic` or `triage`). With it off, and on a
-benchmark job whose pool is fixed by its team, it is what the same rules would give: a tier override
+team run's job, whose pool is fixed by its team, it is what the same rules would give: a tier override
 label (the default names unless `tiers.overrideLabels` renames them), else the local classifier.
 Triage never runs only to assess. It is an assessment, not a routing choice: it never changes the
 pool.
 
 `updraft status` prints `difficulty: <tier> (<by>)` for a job with no routing decision. The
-`Job Finished` event carries it as `routing.assessedTier` and `routing.assessedBy`, a benchmark
+`Job Finished` event carries it as `routing.assessedTier` and `routing.assessedBy`, a team run
 job's too (its `routing.source` stays `fixed`), so results can be broken down by difficulty
 (Nimbus `bench report` does). The console shows `Difficulty <tier>` for a job its tier did not
 route.

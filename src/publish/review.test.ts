@@ -1971,7 +1971,7 @@ describe('acceptance criteria', () => {
     expect(finalReviewCounts(s.db, REPO_ID, PR, null)).toBeNull();
   });
 
-  it("reads a benchmark review's rubric with acceptance off, and counts no criteria", async () => {
+  it("reads a team run review's rubric with acceptance off, and counts no criteria", async () => {
     const s = setup({ repo: { review: { acceptance: 'off' } } });
     const [job] = s.schedule();
     const e = { evidence: 'file: src/a.ts:1' };

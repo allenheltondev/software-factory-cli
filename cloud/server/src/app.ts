@@ -9,7 +9,7 @@ import { safeMessage } from './tenants/redact.js';
 import { FlowError, type GitHubFlows } from './flows/github.js';
 import type { TenantLimits } from './store/store.js';
 import type { RoutineService } from './routines/service.js';
-import type { BenchmarkKeyService } from './benchmarks/key-service.js';
+import type { TeamRunKeyService } from './team-runs/key-service.js';
 import type { AgentKeyService } from './tenants/agent-key-service.js';
 import type { StatusService } from './tenants/status-service.js';
 import type { StatsService } from './tenants/stats-service.js';
@@ -50,11 +50,10 @@ import type { McpKeyService } from './mcp/key-service.js';
  *   PUT    /api/v1/installations/:id/agent-keys/:name    { value }: checked with the provider, then saved as a new value that replaces the old (409 when the key changed meanwhile)
  *   DELETE /api/v1/installations/:id/agent-keys/:name    removes it (?updatedAt=<last rotated seen>: kept, 409, if rotated since)
  *
- * A tenant's benchmarks (benchmarks/key-service.ts, #241), members only. Only a key's hash is stored:
- *   GET    /api/v1/installations/:id/benchmark-keys          the benchmark repository; each key's name, scopes, prefix, created, last used; never a key
- *   PUT    /api/v1/installations/:id/benchmark-repository    { repositoryId | null }: turns benchmarks on with it, or off
- *   POST   /api/v1/installations/:id/benchmark-keys          { name, scopes }: the new key's `plaintext`, this once
- *   DELETE /api/v1/installations/:id/benchmark-keys/:keyId   revokes it at once
+ * A tenant's team run API keys (team-runs/key-service.ts, #241), members only. Only a key's hash is stored:
+ *   GET    /api/v1/installations/:id/team-run-keys          each key's name, scopes, prefix, created, last used; never a key
+ *   POST   /api/v1/installations/:id/team-run-keys          { name, scopes }: the new key's `plaintext`, this once
+ *   DELETE /api/v1/installations/:id/team-run-keys/:keyId   revokes it at once
  *
  * A tenant's status and diagnostics (tenants/status-service.ts), members only:
  *   GET    /api/v1/installations/:id/overview                   installation status, repositories, config, keys, activity
@@ -116,7 +115,7 @@ export interface AppOptions {
   config?: ConfigService;
   agentKeys?: AgentKeyService;
   routines?: RoutineService;
-  benchmarkKeys?: BenchmarkKeyService;
+  teamRunKeys?: TeamRunKeyService;
   nativeClaude?: NativeSettingsService;
   /** Codex on a ChatGPT plan (#125): the same API under codex-subscription. */
   nativeCodex?: NativeSettingsService;
@@ -143,7 +142,7 @@ const JOB_ID = /^[A-Za-z0-9_-]{8,64}$/;
 /** Who did it, for the admin's actions: their email, else their sub. */
 const adminName = (caller: Caller) => `admin:${caller.email ?? caller.sub}`;
 
-export function createApp({ resolveCaller, github, admin, config, agentKeys, routines, benchmarkKeys, nativeClaude, nativeCodex, status, workflows, stats, telemetry, readiness, registries, mcp, mcpKeys, logError = (err) => console.error(safeMessage(err)) }: AppOptions) {
+export function createApp({ resolveCaller, github, admin, config, agentKeys, routines, teamRunKeys, nativeClaude, nativeCodex, status, workflows, stats, telemetry, readiness, registries, mcp, mcpKeys, logError = (err) => console.error(safeMessage(err)) }: AppOptions) {
   const app = new Hono<Env>().basePath('/api');
 
   app.get('/health', (c) => c.json({ ok: true }));
@@ -420,33 +419,28 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
     });
   }
 
-  if (benchmarkKeys) {
+  if (teamRunKeys) {
     const positive = (raw: string) => {
       const n = Number(raw);
       return Number.isSafeInteger(n) && n > 0 ? n : null;
     };
-    app.get('/v1/installations/:id/benchmark-keys', async (c) => {
+    app.get('/v1/installations/:id/team-run-keys', async (c) => {
       const id = positive(c.req.param('id'));
-      return id ? c.json(await benchmarkKeys.list(c.get('caller'), id)) : c.json({ error: 'not_found' }, 404);
+      return id ? c.json(await teamRunKeys.list(c.get('caller'), id)) : c.json({ error: 'not_found' }, 404);
     });
-    app.post('/v1/installations/:id/benchmark-keys', async (c) => {
+    app.post('/v1/installations/:id/team-run-keys', async (c) => {
       const id = positive(c.req.param('id'));
       if (!id) return c.json({ error: 'not_found' }, 404);
       if (Number(c.req.header('content-length') ?? 0) > 4096) return c.json({ error: 'too_large' }, 413);
       const input = await c.req.json().catch(() => null);
-      const created = await benchmarkKeys.create(c.get('caller'), id, input);
+      const created = await teamRunKeys.create(c.get('caller'), id, input);
       // The plaintext is in this answer only: nothing on the way may keep it.
       c.header('Cache-Control', 'no-store');
       return c.json(created, 201);
     });
-    app.put('/v1/installations/:id/benchmark-repository', async (c) => {
+    app.delete('/v1/installations/:id/team-run-keys/:keyId', async (c) => {
       const id = positive(c.req.param('id'));
-      if (!id) return c.json({ error: 'not_found' }, 404);
-      return c.json(await benchmarkKeys.setRepository(c.get('caller'), id, await c.req.json().catch(() => null)));
-    });
-    app.delete('/v1/installations/:id/benchmark-keys/:keyId', async (c) => {
-      const id = positive(c.req.param('id'));
-      return id ? c.json(await benchmarkKeys.revoke(c.get('caller'), id, c.req.param('keyId'))) : c.json({ error: 'not_found' }, 404);
+      return id ? c.json(await teamRunKeys.revoke(c.get('caller'), id, c.req.param('keyId'))) : c.json({ error: 'not_found' }, 404);
     });
   }
 

@@ -2,8 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { jobPaths } from '../broker/broker.js';
 import type { Store } from '../store/store.js';
 import { errorClassOf, newJobId, type Launcher } from './launch.js';
-import { isBenchmarkLabel } from '../benchmarks/config.js';
-import { BENCHMARK_RETRY_MESSAGE, notRetryableMessage, retryable } from './status.js';
+import { isTeamRunLabel } from '../team-runs/config.js';
+import { TEAM_RUN_RETRY_MESSAGE, notRetryableMessage, retryable } from './status.js';
 import { resumeJobPause, stopSubjects } from './stop.js';
 
 /**
@@ -121,7 +121,7 @@ export function createRetryHandler({ store, launch, readEvent, appBot, now = Dat
       try { await resumeJobPause(store, { ...job, stop: job.stop }, stopSubjects(job, summary.detail?.prNumber), by ?? 'authorized console retry', now()); }
       catch (error) { log({ installationId, jobId, warning: 'retry started; workflow pause could not be cleared, use Resume automation', name: (error as Error)?.name }); }
     };
-    if (job.benchmark || isBenchmarkLabel(job.label)) return no(409, 'not_retryable', BENCHMARK_RETRY_MESSAGE);
+    if (job.teamRun || isTeamRunLabel(job.label)) return no(409, 'not_retryable', TEAM_RUN_RETRY_MESSAGE);
 
     let body: string | null;
     try {

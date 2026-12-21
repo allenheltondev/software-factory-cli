@@ -325,6 +325,17 @@ describe('dynamo store: native queue admission', () => {
     return { table, store, workers, control, stop, input, enqueue, terminate, clock };
   }
 
+  it('reads a job stored as a benchmark job before team runs as the pinned team run it was', async () => {
+    const s = await cancellationFixture();
+    const job = await s.enqueue('job_legacy0001', 9);
+    const legacy = { benchmark: { runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha', trial: 2 }, benchmarkBaseSha: 'a'.repeat(40) };
+    s.table.items.set(`JOB#${job.jobId}|META`, { ...s.table.items.get(`JOB#${job.jobId}|META`)!, ...legacy });
+    for (const [k, item] of s.table.items) if (item.pk === 'TENANT#55' && item.jobId === job.jobId) s.table.items.set(k, { ...item, ...legacy });
+    const expected = { pinnedBaseSha: 'a'.repeat(40), teamRun: { runKey: 'pilot:task-1:2', team: 'alpha', tags: { benchmarkId: 'pilot', taskId: 'task-1', trial: 2 }, legacy: legacy.benchmark } };
+    expect(await s.store.getJob(job.jobId)).toMatchObject(expected);
+    expect(await s.store.getJobSummary(55, job.jobId)).toMatchObject(expected);
+  });
+
   it('rotates only a never-started queued job into the exact replacement session', async () => {
     const s = await cancellationFixture();
     const job = await s.enqueue('job_upgrade01', 9);

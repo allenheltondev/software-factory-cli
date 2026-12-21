@@ -71,8 +71,8 @@ export interface JobRouting {
   confidence?: number;
   hops?: number;
   /**
-   * The issue's difficulty tier at enqueue, recorded whatever chose the pool (a benchmark's fixed
-   * agent included), and what decided it: so results can be compared by difficulty.
+   * The issue's difficulty tier at enqueue, recorded whatever chose the pool (a team run's fixed
+   * team included), and what decided it: so results can be compared by difficulty.
    */
   assessedTier?: string;
   assessedBy?: 'label' | 'heuristic' | 'triage';
@@ -162,7 +162,7 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
  */
 export interface JobQuality {
   startingSha?: string;
-  /** A benchmark job's issue as its agent was given it: the title and body's fingerprint (src/agents/acceptance.ts). */
+  /** A team run job's issue as its agent was given it: the title and body's fingerprint (src/agents/acceptance.ts). */
   issueFingerprint?: string;
   rubric?: { implementation: number; tests: number; security: number; conventions: number };
   /** The final review's mandatory criteria by status, and its optional ones (not-applicable in none). */

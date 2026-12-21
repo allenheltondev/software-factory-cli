@@ -151,8 +151,8 @@ function Retry({ job, api, installationId }: { job: JobView; api: JobApi; instal
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  if (job.status === 'finished' && (job.benchmark || job.label?.toLowerCase() === 'updraft:benchmark')) {
-    return <p className="mt-4 text-sm">To rerun this benchmark, submit a fresh arm through the benchmark harness.</p>;
+  if (job.status === 'finished' && (job.teamRun || job.label?.toLowerCase() === 'updraft:team-run')) {
+    return <p className="mt-4 text-sm">A team run's job is not retried here: start the run again under a new run key.</p>;
   }
   if (job.retriedAs) {
     return (

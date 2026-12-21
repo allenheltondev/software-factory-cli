@@ -711,11 +711,9 @@ export class LiveExecutor implements Executor {
     // it: for the reviewer to assess, and for the coding agent to implement and report on.
     const policy = acceptancePolicy(found.repo);
     const acceptance: AcceptanceSnapshot | null = policy ? extractCriteria(issue, policy) : null;
-    // A benchmark job (a team run, pinned to a base commit) has its review score the code on the
-    // rubric, and holds every criterion to its letter (src/agents/acceptance.ts).
-    // Its rubric is asked for even when acceptance is off for the repository.
-    const scoresRubric = (this.opts.env ?? process.env).UPDRAFT_BENCHMARK_BASE_SHA !== undefined;
-    if (acceptance && scoresRubric) acceptance.benchmark = true;
+    // A team run's job (UPDRAFT_REVIEW_RUBRIC, set by its runner) has its review score the code on
+    // the rubric, even when acceptance is off for the repository.
+    const scoresRubric = (this.opts.env ?? process.env).UPDRAFT_REVIEW_RUBRIC === '1';
     // A reviewer's prompt names the base commit, which is only known once the clone was fetched (step 3).
     const reviewPrompt = (r: ReviewRunState, target: { baseBranch: string | null; baseSha: string | null }, baseCheck: BaseCheckPrompt | null = null) =>
       renderReviewPrompt(actionPrompt, issue, r.request, { headSha: r.request.headSha, baseBranch: target.baseBranch, baseSha: target.baseSha }, acceptance, baseCheck, { rubric: scoresRubric });
@@ -812,7 +810,8 @@ export class LiveExecutor implements Executor {
     const branch = jobBranchName(job, run.attempt);
     const worktreePath = jobWorktreePath(ctx.paths, job, run.attempt);
     let prepared: PreparedWorktree;
-    const benchmarkBaseSha = (this.opts.env ?? process.env).UPDRAFT_BENCHMARK_BASE_SHA;
+    // A team run's job starts from the commit its run was pinned to (UPDRAFT_BASE_SHA), not the branch's head.
+    const pinnedBaseSha = (this.opts.env ?? process.env).UPDRAFT_BASE_SHA;
     let checkout: string | null = null;
     let networkGit: Awaited<ReturnType<NonNullable<LiveExecutorOptions['networkGit']>>> = null;
     if (this.opts.networkGit) {
@@ -831,8 +830,8 @@ export class LiveExecutor implements Executor {
         // a person pushed to it; its own branch and worktree are new, like any attempt's.
         // A reviewer run gets exactly the commit it was queued for, on a branch nobody keeps.
         baseBranch: review ? review.request.pullRequest.branch : revision ? revision.pullRequest.branch : found.repo.baseBranch,
-        ...(review ? { atSha: review.request.headSha } : !revision && benchmarkBaseSha !== undefined
-          ? { benchmarkBaseSha } : {}),
+        ...(review ? { atSha: review.request.headSha } : !revision && pinnedBaseSha !== undefined
+          ? { pinnedBaseSha } : {}),
         branch,
         worktreePath,
         git: this.opts.git,

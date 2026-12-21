@@ -177,26 +177,22 @@ export interface RoutineRule {
 }
 export interface RoutinesView { rules: RoutineRule[]; }
 
-/** A benchmark API key (#241), as listed: never the key itself, which is shown once, when it is created. */
-export type BenchmarkScope = 'benchmark:read' | 'benchmark:dispatch';
-export interface BenchmarkKey {
+/** A team run API key (#241), as listed: never the key itself, which is shown once, when it is created. */
+export type TeamRunScope = 'team-runs:read' | 'team-runs:start';
+export interface TeamRunKey {
   keyId: string;
   name: string;
-  scopes: BenchmarkScope[];
-  /** `updraft_bk_<installation>_<keyId>`: not secret. */
+  scopes: TeamRunScope[];
+  /** `updraft_tr_<installation>_<keyId>`: not secret. */
   prefix: string;
   createdAt: string;
   createdBy: string;
   lastUsedAt?: string;
 }
-export interface BenchmarkKeysView {
-  keys: BenchmarkKey[];
-  /** Benchmarks are on: the installation has a benchmark repository, and its keys are accepted. */
-  enabled: boolean;
-  /** The repository team runs start in; absent while benchmarks are off. */
-  benchmark?: { repositoryId: number; repository: string; enabledAt: string; enabledBy: string };
+export interface TeamRunKeysView {
+  keys: TeamRunKey[];
   max: number;
-  scopes: BenchmarkScope[];
+  scopes: TeamRunScope[];
 }
 
 /** A personal AI assistant key (MCP), as listed: never the key itself, which is shown once, when it is created. */
@@ -538,7 +534,8 @@ export interface JobView {
   logs: string[];
   /** The job ended without finishing its work, and the console can run it again. */
   retryable?: boolean;
-  benchmark?: { runId: string; caseId: string; arm: string; trial?: number };
+  /** A team run's job: its run, the team that wrote its code and its caller's tags. */
+  teamRun?: { runKey: string; team: string; tags: Record<string, string | number> };
   /** The job a retry started for this one. */
   retriedAs?: string;
   /** What the runner reported at the finish (as the broker checked it). */
@@ -1086,18 +1083,16 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
       request<RoutinesView>(`/installations/${installationId}/routines`, { method: 'PUT', body: JSON.stringify(input) }),
     removeRoutine: (installationId: number, ruleId: string) =>
       request<RoutinesView>(`/installations/${installationId}/routines/${encodeURIComponent(ruleId)}`, { method: 'DELETE' }),
-    benchmarkKeys: (installationId: number) => request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys`),
+    teamRunKeys: (installationId: number) => request<TeamRunKeysView>(`/installations/${installationId}/team-run-keys`),
     /** The answer's `plaintext` is the only time the key is ever shown. */
-    setBenchmarkRepository: (installationId: number, repositoryId: number | null) =>
-      request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-repository`, { method: 'PUT', body: JSON.stringify({ repositoryId }) }),
-    createBenchmarkKey: (installationId: number, input: { name: string; scopes: BenchmarkScope[] }) =>
-      request<BenchmarkKeysView & { key: BenchmarkKey; plaintext: string }>(`/installations/${installationId}/benchmark-keys`, { method: 'POST', body: JSON.stringify(input) }),
+    createTeamRunKey: (installationId: number, input: { name: string; scopes: TeamRunScope[] }) =>
+      request<TeamRunKeysView & { key: TeamRunKey; plaintext: string }>(`/installations/${installationId}/team-run-keys`, { method: 'POST', body: JSON.stringify(input) }),
     mcpKeys: () => request<McpKeysView>('/mcp-keys'),
     createMcpKey: (input: { label: string; scopes: string[]; days?: number }) =>
       request<McpKeysView & { key: McpKey; plaintext: string }>('/mcp-keys', { method: 'POST', body: JSON.stringify(input) }),
     revokeMcpKey: (keyId: string) => request<McpKeysView>(`/mcp-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
-    revokeBenchmarkKey: (installationId: number, keyId: string) =>
-      request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
+    revokeTeamRunKey: (installationId: number, keyId: string) =>
+      request<TeamRunKeysView>(`/installations/${installationId}/team-run-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
     nativeClaudeWaiting: (installationId: number, id: string, signal?: AbortSignal) =>
       request<ClaudeWaitingRequest>(`/installations/${installationId}/claude-subscription/requests/${encodeURIComponent(id)}`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) }),
     nativeClaudeStart: (installationId: number, id?: string) =>

@@ -1,4 +1,4 @@
-import { benchmarkRubric } from '../publish/acceptance.js';
+import { reviewRubric } from '../publish/acceptance.js';
 import { describe, expect, it } from 'vitest';
 import {
   acceptanceChanges,
@@ -494,23 +494,13 @@ describe('the acceptance sections of the prompts', () => {
   });
 });
 
-describe('benchmark grading', () => {
-  it('keeps the original denominator despite a waiver and an added requirement', () => {
-    const s = { ...extractCriteria(issue(FOUR)), benchmark: true };
-    const assessment = assessAcceptance(s, review({ criteria: [
-      { criterion: s.criteria[0]!.id, status: 'not-applicable', note: 'skip' },
-      { criterion: 'I1', text: 'extra', status: 'unmet' },
-    ] }));
-    expect(acceptanceCounts(assessment)).toMatchObject({ total: 4, unverified: 4, unmet: 0 });
-    expect(reviewerAcceptanceInstructions(s).join(' ')).not.toContain('I1');
-  });
-
+describe('the review rubric', () => {
   it('requires a bounded score and evidence for each dimension', () => {
     const entry = { score: 4, evidence: 'file: src/main.ts:4' };
     const rubric = { implementation: entry, tests: entry, security: entry, conventions: entry };
-    expect(benchmarkRubric(review({ rubric }))).toEqual({ implementation: 4, tests: 4, security: 4, conventions: 4 });
+    expect(reviewRubric(review({ rubric }))).toEqual({ implementation: 4, tests: 4, security: 4, conventions: 4 });
     for (const tests of [undefined, { score: 4 }, { ...entry, score: 5 }, { ...entry, score: 2.5 }]) {
-      expect(benchmarkRubric(review({ rubric: { ...rubric, tests } }))).toBeUndefined();
+      expect(reviewRubric(review({ rubric: { ...rubric, tests } }))).toBeUndefined();
     }
   });
 });

@@ -158,8 +158,8 @@ describe('job naming', () => {
 
 // Real git is slow to spawn on Windows runners.
 describe('prepareJobWorktree', { timeout: 60_000 }, () => {
-  it('keeps both arms and a retry on one benchmark tree as main advances', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'benchmark '));
+  it('keeps two teams and a retry on one pinned tree as main advances', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pinned '));
     const remote = join(root, 'octo', 'widgets.git');
     const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.org', ...args],
       { cwd: root, encoding: 'utf8' }).trim();
@@ -168,8 +168,8 @@ describe('prepareJobWorktree', { timeout: 60_000 }, () => {
       git('init', '-q', '-b', 'main');
       git('remote', 'add', 'origin', remote);
       git('commit', '--allow-empty', '-qm', 'base');
-      const benchmarkBaseSha = git('rev-parse', 'HEAD');
-      const req = { checkoutPath: root, repoFullName: 'octo/widgets', remote: 'origin', baseBranch: 'main', benchmarkBaseSha };
+      const pinnedBaseSha = git('rev-parse', 'HEAD');
+      const req = { checkoutPath: root, repoFullName: 'octo/widgets', remote: 'origin', baseBranch: 'main', pinnedBaseSha };
       for (const branch of ['fast', 'deep', 'retry']) {
         writeFileSync(join(root, 'later'), branch);
         git('add', 'later');
@@ -177,11 +177,11 @@ describe('prepareJobWorktree', { timeout: 60_000 }, () => {
         git('bundle', 'create', remote, 'main');
         const worktreePath = join(root, branch);
         await prepareJobWorktree({ ...req, branch, worktreePath });
-        expect(git('-C', worktreePath, 'rev-parse', 'HEAD')).toBe(benchmarkBaseSha);
+        expect(git('-C', worktreePath, 'rev-parse', 'HEAD')).toBe(pinnedBaseSha);
         expect(existsSync(join(worktreePath, 'later'))).toBe(false);
       }
       await expect(prepareJobWorktree({ ...req, branch: 'missing', worktreePath: join(root, 'missing'),
-        benchmarkBaseSha: 'f'.repeat(40) })).rejects.toThrow();
+        pinnedBaseSha: 'f'.repeat(40) })).rejects.toThrow();
       expect(existsSync(join(root, 'missing'))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
