@@ -815,9 +815,11 @@ function usedPools(config: ConsoleConfig): Set<string> {
 /**
  * Updraft Cloud's rule for agents: every agent an enabled repository can start needs its API key
  * set first (bring your own key, #64), or the job would fail in the microVM. An agent that is off
- * needs none. `keys` are the names of the tenant's keys that are set (never their values).
+ * needs none. `keys` are the names of the tenant's keys that are set (never their values), and
+ * the keys a subscription stands in for (subscription-keys.ts). `notes`: per key, why a
+ * subscription that is set up does not stand in for it, said in place of the plain request.
  */
-export function missingKeys(config: ConsoleConfig, keys: ReadonlySet<string>): ConfigIssue[] {
+export function missingKeys(config: ConsoleConfig, keys: ReadonlySet<string>, notes: ReadonlyMap<string, string> = new Map()): ConfigIssue[] {
   const agents = new Set<string>();
   for (const p of usedPools(config)) for (const a of config.pools[p]?.agents ?? []) if (config.agents[a]?.enabled) agents.add(a);
   const out: ConfigIssue[] = [];
@@ -826,7 +828,9 @@ export function missingKeys(config: ConsoleConfig, keys: ReadonlySet<string>): C
     // Not a supported agent: compiling it says so, with what to do instead.
     if (!CONSOLE_AGENTS.includes(adapter)) continue;
     const key = SUPPORTED_AGENT_KEY_ENV[adapter];
-    if (!keys.has(key)) out.push({ path: `agents.${name}`, message: `add your ${key}, or turn this agent off: jobs run ${adapter} with your own key` });
+    if (keys.has(key)) continue;
+    const note = notes.get(key);
+    out.push({ path: `agents.${name}`, message: note ? `${note}, or turn this agent off` : `add your ${key}, or turn this agent off: jobs run ${adapter} with your own key` });
   }
   return out;
 }
