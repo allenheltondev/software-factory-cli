@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { Alert, Button, Modal, Skeleton, StatusBadge } from '@readysetcloud/ui';
-import { api as defaultApi, ApiError, ConfigInvalidError, type ApiClient, type ConfigIssue, type ConfigView, type ConsoleConfig } from '../api/client';
+import { api as defaultApi, ApiError, ConfigInvalidError, type AgentModelsView, type ApiClient, type ConfigIssue, type ConfigView, type ConsoleConfig } from '../api/client';
 import { tenantStatusLabel } from './GitHubSettingsPage';
 import { ConfigEditor } from './config/Editor';
-import { AGENT_LABEL, KEY_FOR, keysNeeded, sectionOf, type Section } from './config/model';
+import { AGENT_LABEL, KEY_FOR, keysNeeded, modelListId, sectionOf, type Section } from './config/model';
 import { useCodexAccount } from '../lib/codexAccount';
 import { EffectiveConfig, isSimple, SimpleConfig, simpleBlockers } from './config/Simple';
 import { customSettings, describeChanges, labelGroups, type KeyStatus } from './config/team';
 
 export { issuesAt, parseLogins } from './config/model';
 
-type ConfigApi = Pick<ApiClient, 'config' | 'previewConfig' | 'publishConfig' | 'setAgentKey'> & Partial<Pick<ApiClient, 'agentKeys' | 'nativeClaude' | 'nativeCodex'>>;
+type ConfigApi = Pick<ApiClient, 'config' | 'previewConfig' | 'publishConfig' | 'setAgentKey'> & Partial<Pick<ApiClient, 'agentKeys' | 'agentModels' | 'nativeClaude' | 'nativeCodex'>>;
 type Load = { state: 'loading' } | { state: 'ok'; view: ConfigView } | { state: 'error'; message: string };
 type Busy = 'preview' | 'publish' | null;
 
@@ -63,6 +63,15 @@ export function ConfigPage({ api = defaultApi }: { api?: ConfigApi }) {
       .catch(() => undefined);
   }, [api, installationId, valid]);
   useEffect(readKeyStatus, [readKeyStatus]);
+  /** The models each listing provider's key may use (Kiro, after a job), for the Model fields' suggestions. */
+  const [agentModels, setAgentModels] = useState<Record<string, AgentModelsView>>({});
+  useEffect(() => {
+    if (!valid || !api.agentModels) return;
+    // Suggestions only: a failure leaves the Model fields as plain text fields.
+    Promise.resolve(api.agentModels(installationId))
+      .then((v) => v && setAgentModels(Object.fromEntries(v.models.map((m) => [m.provider, m]))))
+      .catch(() => undefined);
+  }, [api, installationId, valid]);
   const codex = useCodexAccount(api, installationId, valid);
 
   const show = useCallback((view: ConfigView) => {
@@ -214,7 +223,7 @@ export function ConfigPage({ api = defaultApi }: { api?: ConfigApi }) {
     setKeys(keys);
     readKeyStatus();
   };
-  const shared = { config, onChange: edit, view, installationId, keyApi: api, onKeys, codex };
+  const shared = { config, onChange: edit, view, installationId, keyApi: api, onKeys, codex, agentModels };
   const custom = customSettings(config);
   const simple = mode === 'simple' && custom.length === 0;
   const blockers = simple ? simpleBlockers(config, view) : [];
@@ -239,6 +248,11 @@ export function ConfigPage({ api = defaultApi }: { api?: ConfigApi }) {
         <option value="high" />
         <option value="max" />
       </datalist>
+      {Object.values(agentModels).filter((m) => m.models.length > 0).map((m) => (
+        <datalist key={m.provider} id={modelListId(m.provider)} data-testid={`model-list-${m.provider}`}>
+          {m.models.map((id) => <option key={id} value={id} />)}
+        </datalist>
+      ))}
 
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-col gap-1">

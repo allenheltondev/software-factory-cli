@@ -128,7 +128,9 @@ CLI's default and version); it exits 1 with the reason when nothing could be lis
 each job that has `KIRO_API_KEY`, the job runner runs `updraft models kiro --json` as the job
 user and reports the ids to the broker, which keeps the last list per installation. The console
 route `GET /v1/installations/:id/agent-models` and the MCP tool `get_agent_models` return it with
-when it was seen, so an assistant can offer the models the installation's key may use. The list
+when it was seen, so an assistant can offer the models the installation's key may use. The
+console's Model field for a Kiro agent suggests the same ids (its hint says when they were
+listed); any other id can still be typed. The list
 is empty until a Kiro job has run with the key, and its note says when the key was rotated since.
 A failed listing never fails the job (see [mcp-server.md](../mcp-server.md)).
 

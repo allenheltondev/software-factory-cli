@@ -1,4 +1,4 @@
-import type { AgentAdapter, ConfigIssue, ConfigView, ConsoleConfig, ConsoleRepository, ConsoleWorkflow } from '../../api/client';
+import type { AgentAdapter, AgentModelsView, ConfigIssue, ConfigView, ConsoleConfig, ConsoleRepository, ConsoleWorkflow } from '../../api/client';
 
 /** Agent, pool and workflow names, as the server checks them. */
 export const NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -118,6 +118,23 @@ export function withoutUnreviewedCi(config: ConsoleConfig): ConsoleConfig {
     repositories[name] = rest;
   }
   return repositories ? { ...config, repositories } : config;
+}
+
+/** The id of the datalist (rendered by ConfigPage) of a provider's listed models. */
+export const modelListId = (provider: string) => `models-${provider}`;
+
+/**
+ * The Model field's hint and suggestion list for an agent: for a provider whose models the
+ * installation's key listed (Kiro, after a job), those ids; else the caller's own hint.
+ */
+export function modelField(agent: { adapter: AgentAdapter }, listings: Record<string, AgentModelsView> | undefined, hint: string): { hint: string; list?: string } {
+  if (agent.adapter !== 'kiro') return { hint };
+  const l = listings?.[agent.adapter];
+  const fallback = `Empty: the CLI's default${l?.defaultModel ? ` (${l.defaultModel})` : ''}`;
+  if (!l || !l.models.length) return { hint: `A Kiro model ID. The models your Kiro key can use are suggested here after its first job. ${fallback}` };
+  const when = l.seenAt ? ` on ${l.seenAt.slice(0, 10)}` : '';
+  const stale = l.listedWithCurrentKey === false ? ', with an earlier key' : '';
+  return { hint: `Suggestions: the models your Kiro key can use, listed${when}${stale}. ${fallback}`, list: modelListId(agent.adapter) };
 }
 
 /** The Mistral 5 model IDs, which take only low, high and max (MISTRAL_5_MODELS in server/src/tenants/config.ts, which refuses any other level for them). */

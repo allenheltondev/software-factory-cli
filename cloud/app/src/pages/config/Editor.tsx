@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Alert, Button, Card, CardBody, CardDescription, CardHeader, CardTitle, EmptyState, Input, SegmentedControl, Select, StatusBadge } from '@readysetcloud/ui';
-import type { AgentAdapter, ConfigIssue, ConfigView, ConsoleAgent, ConsoleConfig, ConsoleRepository, ConsoleWorkflow, MergeMethod } from '../../api/client';
+import type { AgentAdapter, AgentModelsView, ConfigIssue, ConfigView, ConsoleAgent, ConsoleConfig, ConsoleRepository, ConsoleWorkflow, MergeMethod } from '../../api/client';
 import { installationSettingsUrl } from '../../lib/diagnostics';
 import { Check, FieldError, ParsedText, PromptField } from './fields';
 import { InlineKey, type KeyApi } from './InlineKey';
@@ -18,6 +18,7 @@ import {
   numberOrUndefined,
   parseLines,
   effortField,
+  modelField,
   parseLogins,
   poolsOf,
   reviews,
@@ -42,6 +43,8 @@ export interface EditorProps {
   installationId: number;
   keyApi: KeyApi;
   onKeys: (keys: Record<string, boolean>) => void;
+  /** The models listing providers' keys may use (Kiro), by provider: the Model fields' suggestions. */
+  agentModels?: Record<string, AgentModelsView>;
   /** Ask before turning auto-merge on for this repository. */
   onAskAutoMerge: (repo: string) => void;
   /** Bumped when the draft is replaced (a reload), so typed text fields start over. */
@@ -556,7 +559,7 @@ function WorkflowsSection({ config, onChange, view, errors, generation }: Editor
   );
 }
 
-function AgentsSection({ config, onChange, view, errors, installationId, keyApi, onKeys, generation }: EditorProps) {
+function AgentsSection({ config, onChange, view, errors, installationId, keyApi, onKeys, generation, agentModels }: EditorProps) {
   const offered = view.agents ?? DEFAULT_OFFERED;
   const [adding, setAdding] = useState<AgentAdapter>(offered[0] ?? 'claude');
   const [poolName, setPoolName] = useState('');
@@ -640,7 +643,7 @@ function AgentsSection({ config, onChange, view, errors, installationId, keyApi,
                 </div>
                 <FieldError message={issuesAt(errors.filter((e) => e.path === path || e.path === `${path}.adapter` || e.path === `${path}.enabled`), path)} />
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <Input label="Model" hint={a.adapter === 'vibe' ? 'Mistral API model ID. Default: mistral-medium-latest' : "Empty: the agent's default"} value={a.model ?? ''} error={issuesAt(errors, `${path}.model`)} onChange={(e) => patchAgent(name, { model: e.target.value || undefined })} />
+                  <Input label="Model" {...modelField(a, agentModels, a.adapter === 'vibe' ? 'Mistral API model ID. Default: mistral-medium-latest' : "Empty: the agent's default")} value={a.model ?? ''} error={issuesAt(errors, `${path}.model`)} onChange={(e) => patchAgent(name, { model: e.target.value || undefined })} />
                   <Input label="Reasoning effort" {...effortField(a)} value={a.effort ?? ''} error={issuesAt(errors, `${path}.effort`)} onChange={(e) => patchAgent(name, { effort: e.target.value || undefined })} />
                 </div>
                 {isOffered && a.enabled && !keySet && <InlineKey adapter={a.adapter} installationId={installationId} api={keyApi} onSaved={onKeys} />}

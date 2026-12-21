@@ -321,6 +321,48 @@ describe('the simple page', () => {
     expect(sent.repositories['acme/web']).toMatchObject({ publish: 'pr', enabled: false, allowedActors: ['sam'] });
   });
 
+  it("suggests the models the installation's Kiro key can use in Kiro's Model field, and says when there are none yet", async () => {
+    const config = withRepo();
+    config.agents.kiro = { adapter: 'kiro', enabled: true };
+    config.pools.builders!.agents.push('kiro');
+    const listing = { provider: 'kiro', keyConfigured: true, models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', seenAt: '2026-12-10T08:00:00.000Z', jobId: 'job_k1', listedWithCurrentKey: true, note: '' };
+    const api = fakeApi({ config: vi.fn().mockResolvedValue(published({ config, agents: ['claude', 'codex', 'kiro'], agentKeys: { ANTHROPIC_API_KEY: true, CODEX_API_KEY: true, KIRO_API_KEY: true } })), publishConfig: publishedOk(2), agentModels: vi.fn().mockResolvedValue({ models: [listing] }) });
+    configPage(api);
+    await userEvent.click(await screen.findByText(/models and effort/));
+    const kiro = screen.getByTestId('model-kiro');
+    await userEvent.click(within(kiro).getByRole('checkbox', { name: 'Choose the model myself' }));
+    const field = within(kiro).getByLabelText('Model');
+    expect(api.agentModels).toHaveBeenCalledWith(55);
+    expect(field).toHaveAttribute('list', 'models-kiro');
+    const list = await screen.findByTestId('model-list-kiro');
+    expect([...list.querySelectorAll('option')].map((o) => o.getAttribute('value'))).toEqual(['auto', 'claude-sonnet-4.5']);
+    expect(kiro).toHaveTextContent(/models your Kiro key can use, listed on 2026-12-10\. Empty: the CLI's default \(auto\)/);
+    // Other providers keep a plain field.
+    const claude = screen.getByTestId('model-claude');
+    await userEvent.click(within(claude).getByRole('checkbox', { name: 'Choose the model myself' }));
+    expect(within(claude).getByLabelText('Model')).not.toHaveAttribute('list');
+    await userEvent.type(field, 'claude-sonnet-4.5');
+    await userEvent.click(screen.getByRole('button', { name: 'Publish' }));
+    expect(sentConfig(api).agents.kiro).toMatchObject({ adapter: 'kiro', model: 'claude-sonnet-4.5' });
+  });
+
+  it('keeps a plain Kiro Model field until a job has listed models, and when the list cannot be read', async () => {
+    const config = withRepo();
+    config.agents.kiro = { adapter: 'kiro', enabled: true };
+    config.pools.builders!.agents.push('kiro');
+    for (const agentModels of [vi.fn().mockResolvedValue({ models: [{ provider: 'kiro', keyConfigured: true, models: [], note: '' }] }), vi.fn().mockRejectedValue(new Error('down'))]) {
+      cleanup();
+      configPage(fakeApi({ config: vi.fn().mockResolvedValue(published({ config })), agentModels }));
+      await userEvent.click(await screen.findByText(/models and effort/));
+      const kiro = screen.getByTestId('model-kiro');
+      await userEvent.click(within(kiro).getByRole('checkbox', { name: 'Choose the model myself' }));
+      await waitFor(() => expect(agentModels).toHaveBeenCalled());
+      expect(within(kiro).getByLabelText('Model')).not.toHaveAttribute('list');
+      expect(kiro).toHaveTextContent(/suggested here after its first job/);
+      expect(screen.queryByTestId('model-list-kiro')).toBeNull();
+    }
+  });
+
   it('turns auto-merge on only after the confirmation, and says so when publishing', async () => {
     const api = fakeApi({ config: vi.fn().mockResolvedValue(published()), publishConfig: publishedOk(2) });
     configPage(api);

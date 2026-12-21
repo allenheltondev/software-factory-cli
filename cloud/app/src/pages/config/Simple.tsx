@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Button, Card, CardBody, CardDescription, CardHeader, EmptyState, Input, ProgressIndicator, Select, StatusBadge } from '@readysetcloud/ui';
-import type { AgentAdapter, ConfigIssue, ConfigView, ConsoleConfig, ConsoleRepository, ConsoleWorkflow } from '../../api/client';
+import type { AgentAdapter, AgentModelsView, ConfigIssue, ConfigView, ConsoleConfig, ConsoleRepository, ConsoleWorkflow } from '../../api/client';
 import { AGENT_GUIDES } from '../../lib/agentGuides';
 import { installationSettingsUrl } from '../../lib/diagnostics';
 import type { CodexAccount } from '../../lib/codexAccount';
@@ -9,7 +9,7 @@ import { PROVIDERS } from '../AgentKeysPage';
 import { AutoMerge, CiRepair, Suggestions } from './Editor';
 import { Check, FieldError, ParsedText, PromptField } from './fields';
 import { InlineKey, type KeyApi } from './InlineKey';
-import { AGENT_LABEL, DEFAULT_OFFERED, effortField, issuesAt, KEY_FOR, newRepository, numberOrUndefined, parseLogins, workflowConflict } from './model';
+import { AGENT_LABEL, DEFAULT_OFFERED, effortField, issuesAt, modelField, KEY_FOR, newRepository, numberOrUndefined, parseLogins, workflowConflict } from './model';
 import {
   addLabel,
   allLabels,
@@ -71,6 +71,8 @@ export interface SimpleProps {
   onKeys: (keys: Record<string, boolean>) => void;
   /** What the server knows of each key: set, and how its last use went. */
   keyStatus?: Record<string, KeyStatus>;
+  /** The models listing providers' keys may use (Kiro), by provider: the Model fields' suggestions. */
+  agentModels?: Record<string, AgentModelsView>;
   onAskAutoMerge: (repo: string) => void;
   /** Leave for the full editor: named pools, several profiles of a provider. */
   onOpenFull: () => void;
@@ -149,7 +151,7 @@ const STEP_NAMES = ['Connect agents', 'Choose your agent team', 'Choose where wo
  * reviews, and where work starts (labels, people, repositories), with exceptions per label or
  * repository in place. It writes the same settings as the full editor.
  */
-export function SimpleConfig({ config, onChange, view, errors, installationId, keyApi, codex, onKeys, keyStatus = {}, onAskAutoMerge, onOpenFull, generation, firstRun }: SimpleProps) {
+export function SimpleConfig({ config, onChange, view, errors, installationId, keyApi, codex, onKeys, keyStatus = {}, agentModels, onAskAutoMerge, onOpenFull, generation, firstRun }: SimpleProps) {
   const [settingsOpen, setSettingsOpen] = useState<string | null>(null);
   const [connecting, setConnecting] = useState<AgentAdapter | null>(null);
   const [manual, setManual] = useState<Set<string>>(new Set());
@@ -684,7 +686,7 @@ export function SimpleConfig({ config, onChange, view, errors, installationId, k
                   </div>
                   {isManual && (
                     <div className="grid gap-4 sm:grid-cols-2">
-                      <Input label="Model" hint={agent.adapter === 'vibe' ? 'Mistral API model ID. Default: mistral-medium-latest' : 'The provider’s model ID; your plan must include it. Empty: the default'} value={agent.model ?? ''} error={issuesAt(errors, `agents.${name}.model`)} onChange={(e) => set({ model: e.target.value || undefined })} />
+                      <Input label="Model" {...modelField(agent, agentModels, agent.adapter === 'vibe' ? 'Mistral API model ID. Default: mistral-medium-latest' : 'The provider’s model ID; your plan must include it. Empty: the default')} value={agent.model ?? ''} error={issuesAt(errors, `agents.${name}.model`)} onChange={(e) => set({ model: e.target.value || undefined })} />
                       <Input label="Reasoning effort" {...effortField(agent)} value={agent.effort ?? ''} error={issuesAt(errors, `agents.${name}.effort`)} onChange={(e) => set({ effort: e.target.value || undefined })} />
                     </div>
                   )}
