@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Caller } from '../caller.js';
 import { GitHubError, type GitHubApi, type GitHubInstallation, type GitHubRepository, type GitHubUser } from '../github/client.js';
 import { appJwt } from '../github/jwt.js';
+import { isBenchmarkLabel } from '../benchmarks/config.js';
 import type { AppSettings, LoadSettings } from '../github/settings.js';
 import type { RetryErrorCode } from '../jobs/retry.js';
 import { CONSOLE_START_TTL_MS, type GitHubLink, type Member, type OAuthKind, type OfferedInstallation, type Store, type Tenant } from '../store/store.js';
@@ -496,6 +497,15 @@ export function createGitHubFlows({ store, github, loadSettings, now = () => Dat
       if (rules.paused) throw new FlowError('not_startable', 409, `${input.repository} is paused in the active configuration`);
       const trigger = rules.triggers.find((t) => t.label === input.label.toLowerCase());
       if (!trigger) throw new FlowError('not_startable', 400, `"${input.label}" is not a trigger label of ${input.repository}`);
+      // The launcher refuses both (jobs/launch.ts): say so now, before the issue is touched, rather
+      // than label it and post a note for a job that never starts. Read strongly: benchmarks may
+      // have just been turned on for this repository.
+      if (isBenchmarkLabel(trigger.label)) {
+        throw new FlowError('not_startable', 400, `"${trigger.label}" is reserved for benchmark runs; a benchmark harness starts those`);
+      }
+      if ((await store.getTenant(installationId, { consistent: true }))?.benchmark?.repositoryId === rules.id) {
+        throw new FlowError('not_startable', 409, `${input.repository} is this installation's benchmark repository: only benchmark jobs run there`);
+      }
       const login = link.githubLogin.toLowerCase();
       if (!(trigger.actors ?? rules.actors ?? []).includes(login)) {
         throw new FlowError('not_authorized', 403, `@${link.githubLogin} is not an allowed actor for "${trigger.label}" in ${input.repository}`);

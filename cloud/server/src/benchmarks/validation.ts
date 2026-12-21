@@ -129,7 +129,9 @@ export function createBenchmarkValidation(deps: BenchmarkValidationDeps) {
   async function view(validationId: string): Promise<ValidationView | LaunchResult> {
     if (!VALIDATION_ID.test(validationId)) return deny(404, 'validation_not_found');
     const job = await deps.store.getJob(JOB_OF_VALIDATION(validationId));
-    if (!job || job.installationId !== deps.installationId || !job.benchmarkValidation) return deny(404, 'validation_not_found');
+    // Bound to the installation and its current benchmark repository: a validation run in a
+    // repository it has since moved away from is not this configuration's to report.
+    if (!job || job.installationId !== deps.installationId || job.repositoryId !== deps.repositoryId || !job.benchmarkValidation) return deny(404, 'validation_not_found');
     const base = { status: 200, validationId, repository: job.repository, ...(job.issue !== undefined ? { issue: job.issue } : {}), base: job.benchmarkValidation.base, reference: job.benchmarkValidation.reference };
     const summary: JobSummary | null = await deps.store.getJobSummary(deps.installationId, job.jobId);
     if ((summary?.status ?? job.status) !== 'finished') return { ...base, state: 'pending' };

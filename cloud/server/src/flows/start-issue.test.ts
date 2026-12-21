@@ -105,6 +105,20 @@ describe('starting an issue from the console', () => {
     await refused({ repository: 'acme/web', issue: 12, label: 'updraft' }, 'not_authorized', { sub: 'stranger' });
   });
 
+  it('refuses the benchmark repository and the benchmark label before touching GitHub', async () => {
+    await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
+    await refused({ repository: 'acme/web', issue: 12, label: 'updraft' }, 'not_startable');
+    expect(calls).toEqual([]);
+    expect(await store.putConsoleStart({ installationId: 55, repositoryId: 9, issue: 12, label: 'updraft', requestedBy: 'sam', requestId: 'probe', expiresAt: NOW + 60_000 }, NOW)).toBe(true);
+    await store.setTenantBenchmark(55, null);
+    const bench = dispatchRules({ dispatch: { allowedActors: ['pat'] }, repositories: { 'acme/web': { id: 9, workflows: [{ trigger: { label: 'updraft:benchmark' } }] } } }, { keysFor: () => [] });
+    const v = await store.createConfigVersion(55, { sha256: 'b', files: [], publishedBy: 's', publishedAt: '', dispatch: bench });
+    await store.markConfigReady(55, v as number);
+    await store.activateConfig(55, v as number);
+    await refused({ repository: 'acme/web', issue: 13, label: 'updraft:benchmark' }, 'not_startable');
+    expect(calls).toEqual([]);
+  });
+
   it('refuses a member who is not an allowed actor', async () => {
     await store.unlink(PAT.sub);
     await store.link(PAT.sub, { githubUserId: 1, githubLogin: 'Mallory', linkedAt: '' });

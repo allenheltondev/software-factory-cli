@@ -175,7 +175,7 @@ describe('requesting a validation', () => {
   });
 
   it('answers the job already there for the same spec and commits', async () => {
-    const { validation, launch } = setup({ job: { installationId: 42, jobId: 'job_x', repository: 'owner/sandbox', issue: 17, status: 'launched', benchmarkValidation: { base: BASE, reference: REFERENCE } } });
+    const { validation, launch } = setup({ job: { installationId: 42, repositoryId: 1, jobId: 'job_x', repository: 'owner/sandbox', issue: 17, status: 'launched', benchmarkValidation: { base: BASE, reference: REFERENCE } } });
     const result = await validation.request(body());
     expect(result).toMatchObject({ status: 200, state: 'pending', base: BASE, reference: REFERENCE });
     expect(launch).not.toHaveBeenCalled();
@@ -186,7 +186,7 @@ describe('requesting a validation', () => {
     const attempt = (n: number) => validationJobIds(42, 1, 17, hiddenTests, target, n);
     const finished = (n: number, result: unknown, outcome = 'succeeded') => ({
       [attempt(n).jobId]: {
-        job: { installationId: 42, jobId: attempt(n).jobId, repository: 'owner/sandbox', issue: 17, status: 'finished' as const, outcome, benchmarkValidation: target },
+        job: { installationId: 42, repositoryId: 1, jobId: attempt(n).jobId, repository: 'owner/sandbox', issue: 17, status: 'finished' as const, outcome, benchmarkValidation: target },
         summary: { status: 'finished' as const, outcome, ...(result ? { detail: { validation: result as BenchmarkValidationResult } } : {}) },
       },
     });
@@ -277,7 +277,7 @@ describe('requesting a validation', () => {
 });
 
 describe('reading a validation', () => {
-  const job = { installationId: 42, jobId: 'job_AAAAAAAAAAAAAAAA', repository: 'owner/sandbox', issue: 17, status: 'finished', outcome: 'succeeded', benchmarkValidation: { base: BASE, reference: REFERENCE } } as const;
+  const job = { installationId: 42, repositoryId: 1, jobId: 'job_AAAAAAAAAAAAAAAA', repository: 'owner/sandbox', issue: 17, status: 'finished', outcome: 'succeeded', benchmarkValidation: { base: BASE, reference: REFERENCE } } as const;
   const result = { status: 'valid', base: { status: 'failed' }, reference: { status: 'passed', passed: 8, failed: 0, total: 8 } } as const;
 
   it('is pending until the job finishes, then its result', async () => {
@@ -294,10 +294,12 @@ describe('reading a validation', () => {
     expect(await validation.view('val_AAAAAAAAAAAAAAAA')).toMatchObject({ state: 'finished', result: { status: 'error', reason: 'runner_error' } });
   });
 
-  it('is not found for another id, another installation, or a job that is no validation', async () => {
+  it('is not found for another id, another installation or repository, or a job that is no validation', async () => {
     expect(await setup().validation.view('nope')).toEqual({ status: 404, disposition: 'validation_not_found' });
     expect(await setup().validation.view('val_AAAAAAAAAAAAAAAA')).toEqual({ status: 404, disposition: 'validation_not_found' });
     expect(await setup({ job: { ...job, installationId: 7 } }).validation.view('val_AAAAAAAAAAAAAAAA')).toEqual({ status: 404, disposition: 'validation_not_found' });
+    // Run in a repository that is no longer the installation's benchmark repository.
+    expect(await setup({ job: { ...job, repositoryId: job.repositoryId + 1 } }).validation.view('val_AAAAAAAAAAAAAAAA')).toEqual({ status: 404, disposition: 'validation_not_found' });
     const { benchmarkValidation: _, ...arm } = job;
     expect(await setup({ job: arm }).validation.view('val_AAAAAAAAAAAAAAAA')).toEqual({ status: 404, disposition: 'validation_not_found' });
   });
