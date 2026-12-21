@@ -97,7 +97,8 @@ export function agentLimits(concurrency: DispatchRules['concurrency'], agents: r
 
 /**
  * The agents with a limit that a pull request's job can run: those of the workflows on its label,
- * or, when the label is not known or starts nothing now, every one, so a limit is never passed.
+ * or, when its workflow is not known (no label to go by, or one that may name another workflow
+ * since a republish) or the label starts nothing now, every one, so a limit is never passed.
  */
 export function pullRequestAgents(rules: DispatchRules | undefined, repository: string, label: string | undefined): string[] {
   const all = Object.keys(rules?.concurrency?.agents ?? {});

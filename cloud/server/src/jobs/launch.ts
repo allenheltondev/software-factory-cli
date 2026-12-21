@@ -363,6 +363,9 @@ export interface LaunchResult {
   reason?: string;
   /** The same for people (no secret, no AWS message). */
   message?: string;
+  /** capacity_wait: the named limits the job counts against now, and the version they were read from. */
+  holds?: string[];
+  configVersion?: number;
   /** launch_failed: the error's class. */
   errorClass?: string;
   /** coalesced: the job of the same pull request this event was folded into. */
@@ -538,6 +541,8 @@ export function createLauncher(deps: LaunchDeps) {
       let keys: string[] | null = [];
       let known = false;
       let label: string | undefined;
+      /** `label`, when it still names the workflow the job will follow: whose agents' limits it counts against. */
+      let workflowLabel: string | undefined;
       {
         const recent = await deps.store.listRecentJobs(req.installationId, ORIGIN_LOOKUP_JOBS);
         const sameRepo = (j: { repository: string }) => j.repository.toLowerCase() === d.repository.toLowerCase();
@@ -571,13 +576,16 @@ export function createLauncher(deps: LaunchDeps) {
             if (inherited) {
               keys = inherited;
               known = true;
+              // Not on the label alone: a loop job carries its origin's label into versions where
+              // it names another workflow, and only a job that was scoped says it does not here.
+              if (originJob) workflowLabel = label;
             }
           }
         } else {
           log({ delivery: req.deliveryId, installationId: req.installationId, note: `no kept job names the workflow of pull request #${d.pullRequest}: its keys are left to the job` });
         }
       }
-      decision = { repository: d.repository, repositoryId: d.repositoryId, keys, agents: pullRequestAgents(active?.dispatch, d.repository, label), ...(known ? {} : { unscoped: true as const }), ...(d.closing ? { unchecked: true as const } : {}), pullRequest: d.pullRequest, ...(label ? { label } : {}) };
+      decision = { repository: d.repository, repositoryId: d.repositoryId, keys, agents: pullRequestAgents(active?.dispatch, d.repository, workflowLabel), ...(known ? {} : { unscoped: true as const }), ...(d.closing ? { unchecked: true as const } : {}), pullRequest: d.pullRequest, ...(label ? { label } : {}) };
     }
     // The issue or pull request the job is for: refusals and over-quota comments name it.
     const number = (decision.issue ?? decision.pullRequest)!;
@@ -911,7 +919,7 @@ export function createLauncher(deps: LaunchDeps) {
       // Not this delivery's to keep: re-applying the label (a new delivery) or redelivering it tries again.
       await releaseClaims();
       // Queued work that finds capacity gone again goes back in line (jobs/queue.ts); nothing is recorded.
-      if (capacity && req.queued) return { status: 200, disposition: 'capacity_wait', reason: reserved.limit };
+      if (capacity && req.queued) return { status: 200, disposition: 'capacity_wait', reason: reserved.limit, holds, configVersion };
       return throttled(reserved.limit);
     }
     const reservation = { installationId: req.installationId, jobId, tenantSlot: reserved.tenantSlot, platformSlot: reserved.platformSlot, day, month };

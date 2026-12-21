@@ -610,8 +610,11 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
    * `wait`: it waited for something outside it (capacity, the kill switch, a worker, its own launch
    * claim), not a failed attempt: the lease's attempt is given back, so waiting never exhausts them.
    */
-  async function release(e: QueueEntry, delayMs: number, reason?: QueueWaitReason, wait = false, backingOff = false): Promise<void> {
-    const { admittingUntil: _a, ...rest } = e;
+  async function release(e: QueueEntry, delayMs: number, reason?: QueueWaitReason, wait = false, backingOff = false, found?: Pick<LaunchResult, 'holds' | 'configVersion'>): Promise<void> {
+    const { admittingUntil: _a, ...kept } = e;
+    const { holds: _h, ...unheld } = kept;
+    const rest = found?.holds && found.configVersion !== undefined
+      ? { ...unheld, ...(found.holds.length ? { holds: found.holds } : {}), holdsVersion: found.configVersion } : kept;
     // A wait that can last (an offline worker, the kill switch) backs off like a failure, without
     // being one: 30 s, doubling to 15 min, so a stuck entry costs a few GitHub reads an hour.
     const waits = backingOff ? (e.waits ?? 0) + 1 : 0;
@@ -632,7 +635,7 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
   }
 
   /** Whether the tenant, the platform and the entry's agents have room now (a hint; reserveJob decides). */
-  async function capacityFor({ installationId, holds }: QueueEntry): Promise<'free' | 'tenant_full' | 'platform_full' | 'agent_full'> {
+  async function capacityFor({ installationId, holds, holdsVersion, configVersion }: QueueEntry): Promise<'free' | 'tenant_full' | 'platform_full' | 'agent_full'> {
     const c = deps.capacity;
     if (!c) return 'free';
     const full = (held: number[], count: number) => lowestFreeSlot(held, count) === null;
@@ -644,7 +647,10 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
     const quotas = launchQuotas(c.quotas, tenant.limits, concurrency);
     if (full(await c.store.heldSlots(installationId), quotas.concurrentJobs)) return 'tenant_full';
     if (full(await c.store.heldSlots('platform'), quotas.platformConcurrentJobs)) return 'platform_full';
-    if (holds?.length && atLimit(limitsOfHolds(concurrency, holds), await c.store.heldLimits(installationId))) return 'agent_full';
+    // Published since: its label may start another workflow now, or nothing. The launch finds out,
+    // and an entry it sends back keeps the limits it found (capacity_wait).
+    const current = (holdsVersion ?? configVersion) === tenant.activeConfigVersion;
+    if (current && holds?.length && atLimit(limitsOfHolds(concurrency, holds), await c.store.heldLimits(installationId))) return 'agent_full';
     return 'free';
   }
 
@@ -740,7 +746,7 @@ export function createQueueDispatcher(deps: DispatcherDeps) {
       case 'capacity_wait':
         // Capacity went again between the release and this launch: back in line, at its place.
         // A wait, not a failed attempt.
-        await release(e, 0, r.reason === 'platform_concurrency' || r.reason === 'agent_concurrency' ? r.reason : 'concurrent_jobs', true);
+        await release(e, 0, r.reason === 'platform_concurrency' || r.reason === 'agent_concurrency' ? r.reason : 'concurrent_jobs', true, false, r);
         if (r.reason === 'agent_concurrency') return 'agent_full';
         return r.reason === 'platform_concurrency' ? 'platform_full' : 'tenant_full';
       case 'coalesced': {

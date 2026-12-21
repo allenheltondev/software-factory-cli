@@ -405,10 +405,10 @@ describe('the admission queue', () => {
 
   describe('the concurrency a tenant sets', () => {
     /** Two labels, one per agent, with these limits. */
-    const limited = async (concurrency: { jobs?: number; agents?: Record<string, number> }) => {
+    const limited = async (concurrency: { jobs?: number; agents?: Record<string, number> }, pools: [string, string] = ['a', 'b']) => {
       const dispatch = dispatchRules({
         dispatch: { allowedActors: ['pat'] },
-        repositories: { 'acme/web': { id: 9, notifications: 'verbose', workflows: [{ trigger: { label: 'updraft' }, pool: 'a' }, { trigger: { label: 'other' }, pool: 'b' }] } },
+        repositories: { 'acme/web': { id: 9, notifications: 'verbose', workflows: [{ trigger: { label: 'updraft' }, pool: pools[0] }, { trigger: { label: 'other' }, pool: pools[1] }] } },
       }, { keysFor: () => [], concurrency, agentsFor: (_repo, wf) => [String(wf.pool)] });
       const v = (await store.createConfigVersion(55, { sha256: 'y', files: ['config.yaml'], publishedBy: 's', publishedAt: '', dispatch })) as number;
       await store.markConfigReady(55, v);
@@ -449,6 +449,44 @@ describe('the admission queue', () => {
       await finish(a1.jobId!);
       expect(await dispatcher.dispatch()).toMatchObject({ admitted: 1, waiting: 0 });
       expect(runs.at(-1)!.clientToken).toBe(a2.jobId);
+    });
+
+    it('tries queued work again once its label uses other agents, whatever it waited for before', async () => {
+      quotas = { ...ONE_AT_A_TIME, concurrentJobs: 5 };
+      await limited({ jobs: 4, agents: { a: 1, b: 1 } });
+      const launch = createLauncher(deps());
+      const a1 = await launch(request(1, 'a1'));
+      const a2 = await launch(request(2, 'a2'));
+      expect(a2).toMatchObject({ disposition: 'queued', reason: 'agent_concurrency' });
+      const dispatcher = dispatcherFor(launch, { capacity: { store, quotas } });
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 0, waiting: 1 });
+      // The label runs `b` now, and `a` is still at its limit.
+      await limited({ jobs: 4, agents: { a: 1, b: 1 } }, ['b', 'a']);
+      expect(await store.heldLimits(55)).toEqual({ 'agent:a': 1 });
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 1, waiting: 0 });
+      expect(runs.map((r) => r.clientToken)).toEqual([a1.jobId, a2.jobId]);
+      expect(await store.heldLimits(55)).toEqual({ 'agent:a': 1, 'agent:b': 1 });
+    });
+
+    it('keeps the limits a republish gave queued work, so it is not tried again until there is room', async () => {
+      quotas = { ...ONE_AT_A_TIME, concurrentJobs: 5 };
+      await limited({ jobs: 4, agents: { a: 1, b: 1 } });
+      const launch = createLauncher(deps());
+      const b1 = await launch(request(1, 'b1', { label: 'other' }));
+      const a1 = await launch(request(2, 'a1'));
+      const a2 = await launch(request(3, 'a2'));
+      expect(a2).toMatchObject({ disposition: 'queued', reason: 'agent_concurrency' });
+      // Its label runs `b` now, which is at its limit too.
+      await limited({ jobs: 4, agents: { a: 1, b: 1 } }, ['b', 'a']);
+      let tries = 0;
+      const dispatcher = dispatcherFor((r) => { tries++; return launch(r); }, { capacity: { store, quotas } });
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 0, waiting: 1 });
+      expect(await queue.get(55, a2.jobId!)).toMatchObject({ state: 'queued', holds: ['agent:b'], holdsVersion: (await store.getTenant(55))!.activeConfigVersion });
+      await finish(a1.jobId!);
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 0, waiting: 1 });
+      expect(tries).toBe(1);
+      await finish(b1.jobId!);
+      expect(await dispatcher.dispatch()).toMatchObject({ admitted: 1, waiting: 0 });
     });
 
     it('gives a subscription worker one job at a time, and leaves the other slots to other work', async () => {

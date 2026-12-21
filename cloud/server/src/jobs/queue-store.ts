@@ -57,8 +57,10 @@ export interface QueueEntry {
   /** The config version active at enqueue (provenance); admission checks the version active then. */
   configVersion: number;
   reason: QueueWaitReason;
-  /** The named limits it counts against (Job.holds), as of its enqueue: whether to try it now is a hint. */
+  /** The named limits it counted against (Job.holds) when last tried: whether to try it now is a hint. */
   holds?: string[];
+  /** The config version `holds` was read from; absent: `configVersion`. Under any other they say nothing. */
+  holdsVersion?: number;
   /**
    * The subscriptions the job was queued to run on, ordered. Absent: an entry queued before the
    * shared session, whose route names its one provider (`standard`: none).
