@@ -49,4 +49,15 @@ describe("the MCP endpoint's auth header function (Lambda@Edge, origin response)
     expect(behavior).toContain('LambdaFunctionARN: !Ref McpAuthHeaderEdgeVersion');
     expect(block.slice(0, block.indexOf('Code:'))).toMatch(/Type: AWS::Lambda::Function[\s\S]*Architectures: \[x86_64\]/);
   });
+
+  it('lets the deploy role replicate it, in a policy the function waits for', () => {
+    const start = template.indexOf('  ClaudeImageDeploymentPolicy:');
+    const policy = template.slice(start, template.indexOf('\n\n  ', start));
+    expect(policy).toContain('Roles: [!Ref ClaudeImageDeploymentRoleName]');
+    expect(policy).toContain('Action: [lambda:GetFunction, lambda:EnableReplication*, lambda:DisableReplication*]');
+    expect(policy).toContain('function:${AWS::StackName}-McpAuthHeaderEdgeFunction-*');
+    expect(policy).toContain('iam:AWSServiceName: replicator.lambda.amazonaws.com');
+    // A conditional resource cannot be a DependsOn target, so the function names the policy.
+    expect(block.slice(0, block.indexOf('Code:'))).toContain('${ClaudeImageDeploymentPolicy}');
+  });
 });

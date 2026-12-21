@@ -381,6 +381,20 @@ Resources:
             Condition:
               StringEquals:
                 iam:PassedToService: lambda.amazonaws.com
+          # Attaching the MCP endpoint's Lambda@Edge function (McpAuthHeaderEdgeFunction) to the
+          # distribution needs the deploying identity to enable its replication. These ride in this
+          # policy, which the role can already put on itself, so no new IAM permission is needed.
+          # The function names this policy, so it is in place before the function and the
+          # distribution. A deploy by hand without the role's name needs these itself (README).
+          - Effect: Allow
+            Action: [lambda:GetFunction, lambda:EnableReplication*, lambda:DisableReplication*]
+            Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-McpAuthHeaderEdgeFunction-*
+          - Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/replicator.lambda.amazonaws.com/AWSServiceRoleForLambdaReplicator
+            Condition:
+              StringLike:
+                iam:AWSServiceName: replicator.lambda.amazonaws.com
 
   ManagedClaudeControlSecret:
     Type: AWS::SecretsManager::Secret
@@ -1484,7 +1498,13 @@ Resources:
   McpAuthHeaderEdgeFunction:
     Type: AWS::Lambda::Function
     Properties:
-      Description: Restore WWW-Authenticate that API Gateway renames on the MCP endpoint
+      # Names ClaudeImageDeploymentPolicy, when there is one, so the deploy role may replicate this
+      # function before CloudFormation attaches it to the distribution. (A conditional resource
+      # cannot be a DependsOn target.)
+      Description: !If
+        - ClaudeImageDeployment
+        - !Sub Restore WWW-Authenticate that API Gateway renames on the MCP endpoint (replication allowed by ${ClaudeImageDeploymentPolicy})
+        - Restore WWW-Authenticate that API Gateway renames on the MCP endpoint
       Runtime: nodejs22.x
       Architectures: [x86_64]
       Handler: index.handler
