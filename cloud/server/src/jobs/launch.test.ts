@@ -478,8 +478,11 @@ describe('the launcher', () => {
     await store.activateConfig(55, version as number);
     for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
     expect(await createLauncher(deps)(request({ label: { name: 'Updraft:Benchmark' } }))).toMatchObject({ disposition: 'not_dispatched' });
-    const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
-    expect(await launch(request())).toMatchObject({ disposition: 'not_dispatched' });
+    await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
+    const launch = createLauncher(deps);
+    // The benchmark repository is reserved; the installation's other repositories are not.
+    expect(await launch(request())).toMatchObject({ disposition: 'not_dispatched', reason: 'benchmark_repository' });
+    expect(await launch(request({ repository: { id: 10, full_name: 'acme/other' } }))).not.toMatchObject({ reason: 'benchmark_repository' });
     const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, commitAvailable: async (_, __, ___, sha) => sha !== 'c'.repeat(40), store, launch,
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true, repositoryIsPrivate: async () => true });
     const input = { baseSha: 'a'.repeat(40), repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat' };
@@ -547,7 +550,8 @@ describe('the launcher', () => {
     await store.markConfigReady(55, version as number);
     await store.activateConfig(55, version as number);
     for (const name of ['ANTHROPIC_API_KEY', 'CODEX_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
-    const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
+    await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
+    const launch = createLauncher(deps);
     const dispatch = createBenchmarkDispatch({ installationId: 55, repositoryId: 9, commitAvailable: async () => true, store, launch,
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true });
     const arm = (agent: string, judged: boolean) => ({ baseSha: 'a'.repeat(40), repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', agent,
@@ -606,7 +610,8 @@ describe('the launcher', () => {
     await store.markConfigReady(55, version as number);
     await store.activateConfig(55, version as number);
     // No agent key is set: a validation needs none.
-    const launch = createLauncher({ ...deps, benchmarkInstallationId: 55 });
+    await store.setTenantBenchmark(55, { repositoryId: 9, repository: 'acme/web', enabledAt: '', enabledBy: 'pat' });
+    const launch = createLauncher(deps);
     const [base, reference] = ['b'.repeat(40), 'c'.repeat(40)];
     const validation = createBenchmarkValidation({ installationId: 55, repositoryId: 9, store, launch,
       readConfig: async () => stringify(published),

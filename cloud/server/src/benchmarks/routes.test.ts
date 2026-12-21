@@ -10,8 +10,6 @@ import { beforeAll, describe, expect, it } from 'vitest';
 let handler: (event: APIGatewayProxyEvent) => Promise<APIGatewayProxyResult>;
 
 beforeAll(async () => {
-  process.env.BENCHMARK_INSTALLATION_ID = '55';
-  process.env.BENCHMARK_REPOSITORY_ID = '9';
   ({ handler } = (await import('../webhook-lambda.js')) as unknown as { handler: typeof handler });
 });
 
@@ -32,5 +30,13 @@ describe('benchmark routes (#241)', () => {
     const res = await handler(event('/api/benchmark/catalog', 'GET', { 'X-Api-Key': 'sk-not-an-updraft-key-0123456789' }));
     expect(res.statusCode).toBe(401);
     expect(res.body).not.toContain('sk-not');
+  });
+
+  it('checks the key on every benchmark route, whichever installation turned benchmarks on', async () => {
+    for (const [resource, method] of [['/api/benchmark/jobs', 'POST'], ['/api/benchmark/validations', 'POST'], ['/api/benchmark/validations/{validationId}', 'GET']] as const) {
+      const res = await handler(event(resource, method));
+      expect(res.statusCode).toBe(401);
+      expect(JSON.parse(res.body)).toEqual({ disposition: 'unauthorized' });
+    }
   });
 });

@@ -191,8 +191,10 @@ export interface BenchmarkKey {
 }
 export interface BenchmarkKeysView {
   keys: BenchmarkKey[];
-  /** This installation is the stack's benchmark installation: only its keys are accepted. */
+  /** Benchmarks are on: the installation has a benchmark repository, and its keys are accepted. */
   enabled: boolean;
+  /** The repository reserved for benchmark jobs; absent while benchmarks are off. */
+  benchmark?: { repositoryId: number; repository: string; enabledAt: string; enabledBy: string };
   max: number;
   scopes: BenchmarkScope[];
 }
@@ -1073,6 +1075,8 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
       request<RoutinesView>(`/installations/${installationId}/routines/${encodeURIComponent(ruleId)}`, { method: 'DELETE' }),
     benchmarkKeys: (installationId: number) => request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys`),
     /** The answer's `plaintext` is the only time the key is ever shown. */
+    setBenchmarkRepository: (installationId: number, repositoryId: number | null) =>
+      request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-repository`, { method: 'PUT', body: JSON.stringify({ repositoryId }) }),
     createBenchmarkKey: (installationId: number, input: { name: string; scopes: BenchmarkScope[] }) =>
       request<BenchmarkKeysView & { key: BenchmarkKey; plaintext: string }>(`/installations/${installationId}/benchmark-keys`, { method: 'POST', body: JSON.stringify(input) }),
     mcpKeys: () => request<McpKeysView>('/mcp-keys'),

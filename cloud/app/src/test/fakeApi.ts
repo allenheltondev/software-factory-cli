@@ -44,6 +44,7 @@ export function fakeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     removeRoutine: vi.fn(),
     benchmarkKeys: vi.fn(),
     createBenchmarkKey: vi.fn(),
+    setBenchmarkRepository: vi.fn(),
     revokeBenchmarkKey: vi.fn(),
     mcpKeys: vi.fn(),
     createMcpKey: vi.fn(),

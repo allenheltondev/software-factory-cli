@@ -89,6 +89,7 @@ export type FlowErrorCode =
   | 'invalid_routine'
   // Benchmark API keys (benchmarks/key-service.ts).
   | 'invalid_benchmark_key'
+  | 'invalid_benchmark_repository'
   | 'invalid_mcp_key'
   | 'sign_in_again'
   | 'benchmark_unavailable';

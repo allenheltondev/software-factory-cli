@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DynamoDBClient, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import type { Store } from '../store/store.js';
+import type { Store, TenantBenchmark } from '../store/store.js';
 
 /**
  * Benchmark API keys (#241): per-installation keys a benchmark harness sends as `x-api-key` to
@@ -162,7 +162,7 @@ export function createDynamoBenchmarkKeyStore(tableName: string, client = Dynamo
 }
 
 export type BenchmarkAuth =
-  | { ok: true; installationId: number; keyId: string }
+  | { ok: true; installationId: number; keyId: string; benchmark: TenantBenchmark }
   | { ok: false; status: 401; body: { disposition: 'unauthorized' } }
   | { ok: false; status: 403; body: { disposition: 'installation_not_enabled' } | { disposition: 'scope_missing'; scope: BenchmarkScope } };
 
@@ -177,14 +177,15 @@ const TOUCH_EVERY_MS = 60_000;
 
 /**
  * Checks a benchmark request's key. 401 for a missing, malformed, unknown or revoked key, or one
- * whose installation was uninstalled; 403 for a valid key of an installation that is not the
- * benchmark installation (`installation_not_enabled`) or without the route's scope
- * (`scope_missing`, with the `scope` it needs). The key is never logged or returned.
+ * whose installation was uninstalled; 403 for a valid key of an installation with benchmarks off
+ * (no benchmark repository: `installation_not_enabled`) or without the route's scope
+ * (`scope_missing`, with the `scope` it needs). The key is never logged or returned. On success it
+ * names the key's installation and its benchmark repository, the only ones the request may reach.
  */
 export async function authenticateBenchmarkKey(
   raw: string | undefined,
   scope: BenchmarkScope,
-  deps: { keys: BenchmarkKeyStore; tenants: Pick<Store, 'getTenant'>; installationId: number; now?: () => number; logError?: (err: unknown) => void },
+  deps: { keys: BenchmarkKeyStore; tenants: Pick<Store, 'getTenant'>; now?: () => number; logError?: (err: unknown) => void },
 ): Promise<BenchmarkAuth> {
   const unauthorized = { ok: false as const, status: 401 as const, body: { disposition: 'unauthorized' as const } };
   const parsed = raw ? parseBenchmarkKey(raw.trim()) : null;
@@ -197,11 +198,11 @@ export async function authenticateBenchmarkKey(
   // Strongly consistent: an uninstall just committed refuses the key at once (its rows linger on a TTL).
   const tenant = await deps.tenants.getTenant(parsed.installationId, { consistent: true });
   if (!tenant || tenant.disabledReason === 'uninstalled') return unauthorized;
-  if (parsed.installationId !== deps.installationId) return { ok: false, status: 403, body: { disposition: 'installation_not_enabled' } };
+  if (!tenant.benchmark) return { ok: false, status: 403, body: { disposition: 'installation_not_enabled' } };
   if (!row.scopes.includes(scope)) return { ok: false, status: 403, body: { disposition: 'scope_missing', scope } };
   const now = (deps.now ?? Date.now)();
   if (!row.lastUsedAt || now - Date.parse(row.lastUsedAt) >= TOUCH_EVERY_MS) {
     await deps.keys.touch(parsed.installationId, parsed.keyId, new Date(now).toISOString()).catch((err) => deps.logError?.(err));
   }
-  return { ok: true, installationId: parsed.installationId, keyId: parsed.keyId };
+  return { ok: true, installationId: parsed.installationId, keyId: parsed.keyId, benchmark: tenant.benchmark };
 }

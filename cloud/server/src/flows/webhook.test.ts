@@ -32,7 +32,7 @@ const installation = (suspendedAt: string | null): GitHubInstallation => ({
 
 /** `github` says what GitHub reports for installation 55 right now: an installation, gone (null), or an error. */
 async function setup(github: { current: GitHubInstallation | null | Error } = { current: installation(null) }, launch?: Launcher,
-  routing: Pick<Parameters<typeof createWebhookHandler>[0], 'routines' | 'benchmarkInstallationId' | 'queueEvents' | 'mentions'> = {}) {
+  routing: Pick<Parameters<typeof createWebhookHandler>[0], 'routines' | 'queueEvents' | 'mentions'> = {}) {
   const store = createMemoryStore();
   await store.putTenantWithMember(tenant, {
     installationId: 55,
@@ -79,14 +79,11 @@ describe('verifySignature', () => {
 });
 
 describe('webhook', () => {
-  it.each([
-    { label: 'Updraft:Benchmark', installationId: undefined },
-    { label: 'updraft', installationId: 55 },
-  ])('fences ordinary dispatch for $label when the benchmark installation is $installationId', async ({ label, installationId }) => {
+  it('fences ordinary dispatch for the reserved benchmark label', async () => {
     const launch = vi.fn<Launcher>(async () => ({ status: 202, disposition: 'launched' }));
     const routines = vi.fn(async () => null);
-    const { deliver } = await setup(undefined, launch, { routines, ...(installationId ? { benchmarkInstallationId: installationId } : {}) });
-    expect(await deliver('issues', { action: 'labeled', installation: { id: 55 }, issue: { number: 12 }, label: { name: label } }))
+    const { deliver } = await setup(undefined, launch, { routines });
+    expect(await deliver('issues', { action: 'labeled', installation: { id: 55 }, issue: { number: 12 }, label: { name: 'Updraft:Benchmark' } }))
       .toMatchObject({ body: { disposition: 'not_dispatched' } });
     expect(routines).not.toHaveBeenCalled();
     expect(launch).not.toHaveBeenCalled();

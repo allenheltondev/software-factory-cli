@@ -42,6 +42,7 @@ async function setup() {
       { installationId: id, sub: 'u1', role: 'owner', githubUserId: 1, githubLogin: 'pat', addedAt: '' },
     );
   }
+  await store.setTenantBenchmark(BENCH, { repositoryId: 5501, repository: 'acme55/sandbox', enabledAt: '', enabledBy: 'pat' });
   const keys = memoryKeys();
   const member = (id: number) => {
     if (id !== BENCH && id !== OTHER) throw new FlowError('not_authorized', 403, 'You are not a member of that installation');
@@ -50,8 +51,15 @@ async function setup() {
   const github = {
     configContext: vi.fn(async () => { throw new Error('GitHub is unavailable'); }),
     member: async (_c: Caller, id: number) => { member(id); return { githubLogin: 'pat', tenant: await store.getTenant(id) } as never; },
+    repositories: vi.fn(async (_c: Caller, id: number) => {
+      member(id);
+      return { tenant: { status: 'active' }, repositories: [
+        { id: id * 100 + 1, fullName: `acme${id}/sandbox`, private: true, htmlUrl: '' },
+        { id: id * 100 + 2, fullName: `acme${id}/app`, private: false, htmlUrl: '' },
+      ] } as never;
+    }),
   };
-  const service = createBenchmarkKeyService({ keys, github, benchmarkInstallationId: BENCH, now: () => NOW });
+  const service = createBenchmarkKeyService({ keys, github, store, now: () => NOW });
   const errors: unknown[] = [];
   const app = createApp({ resolveCaller: () => caller, benchmarkKeys: service, logError: (e) => errors.push(e) });
   const create = (body: unknown, id = BENCH) =>
@@ -59,8 +67,10 @@ async function setup() {
   const list = (id = BENCH) => app.request(`/api/v1/installations/${id}/benchmark-keys`);
   const revoke = (keyId: string, id = BENCH) => app.request(`/api/v1/installations/${id}/benchmark-keys/${keyId}`, { method: 'DELETE' });
   const auth = (raw: string | undefined, scope: Parameters<typeof authenticateBenchmarkKey>[1], now = NOW) =>
-    authenticateBenchmarkKey(raw, scope, { keys, tenants: store, installationId: BENCH, now: () => now });
-  return { store, keys, app, create, list, revoke, auth, errors, github };
+    authenticateBenchmarkKey(raw, scope, { keys, tenants: store, now: () => now });
+  const setRepository = (repositoryId: unknown, id = BENCH) =>
+    app.request(`/api/v1/installations/${id}/benchmark-repository`, { method: 'PUT', body: JSON.stringify({ repositoryId }), headers: { 'content-type': 'application/json' } });
+  return { store, keys, app, create, list, revoke, auth, errors, github, setRepository };
 }
 
 describe('benchmark API keys in the console (#241)', () => {
@@ -86,7 +96,7 @@ describe('benchmark API keys in the console (#241)', () => {
     expect(JSON.parse(listed)).toMatchObject({ enabled: true, max: MAX_BENCHMARK_KEYS, keys: [{ name: 'Nimbus', prefix: body.key.prefix, createdBy: 'pat', createdAt: new Date(NOW).toISOString() }] });
   });
 
-  it('refuses bad names and scopes, keys past the cap, and keys for an installation that is not the benchmark installation', async () => {
+  it('refuses bad names and scopes, keys past the cap, and keys for an installation with benchmarks off', async () => {
     const { create } = await setup();
     expect((await create({ name: '', scopes: ['benchmark:read'] })).status).toBe(400);
     expect((await create({ name: 'x', scopes: [] })).status).toBe(400);
@@ -121,12 +131,38 @@ describe('benchmark API keys in the console (#241)', () => {
   it('revokes a key at once: it is then refused as unknown (401)', async () => {
     const { create, revoke, list, auth } = await setup();
     const { plaintext, key } = await (await create({ name: 'Nimbus', scopes: ['benchmark:read'] })).json() as { plaintext: string; key: { keyId: string } };
-    expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: true, installationId: BENCH });
+    expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: true, installationId: BENCH, benchmark: { repositoryId: 5501, repository: 'acme55/sandbox' } });
     expect((await revoke(key.keyId)).status).toBe(200);
     expect((await (await list()).json() as { keys: unknown[] }).keys).toEqual([]);
     expect(await auth(plaintext, 'benchmark:read')).toEqual({ ok: false, status: 401, body: { disposition: 'unauthorized' } });
     expect((await revoke(key.keyId)).status).toBe(404);
     expect((await revoke('not-a-key-id')).status).toBe(404);
+  });
+});
+
+describe('turning benchmarks on for an installation', () => {
+  it('turns them on with one of the installation\'s repositories, and off again', async () => {
+    const { setRepository, list, store } = await setup();
+    expect(await (await list(OTHER)).json()).toMatchObject({ enabled: false });
+    expect((await (await list(OTHER)).json() as Record<string, unknown>).benchmark).toBeUndefined();
+    const on = await setRepository(6601, OTHER);
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ enabled: true, benchmark: { repositoryId: 6601, repository: 'acme66/sandbox', enabledBy: 'pat', enabledAt: new Date(NOW).toISOString() } });
+    expect((await store.getTenant(OTHER))?.benchmark?.repositoryId).toBe(6601);
+    const off = await setRepository(null, OTHER);
+    expect(await off.json()).toMatchObject({ enabled: false });
+    expect((await store.getTenant(OTHER))?.benchmark).toBeUndefined();
+  });
+
+  it('refuses a repository the App cannot reach on that installation, a malformed choice, and a non-member', async () => {
+    const { setRepository, store } = await setup();
+    const unknown = await setRepository(5501, OTHER);
+    expect(unknown.status).toBe(400);
+    expect(await unknown.json()).toMatchObject({ error: 'invalid_benchmark_repository' });
+    expect((await setRepository('6601', OTHER)).status).toBe(400);
+    expect((await setRepository(0, OTHER)).status).toBe(400);
+    expect((await setRepository(7701, 77)).status).toBe(403);
+    expect((await store.getTenant(OTHER))?.benchmark).toBeUndefined();
   });
 });
 
@@ -153,11 +189,13 @@ describe('benchmark API key authentication (#241)', () => {
     expect(await auth(plaintext, 'benchmark:validate')).toEqual({ ok: false, status: 403, body: { disposition: 'scope_missing', scope: 'benchmark:validate' } });
   });
 
-  it('refuses a valid key of another installation (403 installation_not_enabled), and one whose installation was uninstalled (401)', async () => {
-    const { store, keys, auth } = await setup();
-    // A key another installation holds (created while it was the benchmark installation, say).
-    const other = createBenchmarkKeyService({ keys, github: { member: async () => ({ githubLogin: 'pat', tenant: await store.getTenant(OTHER) }) as never }, benchmarkInstallationId: OTHER });
-    const { plaintext } = await other.create(caller, OTHER, { name: 'old', scopes: ['benchmark:read', 'benchmark:dispatch', 'benchmark:validate'] });
+  it('refuses a valid key of an installation that turned benchmarks off (403 installation_not_enabled), and one whose installation was uninstalled (401)', async () => {
+    const { store, auth, create, setRepository } = await setup();
+    // A key made while OTHER had benchmarks on, then turned off.
+    expect((await setRepository(6601, OTHER)).status).toBe(200);
+    const { plaintext } = await (await create({ name: 'old', scopes: ['benchmark:read', 'benchmark:dispatch', 'benchmark:validate'] }, OTHER)).json() as { plaintext: string };
+    expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: true, installationId: OTHER, benchmark: { repositoryId: 6601 } });
+    expect((await setRepository(null, OTHER)).status).toBe(200);
     expect(await auth(plaintext, 'benchmark:read')).toEqual({ ok: false, status: 403, body: { disposition: 'installation_not_enabled' } });
     // Pointing the key at the benchmark installation's id does not help: the secret is the other row's.
     expect(await auth(plaintext.replace(`updraft_bk_${OTHER}_`, `updraft_bk_${BENCH}_`), 'benchmark:read')).toMatchObject({ status: 401 });

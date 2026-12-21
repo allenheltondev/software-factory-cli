@@ -55,9 +55,32 @@ describe('BenchmarkKeysPage', () => {
     await waitFor(() => expect(screen.queryByTestId(`benchmark-key-${KEY.keyId}`)).toBeNull());
   });
 
-  it('says when benchmarks are not enabled for the installation and offers no form', async () => {
-    show(fakeApi({ benchmarkKeys: vi.fn().mockResolvedValue(view({ enabled: false })) }));
-    expect(await screen.findByTestId('benchmark-keys-off')).toHaveTextContent('not enabled');
+  it('turns benchmarks on with a chosen repository, offering no key form until then', async () => {
+    const setBenchmarkRepository = vi.fn().mockResolvedValue(view({ benchmark: { repositoryId: 902, repository: 'acme/sandbox', enabledAt: new Date().toISOString(), enabledBy: 'pat' } }));
+    const repositories = vi.fn().mockResolvedValue({ tenant: {}, repositories: [
+      { id: 901, fullName: 'acme/app', private: false, htmlUrl: '' },
+      { id: 902, fullName: 'acme/sandbox', private: true, htmlUrl: '' },
+    ] });
+    show(fakeApi({ benchmarkKeys: vi.fn().mockResolvedValue(view({ enabled: false })), repositories, setBenchmarkRepository }));
+    expect(await screen.findByTestId('benchmark-keys-off')).toHaveTextContent('Benchmarks are off');
     expect(screen.queryByRole('button', { name: 'Create key' })).toBeNull();
+    const user = userEvent.setup();
+    const select = screen.getByRole('combobox', { name: 'Benchmark repository' });
+    await waitFor(() => expect(select).toBeEnabled());
+    expect(within(select).getByRole('option', { name: 'acme/app (public)' })).toBeInTheDocument();
+    await user.selectOptions(select, '902');
+    await user.click(screen.getByRole('button', { name: 'Turn on benchmarks' }));
+    expect(setBenchmarkRepository).toHaveBeenCalledWith(55, 902);
+    expect(await screen.findByTestId('benchmark-repository')).toHaveTextContent('Benchmarks are on, in acme/sandbox');
+    expect(screen.getByRole('button', { name: 'Create key' })).toBeInTheDocument();
+  });
+
+  it('turns benchmarks off', async () => {
+    const setBenchmarkRepository = vi.fn().mockResolvedValue(view({ enabled: false }));
+    show(fakeApi({ benchmarkKeys: vi.fn().mockResolvedValue(view({ benchmark: { repositoryId: 902, repository: 'acme/sandbox', enabledAt: new Date().toISOString(), enabledBy: 'pat' } })),
+      repositories: vi.fn().mockResolvedValue({ tenant: {}, repositories: [] }), setBenchmarkRepository }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Turn benchmarks off' }));
+    expect(setBenchmarkRepository).toHaveBeenCalledWith(55, null);
+    expect(await screen.findByTestId('benchmark-keys-off')).toBeInTheDocument();
   });
 });

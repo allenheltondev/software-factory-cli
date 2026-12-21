@@ -93,6 +93,15 @@ describe('Claude Code scheduled-task API triggers', () => {
     expect(notifyRun).toHaveBeenCalledOnce();
   });
 
+  it('runs no routine on the installation\'s benchmark repository', async () => {
+    const rules = memoryRules(); await rules.put(55, rule);
+    const fetchImpl = vi.fn();
+    const store = { ...memoryDispatchStore(), getTenant: async () => ({ status: 'active', benchmark: { repositoryId: event.repository.id } }) };
+    const route = createRoutineDispatcher({ rules, store: store as never, readToken: async () => token, fetchImpl });
+    expect(await route({ installationId: 55, deliveryId: 'd', eventName: 'issues', payload: event })).toBeNull();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('does not retry ambiguous errors because a fire may have succeeded remotely', async () => {
     const rules = memoryRules(); await rules.put(55, rule);
     const fetchImpl = vi.fn().mockRejectedValue(new Error('socket timeout'));
