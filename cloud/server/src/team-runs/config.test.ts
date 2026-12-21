@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { configSchema } from '../../../../src/config/schema.js';
-import { TEAM_RUN_LABEL, TeamRunError, isRunKey, jobTagsOf, pinTeamRunConfig, teamRunIdentityOf, teamRunJobIds, teamRunTagsOf } from './config.js';
+import { TEAM_RUN_LABEL, TeamRunError, isRunKey, jobTagsOf, pinTeamRunConfig, storedPinnedBaseShaOf, storedTeamRunOf, teamRunIdentityOf, teamRunJobIds, teamRunTagsOf } from './config.js';
 
 const published = () => configSchema.parse({
   version: 1,
@@ -19,6 +19,34 @@ const published = () => configSchema.parse({
     },
     'owner/elsewhere': { id: 2, workflows: [{ id: 'build', action: 'build', pool: 'builders', trigger: { event: 'issue.labeled', label: 'updraft:ready' } }] },
   },
+});
+
+describe('a job stored before team runs', () => {
+  it('is read as the team run it was', () => {
+    expect(storedTeamRunOf({ benchmark: { runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha', trial: 2 } })).toEqual({
+      runKey: 'pilot:task-1:2', team: 'alpha', tags: { benchmarkId: 'pilot', taskId: 'task-1', trial: 2 },
+      legacy: { runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha', trial: 2 },
+    });
+    // No trial was the first; no team was the per-agent dispatch, named by its arm.
+    const arm = storedTeamRunOf({ benchmark: { runId: 'pilot', caseId: 'task-1', arm: 'fast' } })!;
+    expect(arm).toMatchObject({ runKey: 'pilot:task-1:1', team: 'fast', tags: { benchmarkId: 'pilot', taskId: 'task-1' } });
+    expect(jobTagsOf(arm)).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', arm: 'fast' });
+  });
+
+  it('is not one when its identity is not whole, and a team run identity wins', () => {
+    for (const benchmark of [undefined, null, 'x', [], {}, { runId: 'pilot', caseId: 'task-1' }, { runId: 'pilot', caseId: 'task-1', arm: 'a b' },
+      { runId: 'pilot', caseId: 'task-1', arm: 'a', team: 7 }, { runId: 'pilot', caseId: 'task-1', arm: 'a', trial: 0 }, { runId: 'pilot', caseId: 'task-1', arm: 'a', trial: 21 }]) {
+      expect(storedTeamRunOf({ benchmark })).toBeUndefined();
+    }
+    const stored = storedTeamRunOf({ teamRun: { runKey: 'r1', team: 'beta' }, benchmark: { runId: 'pilot', caseId: 'task-1', arm: 'alpha' } });
+    expect(stored).toEqual({ runKey: 'r1', team: 'beta', tags: {} });
+  });
+
+  it('keeps the commit it was pinned to', () => {
+    expect(storedPinnedBaseShaOf({ benchmarkBaseSha: 'a'.repeat(40) })).toBe('a'.repeat(40));
+    expect(storedPinnedBaseShaOf({ pinnedBaseSha: 'b'.repeat(40), benchmarkBaseSha: 'a'.repeat(40) })).toBe('b'.repeat(40));
+    expect(storedPinnedBaseShaOf({ benchmarkBaseSha: 7 })).toBeUndefined();
+  });
 });
 
 describe('team run configuration', () => {

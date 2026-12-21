@@ -24,6 +24,20 @@ export interface TeamRunIdentity {
   team: string;
   /** The caller's tags, kept as given and reported by Job Finished. Updraft reads none of them. */
   tags: TeamRunTags;
+  /**
+   * A job started as a benchmark job, before team runs: its stored identity, as it was. Such a job
+   * keeps the state, config and event tags it was started with (storedTeamRunOf).
+   */
+  legacy?: LegacyBenchmarkIdentity;
+}
+
+/** The identity benchmark jobs were stored under before team runs. Read, never written. */
+export interface LegacyBenchmarkIdentity {
+  runId: string;
+  caseId: string;
+  arm: string;
+  trial?: number;
+  team?: string;
 }
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -62,8 +76,47 @@ export function teamRunIdentityOf(raw: unknown): TeamRunIdentity | undefined {
   return { runKey, team, tags: kept };
 }
 
-/** A team run job's tags as Job Finished reports them: the caller's, and the team that wrote the code. */
+const LEGACY_MAX_TRIAL = 20;
+
+function legacyIdentityOf(raw: unknown): LegacyBenchmarkIdentity | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const { runId, caseId, arm, trial, team } = raw as Record<string, unknown>;
+  if (!isTeamRunId(runId) || !isTeamRunId(caseId) || !isTeamRunId(arm)) return undefined;
+  if (team !== undefined && !isTeamRunId(team)) return undefined;
+  if (trial !== undefined && (typeof trial !== 'number' || !Number.isInteger(trial) || trial < 1 || trial > LEGACY_MAX_TRIAL)) return undefined;
+  return { runId, caseId, arm, ...(trial !== undefined ? { trial } : {}), ...(team !== undefined ? { team } : {}) };
+}
+
+/**
+ * The team run a stored job or job summary belongs to. A row written before team runs has a
+ * `benchmark` identity and no `teamRun`: it is read as the team run it was, so a job queued or
+ * retained across the change keeps its private state, its pinned commit and its event tags.
+ */
+export function storedTeamRunOf(item: { teamRun?: unknown; benchmark?: unknown }): TeamRunIdentity | undefined {
+  const current = teamRunIdentityOf(item.teamRun);
+  if (current) return current;
+  const legacy = legacyIdentityOf(item.benchmark);
+  if (!legacy) return undefined;
+  return {
+    runKey: `${legacy.runId}:${legacy.caseId}:${legacy.trial ?? 1}`,
+    team: legacy.team ?? legacy.arm,
+    tags: { benchmarkId: legacy.runId, taskId: legacy.caseId, ...(legacy.trial !== undefined ? { trial: legacy.trial } : {}) },
+    legacy,
+  };
+}
+
+/** The commit a stored job is pinned to, under its name now or its name before team runs. */
+export function storedPinnedBaseShaOf(item: { pinnedBaseSha?: unknown; benchmarkBaseSha?: unknown }): string | undefined {
+  if (typeof item.pinnedBaseSha === 'string') return item.pinnedBaseSha;
+  return typeof item.benchmarkBaseSha === 'string' ? item.benchmarkBaseSha : undefined;
+}
+
+/**
+ * A team run job's tags as Job Finished reports them: the caller's, and the team that wrote the
+ * code. A job of the per-agent benchmark dispatch of old had an `arm` and no team.
+ */
 export function jobTagsOf(identity: TeamRunIdentity): TeamRunTags {
+  if (identity.legacy && identity.legacy.team === undefined) return { ...identity.tags, arm: identity.legacy.arm };
   return { ...identity.tags, team: identity.team };
 }
 

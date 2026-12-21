@@ -90,8 +90,9 @@ export function jobPaths(job: Pick<Job, 'installationId' | 'configVersion' | 'de
     configPrefix: configPrefix(job.installationId, job.configVersion),
     resultKeyPrefix: `${base}results/${job.deliveryId}/`,
     // A team run's job keeps its own state and reads its own copy of the config (team-runs/config.ts).
-    stateKey: job.teamRun ? `${base}state/team-runs/${job.deliveryId}/state.db` : `${base}state/state.db`,
-    ...(job.teamRun ? { teamRunConfigKey: `${base}events/${job.deliveryId}/team-run-config.yaml` } : {}),
+    // One started as a benchmark job, before team runs, has them where they were put then.
+    stateKey: job.teamRun ? `${base}state/${job.teamRun.legacy ? 'benchmark' : 'team-runs'}/${job.deliveryId}/state.db` : `${base}state/state.db`,
+    ...(job.teamRun ? { teamRunConfigKey: `${base}events/${job.deliveryId}/${job.teamRun.legacy ? 'benchmark' : 'team-run'}-config.yaml` } : {}),
   };
 }
 

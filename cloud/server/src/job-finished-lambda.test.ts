@@ -99,12 +99,29 @@ describe('finished job enrichment', () => {
       quality: { startingSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' },
     });
     expect(event?.tags).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', trial: 2, cohort: 'nightly', team: 'alpha' });
-    // A team run without tags still names its team; a job that is no team run's has no tags, and
-    // neither has one stored under the removed benchmark identity.
+    // A team run without tags still names its team; a job that is no team run's has no tags.
     const [bare] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: { ...row, teamRun: { M: { runKey: S('r1'), team: S('alpha') } } } } }], 'test', async () => true);
     expect(bare?.tags).toEqual({ team: 'alpha' });
     expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('tags');
-    expect(jobFinishedDetail({ ...row, benchmark: { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('fast') } } }, 'test')).not.toHaveProperty('tags');
+    expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('benchmark');
+  });
+
+  it('still classifies a job kept from before team runs as the benchmark job it was', () => {
+    const S = (s: string) => ({ S: s });
+    // A summary written by the benchmark routes: finishing now, or replayed by an admin, it is
+    // reported with the tags it had, so the reader never files it as a production job.
+    const team = { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('alpha'), team: S('alpha'), trial: { N: '2' } } };
+    const event = jobFinishedDetail({ ...row, benchmark: team, benchmarkBaseSha: S('a'.repeat(40)) }, 'test');
+    expect(event?.tags).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', team: 'alpha', trial: 2 });
+    expect(event?.benchmark).toEqual({ runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha', trial: 2 });
+    expect(event).toHaveProperty('ran');
+    // The per-agent dispatch before teams had an arm and no team.
+    const arm = jobFinishedDetail({ ...row, benchmark: { M: { runId: S('pilot'), caseId: S('task-1'), arm: S('fast') } } }, 'test');
+    expect(arm?.tags).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', arm: 'fast' });
+    // A row with both is a team run's: what it is stored as now wins.
+    const both = jobFinishedDetail({ ...row, benchmark: team, teamRun: { M: { runKey: S('r1'), team: S('beta') } } }, 'test');
+    expect(both?.tags).toEqual({ team: 'beta' });
+    expect(both).not.toHaveProperty('benchmark');
   });
 });
 

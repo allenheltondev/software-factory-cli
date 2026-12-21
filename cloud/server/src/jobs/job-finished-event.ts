@@ -1,5 +1,5 @@
 import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
-import { jobTagsOf, teamRunIdentityOf } from '../team-runs/config.js';
+import { jobTagsOf, storedTeamRunOf } from '../team-runs/config.js';
 
 /**
  * Job Finished events (v1, cloud/README.md): what a finished tenant job summary is sent as.
@@ -49,7 +49,8 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
   const detail = row.detail?.M ?? {};
   const steps = stepsOf(value(detail.steps));
   const telemetry = telemetryOf(value(detail.telemetry))?.totals;
-  const teamRun = teamRunIdentityOf(value(row.teamRun));
+  // A row kept from before team runs has its `benchmark` identity: tagged as it was then.
+  const teamRun = storedTeamRunOf({ teamRun: value(row.teamRun), benchmark: value(row.benchmark) });
   const quality = qualityOf(value(detail.quality));
   return {
     schemaVersion: 1,
@@ -79,6 +80,7 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
       toolCalls: telemetry.toolCalls, toolErrors: telemetry.toolErrors, durationMs: telemetry.durationMs,
     },
     retriedAs: row.retriedAs?.S ?? null,
+    ...(teamRun?.legacy ? { benchmark: teamRun.legacy } : {}),
     // A team run job's tags (its caller's, as given, and its team), and what it ran with: the
     // commit it started from and the issue as its agent was given it. Which agents and models
     // wrote and reviewed the code is in `steps`.

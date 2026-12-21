@@ -827,5 +827,15 @@ describe('jobSessionPolicy', () => {
     const list = policy.Statement.find((s) => s.Action === 's3:ListBucket') as { Condition: { StringLike: { 's3:prefix': string[] } } };
     expect(list.Condition.StringLike['s3:prefix']).toEqual(['tenants/7/config/12/*', 'tenants/7/state/*']);
     expect(jobPaths({ installationId: 7, configVersion: 12, deliveryId: 'abc' }).configPrefix).toBe('tenants/7/config/12/');
+    // A job queued as a benchmark job before team runs still finds its private state and config.
+    const legacy = { runId: 'pilot', caseId: 'task-1', arm: 'alpha' };
+    expect(jobPaths({ installationId: 7, configVersion: 12, deliveryId: 'bench-1', teamRun: { runKey: 'pilot:task-1:1', team: 'alpha', tags: {}, legacy } })).toMatchObject({
+      stateKey: 'tenants/7/state/benchmark/bench-1/state.db',
+      teamRunConfigKey: 'tenants/7/events/bench-1/benchmark-config.yaml',
+    });
+    expect(jobPaths({ installationId: 7, configVersion: 12, deliveryId: 'team-1', teamRun: { runKey: 'r1', team: 'alpha', tags: {} } })).toMatchObject({
+      stateKey: 'tenants/7/state/team-runs/team-1/state.db',
+      teamRunConfigKey: 'tenants/7/events/team-1/team-run-config.yaml',
+    });
   });
 });

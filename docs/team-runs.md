@@ -196,3 +196,15 @@ are gone:
 - the stricter acceptance assessment of benchmark jobs (no added criteria, none waived);
 - everything built for grading inside Updraft: per-agent jobs, judges, hidden tests and case
   validations.
+
+Jobs started before the change keep working and keep their meaning:
+- A job stored as a benchmark job (a `benchmark` identity, a `benchmarkBaseSha`) is read as the
+  team run it was. One still queued starts from its pinned commit with its own state and
+  config, where they were put then; one that finishes, or whose event an admin replays, is
+  reported with the tags it had (`benchmarkId`, `taskId`, `team` or `arm`, `trial`) and its
+  `benchmark` field, so a reader never files it as a production job.
+- Job identities are not carried over. A job of the old routes was named from its benchmark,
+  task, team and trial; a team run's is named from its run key and team, and its pin is kept
+  under the run key. Sending an old benchmark's cells to `/api/team-runs` therefore starts new
+  jobs. The caller must not resume across the change: Nimbus refuses to, and says to run what
+  is left under a new benchmark id.

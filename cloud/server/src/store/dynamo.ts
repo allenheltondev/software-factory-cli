@@ -1,5 +1,5 @@
 import { destinationOf, jobTelemetrySnapshotOf, loopOf, routingOf, stepsOf, telemetryOf } from '../jobs/lifecycle.js';
-import { teamRunIdentityOf } from '../team-runs/config.js';
+import { storedPinnedBaseShaOf, storedTeamRunOf } from '../team-runs/config.js';
 import { nativePartition } from '../native/store.js';
 import { NATIVE_SLOT_HOLD_UNTIL } from '../native/route.js';
 import { jobLogins, managedWorkerId } from '../native/provider.js';
@@ -145,8 +145,8 @@ function toJobSummary(i: Record<string, unknown>): JobSummary {
   return {
     jobId: String(i.jobId),
     ...(i.stop && typeof i.stop === 'object' ? { stop: i.stop as JobStop } : {}),
-    ...(typeof i.pinnedBaseSha === 'string' ? { pinnedBaseSha: i.pinnedBaseSha } : {}),
-    ...(teamRunIdentityOf(i.teamRun) ? { teamRun: teamRunIdentityOf(i.teamRun) } : {}),
+    ...(storedPinnedBaseShaOf(i) ? { pinnedBaseSha: storedPinnedBaseShaOf(i) } : {}),
+    ...(storedTeamRunOf(i) ? { teamRun: storedTeamRunOf(i) } : {}),
     ...(i.executionMode === 'subscription' || i.executionMode === 'standard' ? { executionMode: i.executionMode } : {}),
     repository: String(i.repository),
     ...(typeof i.issue === 'number' ? { issue: i.issue } : {}),
@@ -811,8 +811,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(i.stop && typeof i.stop === 'object' ? { stop: i.stop as JobStop } : {}),
         ...(typeof i.resumeOf === 'string' ? { resumeOf: i.resumeOf } : {}),
         ...(typeof i.workflowIssue === 'number' ? { workflowIssue: i.workflowIssue } : {}),
-        ...(typeof i.pinnedBaseSha === 'string' ? { pinnedBaseSha: i.pinnedBaseSha } : {}),
-        ...(teamRunIdentityOf(i.teamRun) ? { teamRun: teamRunIdentityOf(i.teamRun) } : {}),
+        ...(storedPinnedBaseShaOf(i) ? { pinnedBaseSha: storedPinnedBaseShaOf(i) } : {}),
+        ...(storedTeamRunOf(i) ? { teamRun: storedTeamRunOf(i) } : {}),
         tokenHash: String(i.tokenHash),
         ...(i.native ? { native: i.native as Job['native'] } : {}),
         ...(i.onBehalfOf && typeof i.onBehalfOf === 'object' && typeof (i.onBehalfOf as Record<string, unknown>).actor === 'string' && typeof (i.onBehalfOf as Record<string, unknown>).via === 'string'
