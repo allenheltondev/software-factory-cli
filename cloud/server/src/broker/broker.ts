@@ -390,14 +390,24 @@ export function createBroker(deps: BrokerDeps) {
         );
       }
       // The models the job's agent keys may use, as their CLIs listed them after the job: kept per
-      // installation for its console and MCP server. Only for a key the job was handed, and only
-      // for a tenant still installed. Best effort, like the key's use.
+      // installation for its console and MCP server. Only for a key the job was handed, only for a
+      // tenant still installed, and only while the key is the value the job ran with: a key rotated
+      // after the job started is a newer value its listing says nothing about (as for the key's
+      // use). Each listing is kept with that key version. Best effort, like the key's use.
       const listed = agentModelsOf(detail, job.agentKeys ?? []);
-      if (listed.length && job.startedAt !== undefined) {
+      const startedAt = job.startedAt;
+      if (listed.length && startedAt !== undefined) {
         const tenant = await deps.store.getTenant(job.installationId).catch(() => null);
         if (tenant && tenant.disabledReason !== 'uninstalled') {
           const seenAt = new Date(now()).toISOString();
-          await Promise.all(listed.map((m) => deps.store.recordAgentModels(job.installationId, { ...m, seenAt, jobId: job.jobId }))).catch((err: unknown) =>
+          await Promise.all(listed.map(async (m) => {
+            const key = await deps.store.getAgentKeyMeta(job.installationId, SUPPORTED_AGENT_KEY_ENV[m.adapter as keyof typeof SUPPORTED_AGENT_KEY_ENV]);
+            if (!key || !(Date.parse(key.updatedAt) <= startedAt)) {
+              log({ jobId: job.jobId, warning: `not recording the ${m.adapter} models: the key was removed or rotated after the job started` });
+              return;
+            }
+            await deps.store.recordAgentModels(job.installationId, { ...m, seenAt, jobId: job.jobId, keyUpdatedAt: key.updatedAt });
+          })).catch((err: unknown) =>
             log({ jobId: job.jobId, warning: `could not record the agent models: ${(err as Error)?.name}` }),
           );
         }
@@ -558,11 +568,11 @@ const MAX_MODELS = 200;
  * version? } }`), each checked: an adapter that lists models and whose key the job was handed
  * (`agentKeys`), at most MAX_MODELS ids of model-id shape. Nothing else of the runner's is kept.
  */
-export function agentModelsOf(raw: unknown, agentKeys: readonly string[]): Omit<AgentModels, 'seenAt' | 'jobId'>[] {
+export function agentModelsOf(raw: unknown, agentKeys: readonly string[]): Omit<AgentModels, 'seenAt' | 'jobId' | 'keyUpdatedAt'>[] {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return [];
   const all = (raw as Record<string, unknown>).agentModels;
   if (typeof all !== 'object' || all === null || Array.isArray(all)) return [];
-  const out: Omit<AgentModels, 'seenAt' | 'jobId'>[] = [];
+  const out: Omit<AgentModels, 'seenAt' | 'jobId' | 'keyUpdatedAt'>[] = [];
   for (const [adapter, value] of Object.entries(all)) {
     if (!LISTED_ADAPTERS.has(adapter) || !Object.hasOwn(SUPPORTED_AGENT_KEY_ENV, adapter)) continue;
     if (!agentKeys.includes(SUPPORTED_AGENT_KEY_ENV[adapter as keyof typeof SUPPORTED_AGENT_KEY_ENV])) continue;
@@ -571,7 +581,7 @@ export function agentModelsOf(raw: unknown, agentKeys: readonly string[]): Omit<
     if (!Array.isArray(v.models)) continue;
     const models = [...new Set(v.models.filter((m): m is string => typeof m === 'string' && MODEL_ID.test(m)))].slice(0, MAX_MODELS);
     if (!models.length) continue;
-    const entry: Omit<AgentModels, 'seenAt' | 'jobId'> = { adapter, models };
+    const entry: Omit<AgentModels, 'seenAt' | 'jobId' | 'keyUpdatedAt'> = { adapter, models };
     if (typeof v.defaultModel === 'string' && models.includes(v.defaultModel)) entry.defaultModel = v.defaultModel;
     if (typeof v.version === 'string' && /^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$/.test(v.version)) entry.cliVersion = v.version;
     out.push(entry);

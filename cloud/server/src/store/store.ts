@@ -403,6 +403,11 @@ export interface AgentModels {
   /** When the job that listed them finished (ISO). */
   seenAt: string;
   jobId: string;
+  /**
+   * The version of the key they were listed with: the key's `updatedAt` ("last rotated") when the
+   * job used it. A listing made with an older key never replaces one made with a newer key.
+   */
+  keyUpdatedAt: string;
 }
 
 export interface TelemetryExport {
@@ -764,7 +769,10 @@ export interface Store {
   putRegistryPolicy(installationId: number, policy: RegistryPolicy, expected: number): Promise<'stored' | 'conflict' | 'uninstalled'>;
   /** How a job's export went; nothing when telemetry was never set up. */
   recordTelemetryExport(installationId: number, result: TelemetryExport): Promise<void>;
-  /** Keeps a job's model listing for an adapter, unless a newer one (by seenAt) is already kept. */
+  /**
+   * Keeps a job's model listing for an adapter, unless the one kept was made with a newer key
+   * (keyUpdatedAt), or with the same key by a job that finished later (seenAt).
+   */
   recordAgentModels(installationId: number, models: AgentModels): Promise<void>;
   /** The last model listing of each adapter, by adapter name. */
   listAgentModels(installationId: number): Promise<AgentModels[]>;
@@ -1635,7 +1643,8 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     async recordAgentModels(id, m) {
       const k = `${id}/${m.adapter}`;
       const kept = agentModels.get(k);
-      if (!tenants.has(id) || (kept && kept.seenAt > m.seenAt)) return;
+      if (!tenants.has(id)) return;
+      if (kept && (kept.keyUpdatedAt > m.keyUpdatedAt || (kept.keyUpdatedAt === m.keyUpdatedAt && kept.seenAt > m.seenAt))) return;
       agentModels.set(k, structuredClone(m));
     },
     async listAgentModels(id) {

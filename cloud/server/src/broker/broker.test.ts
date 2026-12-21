@@ -340,6 +340,8 @@ describe('the job broker', () => {
 
   it('keeps the Kiro models a finish reports for the installation, checked, only for a key the job was handed', async () => {
     const kiro = { ...job, agentKeys: ['KIRO_API_KEY'] };
+    const keyAt = new Date(NOW - 60_000).toISOString();
+    await store.putAgentKeyMeta(55, { name: 'KIRO_API_KEY', updatedAt: keyAt, updatedBy: 'pat' });
     await store.putJob(kiro);
     await handle({ action: 'start', jobId: kiro.jobId, token });
     await handle({ action: 'finish', jobId: kiro.jobId, token, outcome: 'succeeded', detail: { agentModels: {
@@ -348,7 +350,7 @@ describe('the job broker', () => {
       gemini: { models: ['x'] },
     } } });
     expect(await store.listAgentModels(55)).toEqual([
-      { adapter: 'kiro', models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: new Date(NOW).toISOString(), jobId: kiro.jobId },
+      { adapter: 'kiro', models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: new Date(NOW).toISOString(), jobId: kiro.jobId, keyUpdatedAt: keyAt },
     ]);
     // Not kept on the job's own record.
     expect(JSON.stringify((await store.getJobSummary(55, kiro.jobId))?.detail ?? {})).not.toContain('claude-sonnet');
@@ -357,9 +359,46 @@ describe('the job broker', () => {
     expect(agentModelsOf({ agentModels: { kiro: { models: ['m'], defaultModel: 'other', version: 'v 1' } } }, ['KIRO_API_KEY'])).toEqual([{ adapter: 'kiro', models: ['m'] }]);
     expect(agentModelsOf({ agentModels: [] }, ['KIRO_API_KEY'])).toEqual([]);
     // An older listing never replaces a newer one.
-    await store.recordAgentModels(55, { adapter: 'kiro', models: ['stale'], seenAt: new Date(NOW - 1000).toISOString(), jobId: 'job_old' });
+    await store.recordAgentModels(55, { adapter: 'kiro', models: ['stale'], seenAt: new Date(NOW - 1000).toISOString(), jobId: 'job_old', keyUpdatedAt: keyAt });
     expect((await store.listAgentModels(55))[0]!.models).toEqual(['auto', 'claude-sonnet-4.5']);
     expect(await store.listAgentModels(66)).toEqual([]);
+  });
+
+  it("keeps a listing with the key it was made with: a job handed key A that finishes after a job of key B never replaces B's list", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const at = (ms: number) => new Date(ms).toISOString();
+      vi.setSystemTime(NOW);
+      await store.putAgentKeyMeta(55, { name: 'KIRO_API_KEY', updatedAt: at(NOW - 60_000), updatedBy: 'pat' });
+      const a = { ...job, agentKeys: ['KIRO_API_KEY'] };
+      await store.putJob(a);
+      await handle({ action: 'start', jobId: a.jobId, token });
+      // Key B replaces key A while job A runs; job B starts with B and finishes first.
+      vi.setSystemTime(NOW + 1000);
+      await store.putAgentKeyMeta(55, { name: 'KIRO_API_KEY', updatedAt: at(NOW + 1000), updatedBy: 'pat' });
+      vi.setSystemTime(NOW + 2000);
+      const b = { ...a, jobId: 'job_abc12346', deliveryId: 'd-2' };
+      await store.putJob(b);
+      await handle({ action: 'start', jobId: b.jobId, token });
+      clock = NOW + 3000;
+      await handle({ action: 'finish', jobId: b.jobId, token, outcome: 'succeeded', detail: { agentModels: { kiro: { models: ['b-model'] } } } });
+      // Job A finishes last, with what key A listed: not recorded.
+      clock = NOW + 4000;
+      await handle({ action: 'finish', jobId: a.jobId, token, outcome: 'succeeded', detail: { agentModels: { kiro: { models: ['a-model'] } } } });
+      expect(await store.listAgentModels(55)).toEqual([{ adapter: 'kiro', models: ['b-model'], seenAt: at(NOW + 3000), jobId: b.jobId, keyUpdatedAt: at(NOW + 1000) }]);
+      // The store on its own never lets an older key's listing replace a newer key's, whatever finished later.
+      await store.recordAgentModels(55, { adapter: 'kiro', models: ['a-model'], seenAt: at(NOW + 9000), jobId: a.jobId, keyUpdatedAt: at(NOW - 60_000) });
+      expect((await store.listAgentModels(55))[0]!.models).toEqual(['b-model']);
+      // A removed key: a finishing job records nothing.
+      await store.deleteAgentKeyMeta(55, 'KIRO_API_KEY', (await store.getAgentKeyMeta(55, 'KIRO_API_KEY'))!);
+      const c = { ...a, jobId: 'job_abc12347', deliveryId: 'd-3' };
+      await store.putJob(c);
+      await handle({ action: 'start', jobId: c.jobId, token });
+      await handle({ action: 'finish', jobId: c.jobId, token, outcome: 'succeeded', detail: { agentModels: { kiro: { models: ['c-model'] } } } });
+      expect((await store.listAgentModels(55))[0]!.models).toEqual(['b-model']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the trace a finish reports, and records how the export went', async () => {

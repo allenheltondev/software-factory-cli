@@ -139,25 +139,28 @@ export function buildModelChoices(listing: ModelListing, current: string | undef
 }
 
 /**
- * For each enabled, usable agent whose CLI can list models (Kiro), offer the models it lists for
- * this user and save the choice as agents.<name>.model. A model already set in args is left alone.
+ * For each enabled agent whose CLI can list models (Kiro) and is usable here, offer the models it
+ * lists for this user and save the choice as agents.<name>.model. Usability is that of the CLI the
+ * agent runs: its agents.<name>.command when set (found by its own discovery), else the adapter's
+ * default. A model already set in args is left alone.
  */
 async function pickModels(ctx: CommandContext, s: Session, reports: AgentReport[]): Promise<void> {
   const list = ctx.listModels;
   if (!list) return;
   for (const [name, agent] of Object.entries(s.config.agents)) {
     const adapter = agent.adapter ?? name;
-    if (!canListModels(adapter) || !s.usable.has(name)) continue;
+    if (!canListModels(adapter) || agent.enabled === false) continue;
+    let report = reports.find((r) => r.adapter === adapter) ?? null;
+    if (agent.command) {
+      [report = null] = await ctx.discoverAgents({ adapters: [adapter], command: agent.command, baseDir: ctx.paths.configDir }).catch(() => []);
+    }
+    if (!report?.usable) continue;
     const profile = agentProfile(adapter, { args: agent.args, model: agent.model, effort: agent.effort });
     if (profile.model.source === 'args') {
       s.p.info(`${name}: model "${profile.model.value}" is set in agents.${name}.args; edit the args to change it.`);
       continue;
     }
-    let launch = reports.find((r) => r.adapter === adapter)?.launch ?? null;
-    if (agent.command) {
-      const [r] = await ctx.discoverAgents({ adapters: [adapter], command: agent.command, baseDir: ctx.paths.configDir }).catch(() => []);
-      launch = r?.launch ?? null;
-    }
+    const launch = report.launch;
     const listing = await s.p.spin(`Listing the models ${name} can use`, () => list(adapter, launch));
     if (listing.error) s.p.warn(`${name}: ${listing.error}. You can still type a model id.`);
     const { options, initialValue } = buildModelChoices(listing, agent.model);

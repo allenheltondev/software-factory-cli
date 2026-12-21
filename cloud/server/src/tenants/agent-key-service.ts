@@ -44,6 +44,8 @@ export interface AgentModelsView {
   /** When the job that listed them finished. */
   seenAt?: string;
   jobId?: string;
+  /** Whether the list was made with the key set now; false: an earlier or removed key's. */
+  listedWithCurrentKey?: boolean;
   /** What to know before relying on the list. */
   note: string;
 }
@@ -58,11 +60,17 @@ export function agentModelsView(provider: string, listed: AgentModels | undefine
     out.jobId = listed.jobId;
   }
   const env = SUPPORTED_AGENT_KEY_ENV[provider as keyof typeof SUPPORTED_AGENT_KEY_ENV] ?? provider;
-  out.note = !listed
-    ? `No job has listed ${provider} models yet. The list is recorded after a job finishes with ${env} set${key ? '' : ' (it is not set)'}; until then, type the model id.`
-    : key && key.updatedAt > listed.seenAt
-      ? `Listed before ${env} was last rotated: the new key may allow other models. The next job refreshes the list.`
-      : `As the ${provider} CLI listed them for this installation's key after its last job. Any id it accepts can be set; an agent without a model uses the CLI's default.`;
+  if (!listed) {
+    out.note = `No job has listed ${provider} models yet. The list is recorded after a job finishes with ${env} set${key ? '' : ' (it is not set)'}; until then, type the model id.`;
+    return out;
+  }
+  // The key version the list was made with: a row from before versions were kept has only seenAt.
+  out.listedWithCurrentKey = key !== undefined && key.updatedAt <= (listed.keyUpdatedAt || listed.seenAt);
+  out.note = !key
+    ? `Listed with a ${env} that has since been removed. Set the key; the next job refreshes the list.`
+    : !out.listedWithCurrentKey
+      ? `Listed with an earlier ${env}: the current key may allow other models. The next job refreshes the list.`
+      : `As the ${provider} CLI listed them for this installation's current key after its last job. Any id it accepts can be set; an agent without a model uses the CLI's default.`;
   return out;
 }
 

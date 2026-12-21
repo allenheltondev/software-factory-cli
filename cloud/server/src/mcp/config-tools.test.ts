@@ -266,13 +266,13 @@ describe('get_agent_models', () => {
     const before = data(await client.callTool({ name: 'get_agent_models', arguments: {} })) as { models: Array<Record<string, unknown>> };
     expect(before.models).toEqual([expect.objectContaining({ provider: 'kiro', keyConfigured: true, models: [], note: expect.stringMatching(/No job has listed kiro models yet/) })]);
 
-    await store.recordAgentModels(7, { adapter: 'kiro', models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: '2026-12-10T00:00:00.000Z', jobId: 'job_k1' });
+    await store.recordAgentModels(7, { adapter: 'kiro', models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: '2026-12-10T00:00:00.000Z', jobId: 'job_k1', keyUpdatedAt: '2026-12-01T00:00:00.000Z' });
     const after = data(await client.callTool({ name: 'get_agent_models', arguments: {} })) as { models: Array<Record<string, unknown>> };
-    expect(after.models).toEqual([{ provider: 'kiro', keyConfigured: true, models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: '2026-12-10T00:00:00.000Z', jobId: 'job_k1', note: expect.stringMatching(/as the kiro CLI listed them/i) }]);
+    expect(after.models).toEqual([{ provider: 'kiro', keyConfigured: true, models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: '2026-12-10T00:00:00.000Z', jobId: 'job_k1', listedWithCurrentKey: true, note: expect.stringMatching(/as the kiro CLI listed them/i) }]);
 
     // A key rotated after the listing: the note says the list may be out of date.
     await store.putAgentKeyMeta(7, { name: 'KIRO_API_KEY', updatedAt: '2026-12-15T00:00:00.000Z', updatedBy: 'pat' });
-    const rotated = data(await client.callTool({ name: 'get_agent_models', arguments: {} })) as { models: Array<{ note: string }> };
-    expect(rotated.models[0]!.note).toMatch(/before KIRO_API_KEY was last rotated/);
+    const rotated = data(await client.callTool({ name: 'get_agent_models', arguments: {} })) as { models: Array<{ note: string; listedWithCurrentKey: boolean }> };
+    expect(rotated.models[0]).toMatchObject({ listedWithCurrentKey: false, note: expect.stringMatching(/with an earlier KIRO_API_KEY/) });
   });
 });
