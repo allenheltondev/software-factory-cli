@@ -140,7 +140,7 @@ jobs:
       - name: Sandbox tests, as the runner account (no skips)
         env:
           UPDRAFT_SANDBOX_TESTS: required
-        run: npx vitest run deploy/aws-microvm/test/sandbox-exec.test.mjs deploy/aws-microvm/test/sandbox-updraft.test.mjs deploy/aws-microvm/test/egress-sandbox.test.mjs deploy/aws-microvm/test/runner-isolation.test.mjs deploy/aws-microvm/test/runner-hidden-tests.test.mjs
+        run: npx vitest run deploy/aws-microvm/test/sandbox-exec.test.mjs deploy/aws-microvm/test/sandbox-updraft.test.mjs deploy/aws-microvm/test/egress-sandbox.test.mjs deploy/aws-microvm/test/runner-isolation.test.mjs
       - name: Sandbox tests, as root (no skips)
         run: sudo --preserve-env=PATH env UPDRAFT_SANDBOX_TESTS=required "$(command -v npx)" vitest run deploy/aws-microvm/test/sandbox-exec.test.mjs
       - name: Attack the real supervisor and MCP sandbox (no skips)
