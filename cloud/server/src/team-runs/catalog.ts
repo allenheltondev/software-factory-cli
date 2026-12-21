@@ -11,6 +11,8 @@ export interface CatalogAgent {
   adapter: string;
   model?: string;
   effort?: string;
+  /** False: it is off, and writes no code. A team with no enabled agent is refused (`invalid_team`). */
+  enabled: boolean;
 }
 
 export interface CatalogWorkflow {
@@ -24,7 +26,7 @@ export interface CatalogWorkflow {
 
 export interface CatalogTeam {
   name: string;
-  /** Its enabled agents: a team run's code is written by these, taken in turn. */
+  /** Its agents, on or off: a team run's code is written by the enabled ones, taken in turn. */
   agents: CatalogAgent[];
 }
 
@@ -32,7 +34,7 @@ export interface TeamRunCatalog {
   status: 200;
   /** The active published config version: what a team run uses unless it names another. */
   configVersion: number;
-  /** The pools of the active config with an enabled agent: what a team run's `teams` can name. */
+  /** Every pool of the active config: a team run's `teams` can name each one with an enabled agent. */
   teams: CatalogTeam[];
   /** Every repository of the active config with its workflows: where a team run can start. */
   repositories: { repository: string; workflows: CatalogWorkflow[] }[];
@@ -93,8 +95,8 @@ export function createTeamRunCatalog(deps: TeamRunCatalogDeps) {
 
 function describe(config: UpdraftConfig, name: string): CatalogAgent | null {
   const agent = Object.hasOwn(config.agents, name) ? config.agents[name] : undefined;
-  if (!agent?.enabled) return null;
-  return { name, adapter: agent.adapter ?? name, ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort } : {}) };
+  if (!agent) return null;
+  return { name, adapter: agent.adapter ?? name, ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort } : {}), enabled: agent.enabled };
 }
 
 /** The repository's workflows a team run can use: every one (pinTeamRunConfig's own rule). */
@@ -104,9 +106,12 @@ export function catalogWorkflows(config: UpdraftConfig, repository: string): Cat
   return repo.workflows.map((workflow) => ({ id: workflowId(workflow), actors: allowedActorsFor(config, workflow) }));
 }
 
-/** The pools a team run can name: those with an enabled agent (pinTeamRunConfig's own rule). */
+/**
+ * Every pool of the config, whether or not a workflow routes to it: a team run is dispatched by
+ * pool name, so any pool it can name is here. One with no enabled agent is listed too, with its
+ * agents marked off, so a caller can say why a run of it is refused (pinTeamRunConfig).
+ */
 export function catalogTeams(config: UpdraftConfig): CatalogTeam[] {
   return Object.entries(config.pools)
-    .map(([name, pool]) => ({ name, agents: pool.agents.map((agent) => describe(config, agent)).filter((agent): agent is CatalogAgent => agent !== null) }))
-    .filter((team) => team.agents.length > 0);
+    .map(([name, pool]) => ({ name, agents: pool.agents.map((agent) => describe(config, agent)).filter((agent): agent is CatalogAgent => agent !== null) }));
 }

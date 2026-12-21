@@ -170,7 +170,9 @@ installation's token, so anything that token can fetch is not hidden from them.
 
 `GET /api/team-runs/catalog`, with a key that has `team-runs:read`, says what a team run can use:
 - `configVersion`: the active config version, the one a team run uses unless it names another;
-- `teams`: each pool with an enabled agent, with its `agents` (name, adapter, model, effort);
+- `teams`: every pool of the config, whether or not a workflow uses it, with its `agents` (name,
+  adapter, model, effort, `enabled`). A team needs an enabled agent to run: one whose agents are
+  all off is listed, and starting it is refused with `400 invalid_team`;
 - `repositories`: each repository of the config, with its `workflows` (`id` and the `actors`
   allowed to start it).
 
@@ -179,6 +181,12 @@ repository:
 - `repository` and `workflows`;
 - `issues`: its open `updraft:team-run` issues, up to 300, each with `number` and `title`;
   `issuesTruncated` says whether the list was cut short.
+
+Settings upgraded from version 1 also list their old pool names (`implement`,
+`implement.review`), each with the agents of the pool that replaced it.
+
+A version published before Updraft kept unused pools in the published config lacks them, in the
+catalog and for team runs alike: publish the settings again to add them.
 
 A repository the config does not have is `404 repository_not_found`. Reading the catalog starts
 nothing. Issues are read with a token scoped to that repository that can only read issues.

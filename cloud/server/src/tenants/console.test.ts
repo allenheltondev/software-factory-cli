@@ -81,12 +81,14 @@ describe('compiling', () => {
     ]);
   });
 
-  it('without review or revision, no reviewer pool, prompts or keys', () => {
+  it('without review or revision, no reviewer prompts, routing or keys; the unused pool is still published', () => {
     const r = compile(ok({ ...settings(undefined, reviewOff), pools: { builders: { agents: ['claude'] }, reviewers: { agents: ['codex'] } } }));
     expect(r.ok).toBe(true);
     if (!r.ok) return;
     expect(Object.keys(r.files).sort()).toEqual(['config.yaml', 'prompts/implement.md']);
-    expect(Object.keys(yamlOf(r.files).pools)).toEqual(['builders']);
+    // A team run can name any pool, so one no workflow routes to is compiled too, and asks for no key.
+    expect(yamlOf(r.files).pools).toEqual({ builders: { agents: ['claude'] }, reviewers: { agents: ['codex'] } });
+    expect(yamlOf(r.files).repositories['acme/web']?.workflows[0]).not.toHaveProperty('reviewPool');
     expect(r.keys).toEqual([{ path: 'agents.claude', key: 'ANTHROPIC_API_KEY' }]);
   });
 
