@@ -203,6 +203,10 @@ Jobs started before the change keep working and keep their meaning:
   config, where they were put then; one that finishes, or whose event an admin replays, is
   reported with the tags it had (`benchmarkId`, `taskId`, `team` or `arm`, `trial`) and its
   `benchmark` field, so a reader never files it as a production job.
+- A job whose microVM was already running that time's runner when the broker was updated is
+  answered as that runner expects (its `benchmarkProtocol` handshake; `benchmark`,
+  `benchmarkBaseSha` and `benchmarkConfigKey` in its descriptor), so it runs to its end. Only
+  a job stored as a benchmark job is answered this way; a team run needs the current runner.
 - Job identities are not carried over. A job of the old routes was named from its benchmark,
   task, team and trial; a team run's is named from its run key and team, and its pin is kept
   under the run key. Sending an old benchmark's cells to `/api/team-runs` therefore starts new

@@ -82,6 +82,12 @@ export interface JobPaths {
   teamRunConfigKey?: string;
 }
 
+/** The same paths as the runner of before team runs named them: its config copy is `benchmarkConfigKey`. */
+export function legacyRunnerPaths(job: Parameters<typeof jobPaths>[0]): Omit<JobPaths, 'teamRunConfigKey'> & { benchmarkConfigKey?: string } {
+  const { teamRunConfigKey, ...paths } = jobPaths(job);
+  return { ...paths, ...(teamRunConfigKey ? { benchmarkConfigKey: teamRunConfigKey } : {}) };
+}
+
 /** Where a job's data is, all under its tenant's prefix of the tenant bucket. */
 export function jobPaths(job: Pick<Job, 'installationId' | 'configVersion' | 'deliveryId' | 'teamRun'>): JobPaths {
   const base = `tenants/${job.installationId}/`;
@@ -290,14 +296,19 @@ export function createBroker(deps: BrokerDeps) {
 
   return async function handle(request: unknown): Promise<BrokerResponse> {
     if (typeof request !== 'object' || request === null) return { ok: false, error: 'bad_request' };
-    const { action, jobId, token, outcome, detail, teamRunProtocol } = request as Record<string, unknown>;
+    const { action, jobId, token, outcome, detail, teamRunProtocol, benchmarkProtocol } = request as Record<string, unknown>;
     if (action !== 'start' && action !== 'credentials' && action !== 'github-token' && action !== 'finish' && action !== 'terminate') {
       return { ok: false, error: 'bad_request' };
     }
     const job = await verify(jobId, token);
     if (!job) return REFUSED;
     // A runner that does not know team runs would start from the base branch and share state: refused.
-    if (job.teamRun && action === 'start' && teamRunProtocol !== 1) return REFUSED;
+    // The one exception is a job launched as a benchmark job before team runs, whose microVM was
+    // already running the runner of that time when this broker was deployed: it is answered as it
+    // was then (`legacyRunner`), or the job would be lost at its first call.
+    const legacyRunner = Boolean(job.teamRun?.legacy) && teamRunProtocol !== 1
+      && (benchmarkProtocol === 2 || (benchmarkProtocol === 1 && !job.pinnedBaseSha));
+    if (job.teamRun && action === 'start' && teamRunProtocol !== 1 && !legacyRunner) return REFUSED;
 
     // Stopping the job's own microVM is allowed whatever the job's state (finished, expired, its
     // tenant suspended): it only ever ends that one microVM, which the launcher recorded. The
@@ -491,9 +502,11 @@ export function createBroker(deps: BrokerDeps) {
       return {
         ok: true,
         descriptor: {
-          ...jobPaths(job), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets,
-          ...(job.teamRun ? { teamRun: job.teamRun } : {}),
-          ...(job.pinnedBaseSha ? { pinnedBaseSha: job.pinnedBaseSha } : {}),
+          ...(legacyRunner ? legacyRunnerPaths(job) : jobPaths(job)), bucket: deps.policy.bucket, region: deps.policy.region, agentKeySecrets,
+          // The runner of before team runs reads its job's identity and base under their old names.
+          ...(legacyRunner
+            ? { benchmark: job.teamRun?.legacy, ...(job.pinnedBaseSha ? { benchmarkBaseSha: job.pinnedBaseSha } : {}) }
+            : { ...(job.teamRun ? { teamRun: job.teamRun } : {}), ...(job.pinnedBaseSha ? { pinnedBaseSha: job.pinnedBaseSha } : {}) }),
           ...(telemetry ? { telemetry } : {}),
         },
         credentials,
