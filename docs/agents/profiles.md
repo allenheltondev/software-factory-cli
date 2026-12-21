@@ -53,6 +53,8 @@ or contain line breaks are config errors.
 - **Values** are not checked. Updraft keeps no list of model or effort names. They differ by CLI
   version and plan, and the CLI itself rejects what it does not know; that failure shows in the run's log. Use the CLI's own
   discovery (for example `kiro-cli chat --list-models`, or `/model` in Claude Code and Codex).
+  For Kiro, `updraft configure` runs `kiro-cli chat --list-models` itself and offers the listed
+  models in a picker (see [kiro.md](kiro.md#model)); the listing sends no prompt.
 - Updraft never calls a model API and holds no API keys. Nothing is probed silently; the only
   command that sends a prompt is `updraft agents --deep`, which warns first.
 - Shown values are the **configured** ones. None of the CLIs reports the model a run resolved, so

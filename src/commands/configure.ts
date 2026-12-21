@@ -25,6 +25,8 @@ import {
   type WorkflowInput,
 } from './config-edit.js';
 import type { AgentReport } from '../agents/discovery.js';
+import { canListModels, type ModelListing } from '../agents/models.js';
+import { agentProfile, settingProblem } from '../agents/profile.js';
 import { agentHint } from './agents.js';
 import { legacyNotice, type CommandContext } from './context.js';
 import { CliError, EXIT } from './errors.js';
@@ -111,6 +113,70 @@ export function suggestedPools(pools: Record<string, { agents: string[] }>, usab
   const all = Object.keys(pools);
   const ok = all.filter((n) => pools[n]!.agents.some((a) => usable.has(a)));
   return ok.length ? { pools: ok, hidden: all.filter((n) => !ok.includes(n)) } : { pools: all, hidden: [] };
+}
+
+const CLI_DEFAULT = '\u0000cli-default';
+
+/**
+ * Model picker options for one agent from what its CLI listed. The first option leaves `model`
+ * unset (the CLI picks); a configured model the CLI did not list is kept as an option; the last
+ * option lets the person type an id. Pure.
+ */
+export function buildModelChoices(listing: ModelListing, current: string | undefined): { options: Choice<string>[]; initialValue: string } {
+  const cliDefault = listing.models.find((m) => m.isDefault)?.id;
+  const options: Choice<string>[] = [
+    { value: CLI_DEFAULT, label: 'CLI default', hint: `Updraft passes no --model${cliDefault ? ` (the CLI currently defaults to ${cliDefault})` : ''}` },
+  ];
+  for (const m of listing.models) {
+    const hint = [m.label, m.isDefault ? 'CLI default' : null, m.id === current ? 'current' : null].filter(Boolean).join(' · ');
+    options.push({ value: m.id, label: m.id, ...(hint ? { hint } : {}) });
+  }
+  if (current !== undefined && !listing.models.some((m) => m.id === current)) {
+    options.push({ value: current, label: current, hint: listing.error ? 'current' : 'current · not in the CLI\'s list for this account' });
+  }
+  options.push({ value: CUSTOM, label: 'Type a model id…' });
+  return { options, initialValue: current ?? CLI_DEFAULT };
+}
+
+/**
+ * For each enabled, usable agent whose CLI can list models (Kiro), offer the models it lists for
+ * this user and save the choice as agents.<name>.model. A model already set in args is left alone.
+ */
+async function pickModels(ctx: CommandContext, s: Session, reports: AgentReport[]): Promise<void> {
+  const list = ctx.listModels;
+  if (!list) return;
+  for (const [name, agent] of Object.entries(s.config.agents)) {
+    const adapter = agent.adapter ?? name;
+    if (!canListModels(adapter) || !s.usable.has(name)) continue;
+    const profile = agentProfile(adapter, { args: agent.args, model: agent.model, effort: agent.effort });
+    if (profile.model.source === 'args') {
+      s.p.info(`${name}: model "${profile.model.value}" is set in agents.${name}.args; edit the args to change it.`);
+      continue;
+    }
+    let launch = reports.find((r) => r.adapter === adapter)?.launch ?? null;
+    if (agent.command) {
+      const [r] = await ctx.discoverAgents({ adapters: [adapter], command: agent.command, baseDir: ctx.paths.configDir }).catch(() => []);
+      launch = r?.launch ?? null;
+    }
+    const listing = await s.p.spin(`Listing the models ${name} can use`, () => list(adapter, launch));
+    if (listing.error) s.p.warn(`${name}: ${listing.error}. You can still type a model id.`);
+    const { options, initialValue } = buildModelChoices(listing, agent.model);
+    let model = await s.p.searchSelect<string>({ message: `Model for ${name}`, options, initialValue });
+    if (model === CUSTOM) {
+      model = (
+        await s.p.text({
+          message: `Model id for ${name}`,
+          initialValue: agent.model,
+          validate: (v) => {
+            const problem = settingProblem(v.trim());
+            return problem ? `The model id ${problem}` : undefined;
+          },
+        })
+      ).trim();
+    }
+    if (model === CLI_DEFAULT) delete agent.model;
+    else agent.model = model;
+  }
 }
 
 async function pickLabel(
@@ -302,6 +368,7 @@ export async function configureCommand(ctx: CommandContext): Promise<number> {
   });
   s.config = setEnabledAgents(s.config, enabled);
   s.usable = new Set(enabled.filter((n) => agentChoices.usable.has(n)));
+  await pickModels(ctx, s, reports);
 
   // Repositories (matched by stable ID)
   const listed = await p.spin('Loading repositories', () => api.listUserRepos());

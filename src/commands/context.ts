@@ -1,4 +1,5 @@
-import { defaultDiscoveryProbes, discoverAgents, type AgentReport, type DiscoverOptions } from '../agents/discovery.js';
+import { defaultDiscoveryProbes, discoverAgents, runProcess, type AgentReport, type DiscoverOptions, type LaunchSpec } from '../agents/discovery.js';
+import { listModels, type ModelListing } from '../agents/models.js';
 import { openDatabase, type Db, openDatabaseReadOnly } from '../db/database.js';
 import type { GitHubApi } from '../github/api.js';
 import type { UpdraftConfig } from '../config/schema.js';
@@ -55,7 +56,15 @@ export interface CommandContext {
    * in `env` when given.
    */
   discoverAgents(opts?: DiscoverOptions & { env?: NodeJS.ProcessEnv }): Promise<AgentReport[]>;
+  /**
+   * The models an agent CLI lists for the signed-in user (runs no model; see agents/models.ts).
+   * Optional: contexts without it offer no model picker.
+   */
+  listModels?(adapter: string, launch: LaunchSpec | null): Promise<ModelListing>;
 }
+
+/** How long a model listing may take before the picker gives up on it. */
+const LIST_MODELS_TIMEOUT_MS = 30_000;
 
 export interface GlobalOptions {
   config?: string;
@@ -81,6 +90,7 @@ export function createDefaultContext(globals: GlobalOptions = {}): CommandContex
     findLegacyInstall: () => findLegacyInstall({ configPath: globals.config, env }),
     now: () => Date.now(),
     discoverAgents: (opts) => discoverAgents(defaultDiscoveryProbes(opts?.env ?? env), opts),
+    listModels: (adapter, launch) => listModels(adapter, launch, (file, args) => runProcess(file, args, { timeoutMs: LIST_MODELS_TIMEOUT_MS, env })),
   };
 }
 

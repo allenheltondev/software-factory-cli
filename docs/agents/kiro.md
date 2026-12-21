@@ -92,8 +92,6 @@ agents:
   kiro:
     args:
       - --trust-tools=read_file,grep_search   # comma-separated tool ids; others are denied
-      - --model
-      - <model id>                            # see: kiro-cli chat --list-models
 ```
 
 A headless run can't ask for approval, so a tool that isn't trusted is denied, sub-agents'
@@ -105,6 +103,27 @@ than run commands without Kiro's
 [local command sandbox](https://kiro.dev/docs/sandbox/).
 Other flags from the [CLI reference](https://kiro.dev/docs/reference/cli-commands/), such as
 `--model`, `--agent` and `--effort`, pass through unchanged after the adapter's own.
+
+## Model
+
+Kiro uses its own default model unless the agent entry sets one. To pin one, set `model`; the
+worker passes it as `--model <id>` on every run (implementation, review and triage):
+
+```yaml
+agents:
+  kiro:
+    model: claude-sonnet-4.5   # any id from: kiro-cli chat --list-models
+```
+
+`updraft configure` has a picker for this. For each enabled Kiro agent that is installed and
+signed in here, it runs `kiro-cli chat --list-models` (JSON first, then the plain listing), which
+lists the models your account can use and sends no prompt. Pick one, keep **CLI default** to leave
+`model` unset, or type an id when the listing fails or the model you want is not in it. A model
+already set with `--model` in `agents.<name>.args` is left alone; edit the args to change it.
+
+Kiro does not document the listing's output format, so Updraft reads it leniently. If the picker
+shows no models although `kiro-cli chat --list-models` works in your terminal, type the id and
+report the output format.
 
 Kiro may load project configuration checked into the repository (for example agents, hooks
 and MCP servers under `.kiro/`). Point live mode only at repositories whose

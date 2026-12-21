@@ -175,6 +175,8 @@ export function fakeContext(
     env?: NodeJS.ProcessEnv;
     /** Discovery results; defaults to every known adapter usable. */
     agents?: AgentReport[];
+    /** Model listings; absent: the context offers no model picker. */
+    listModels?: CommandContext['listModels'];
   } = {},
 ): CommandContext & { out: MemoryOutput; err: MemoryOutput } {
   const home = o.home ?? tempHome();
@@ -205,6 +207,7 @@ export function fakeContext(
       const all = o.agents ?? KNOWN_ADAPTERS.map((a) => fakeAgentReport(a));
       return opts?.adapters ? all.filter((r) => opts.adapters!.includes(r.adapter)) : all;
     },
+    ...(o.listModels ? { listModels: o.listModels } : {}),
   };
 }
 
