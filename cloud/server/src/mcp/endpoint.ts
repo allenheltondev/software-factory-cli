@@ -5,7 +5,6 @@ import type { UserDirectory } from './directory.js';
 import type { Grant } from './grant.js';
 import { verifyMcpKey, type McpKeyStore } from './keys.js';
 import { buildServer } from './server.js';
-import { isOAuthToken, type OAuth } from './oauth/service.js';
 
 /**
  * The MCP endpoint (docs/mcp-server.md): `POST /api/mcp`, Streamable HTTP served statelessly by the
@@ -15,9 +14,7 @@ import { isOAuthToken, type OAuth } from './oauth/service.js';
  *
  * It has no API Gateway authorizer (infra/template.yaml): every request is checked here, in order:
  *
- *  1. a bearer key that verifyMcpKey accepts, or an OAuth access token for this endpoint
- *     (mcp/oauth/service.ts), else 401, whose challenge names the protected resource metadata
- *     when OAuth is on (RFC 9728), so an MCP client can find where to connect;
+ *  1. a bearer key that verifyMcpKey accepts, else 401;
  *  2. its person still enabled in the user pool, else 403, and 503 when the pool cannot say (fail
  *     closed: a disabled person must not get in because Cognito blinked);
  *  3. no browser `Origin`, or one on MCP_ALLOWED_ORIGINS, else 403;
@@ -36,8 +33,6 @@ export interface McpEndpointDeps {
   directory?: UserDirectory;
   /** Browser origins allowed to call the endpoint. Agents send no Origin. */
   allowedOrigins: readonly string[];
-  /** OAuth connections (the Claude app and other clients that cannot send a key). Absent: keys only. */
-  oauth?: OAuth;
   /** The app's own fetch, which the tools call routes through (mcp/backend.ts). */
   fetch: AppFetch;
   now?: () => number;
@@ -67,20 +62,14 @@ export async function handleMcp(req: Request, deps: McpEndpointDeps): Promise<Re
   let grant: Grant | null;
   const presented = bearer(req.headers.get('authorization'));
   try {
-    grant = isOAuthToken(presented)
-      ? (deps.oauth ? await deps.oauth.verifyAccessToken(presented!) : null)
-      : await verifyMcpKey(presented, { keys: deps.keys, ...(deps.now ? { now: deps.now } : {}), logError: (err) => log({ mcp: 'key last use not recorded', correlationId: cid, error: String(err) }) });
+    grant = await verifyMcpKey(presented, { keys: deps.keys, ...(deps.now ? { now: deps.now } : {}), logError: (err) => log({ mcp: 'key last use not recorded', correlationId: cid, error: String(err) }) });
   } catch (err) {
     log({ mcp: 'key check failed', correlationId: cid, error: err instanceof Error ? err.message : String(err) });
     return refusal(503, 'Could not check the assistant key. Try again shortly.', cid);
   }
   if (!grant) {
-    const challenge = [
-      ...(presented ? ['error="invalid_token"'] : []),
-      ...(deps.oauth ? [`resource_metadata="${deps.oauth.resourceMetadataUrl}"`] : []),
-    ];
-    return refusal(401, 'Connect with OAuth, or send a live Updraft assistant key (Authorization: Bearer updraft_mcp_...).', cid,
-      { 'www-authenticate': challenge.length ? `Bearer ${challenge.join(', ')}` : 'Bearer' });
+    return refusal(401, 'Send a live Updraft assistant key (Authorization: Bearer updraft_mcp_...).', cid,
+      { 'www-authenticate': presented ? 'Bearer error="invalid_token"' : 'Bearer' });
   }
 
   let allowed: boolean;

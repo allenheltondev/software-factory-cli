@@ -49,9 +49,6 @@ import { createConfigService, type ObjectStore } from './tenants/config-service.
 import { createDynamoMcpKeyStore } from './mcp/keys.js';
 import { createMcpKeyService } from './mcp/key-service.js';
 import { cognitoDirectory } from './mcp/directory.js';
-import { createOAuth } from './mcp/oauth/service.js';
-import { createDynamoOAuthStore } from './mcp/oauth/store.js';
-import { DEFAULT_REDIRECT_URIS, metadataClients } from './mcp/oauth/clients.js';
 
 /**
  * The API's Lambda entry point (bundled to dist/index.mjs by scripts/bundle.mjs). API Gateway (REST,
@@ -160,19 +157,11 @@ const agentKeyService =
 // person on every request (cognito-idp:AdminGetUser); without a pool id the endpoint refuses all.
 const mcpKeyStore = tableName ? createDynamoMcpKeyStore(tableName) : undefined;
 const mcpAllowedOrigins = (process.env.MCP_ALLOWED_ORIGINS ?? '').split(',').map((o) => o.trim()).filter(Boolean);
-// OAuth connections (mcp/oauth/service.ts) need the console's public origin: the issuer, the
-// resource and the consent page are all named by it. Without one, assistants connect with keys only.
-const publicOrigin = (process.env.UPDRAFT_CONSOLE_ORIGIN ?? '').trim();
-const oauthRedirectUris = (process.env.MCP_OAUTH_REDIRECT_URIS ?? '').split(',').map((u) => u.trim()).filter(Boolean);
-const redirectUris = oauthRedirectUris.length ? oauthRedirectUris : DEFAULT_REDIRECT_URIS;
-const oauth = mcpKeyStore && /^https:\/\/[A-Za-z0-9.-]+$/.test(publicOrigin)
-  ? createOAuth({ origin: publicOrigin, store: createDynamoOAuthStore(tableName), keys: mcpKeyStore, redirectUris, metadataClient: metadataClients({ allowed: redirectUris }) })
-  : undefined;
 
 const app = createApp({
   ...(mcpKeyStore
-    ? { mcpKeys: createMcpKeyService({ keys: mcpKeyStore, oauth }),
-        mcp: { keys: mcpKeyStore, allowedOrigins: mcpAllowedOrigins, ...(userPoolId ? { directory: cognitoDirectory(userPoolId) } : {}), ...(oauth ? { oauth } : {}) } }
+    ? { mcpKeys: createMcpKeyService({ keys: mcpKeyStore }),
+        mcp: { keys: mcpKeyStore, allowedOrigins: mcpAllowedOrigins, ...(userPoolId ? { directory: cognitoDirectory(userPoolId) } : {}) } }
     : {}),
   resolveCaller: async (c) => {
     const event = (c.env as { event?: APIGatewayProxyEvent } | undefined)?.event;

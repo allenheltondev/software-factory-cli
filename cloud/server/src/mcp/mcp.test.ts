@@ -42,6 +42,9 @@ describe('assistant keys', () => {
     expect(await verifyMcpKey(good.slice(0, -1) + (good.endsWith('0') ? '1' : '0'), { keys, now: () => NOW })).toBeNull();
     expect(await verifyMcpKey(mintMcpKey().plaintext, { keys, now: () => NOW })).toBeNull();
     expect(await verifyMcpKey(undefined, { keys })).toBeNull();
+    // A row left from an old OAuth connection is never a key, even with the right secret.
+    const old = await keyFor(keys, ['all:read'], { kind: 'oauth' });
+    expect(await verifyMcpKey(old, { keys, now: () => NOW })).toBeNull();
     // Its last use is recorded.
     expect((await keys.get(grant!.keyId))?.lastUsedAt).toBe(new Date(NOW).toISOString());
   });
