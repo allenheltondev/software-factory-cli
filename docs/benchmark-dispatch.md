@@ -1,5 +1,13 @@
 # Cloud benchmark dispatch
 
+**Who does what.** Updraft executes and measures: it runs each team's agents on the issue,
+with the repository's review loop and CI, and reports what happened in Job Finished (outcome,
+steps, models, tokens, cost, tool calls and errors, the commit the job started from and the
+pull request head it left). The evaluation harness (Nimbus, `llm-eval-harness`) evaluates: it
+owns the benchmark's tasks, hidden tests and reference solutions, grades each job, and
+compares the teams. Updraft is never given a hidden test, a reference solution, a judge or a
+case definition, and decides nothing about a benchmark's result.
+
 The benchmark harness calls Updraft's well-known URL, `https://updraft.<domain>/api/benchmark/...`
 (CloudFront forwards `/api/*` to the API), with a **benchmark API key** in the `x-api-key` header
 ([#241](https://github.com/allenheltondev/software-factory-cli/issues/241)). No AWS credentials, no
@@ -151,6 +159,17 @@ letter (`src/agents/acceptance.ts`); Job Finished reports the scores as `quality
   - `baseSha`, the commit it started from;
   - `issueFingerprint`, the issue's title and body as its agent was given them
     (`src/agents/acceptance.ts`).
+
+**What the harness grades on.** `pr.headSha` is the pull request head the job left. Nimbus
+fetches that commit from the benchmark repository, lays its own hidden tests over it and runs
+them outside Updraft (`nimbus bench grade`). `ran.baseSha` is the commit it checks its hidden
+tests against beforehand, sent as `baseSha` with the task's first request. A job that opened
+no pull request has no `pr`, and is graded as not passing.
+
+**Keep the grading material out of reach.** The hidden tests and reference solutions belong
+in a repository this installation's GitHub App cannot read: not the benchmark repository, and
+not another repository of the same installation. A job's agents work with the installation's
+token, so anything that token can fetch is not hidden from them.
 
 Two teams' runs of one task compare when their `ran` values match. Which agents and models
 wrote and reviewed the code, and their verdicts and costs, are in `steps`. The review's counts are
