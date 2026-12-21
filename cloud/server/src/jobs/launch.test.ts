@@ -488,8 +488,8 @@ describe('the launcher', () => {
     const teamRun = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], runKey: 'pilot:task-1:1', tags: { benchmarkId: 'pilot', taskId: 'task-1', cohort: 'nightly' } };
 
     // Every team is checked before any starts: a pool that is not there, or has no enabled agent, starts nothing.
-    expect(await dispatch({ ...teamRun, teams: ['alpha', 'gamma'] })).toEqual({ status: 400, disposition: 'invalid_team', team: 'gamma' });
-    expect(await dispatch({ ...teamRun, teams: ['idle'] })).toEqual({ status: 400, disposition: 'invalid_team', team: 'idle' });
+    expect(await dispatch({ ...teamRun, teams: ['alpha', 'gamma'] })).toMatchObject({ status: 400, disposition: 'invalid_team', team: 'gamma' });
+    expect(await dispatch({ ...teamRun, teams: ['idle'] })).toMatchObject({ status: 400, disposition: 'invalid_team', team: 'idle' });
     expect(await dispatch({ ...teamRun, teams: ['alpha', 'alpha'] })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });
     // Tags are the caller's, except `team`, which is the job's own; a run needs its key.
     expect(await dispatch({ ...teamRun, tags: { ...teamRun.tags, team: 'x' } })).toMatchObject({ status: 400, disposition: 'invalid_team_run' });

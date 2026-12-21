@@ -28,12 +28,23 @@ export interface CatalogTeam {
   agents: CatalogAgent[];
 }
 
+export interface CatalogPool {
+  name: string;
+  /** Every agent it holds, on or off. */
+  agents: (CatalogAgent & { enabled: boolean })[];
+}
+
 export interface TeamRunCatalog {
   status: 200;
   /** The active published config version: what a team run uses unless it names another. */
   configVersion: number;
   /** The pools of the active config with an enabled agent: what a team run's `teams` can name. */
   teams: CatalogTeam[];
+  /**
+   * Every pool of the active config with every agent it holds, those that are off marked so: why a
+   * pool is not among `teams`, or runs fewer agents than it holds. Not what can be run: `teams` is.
+   */
+  pools: CatalogPool[];
   /** Every repository of the active config with its workflows: where a team run can start. */
   repositories: { repository: string; workflows: CatalogWorkflow[] }[];
   /** The repository asked for (`?repository=`), or the only one of the config. Absent otherwise, with what follows. */
@@ -75,6 +86,7 @@ export function createTeamRunCatalog(deps: TeamRunCatalogDeps) {
       status: 200,
       configVersion: version,
       teams: catalogTeams(config),
+      pools: catalogPools(config),
       repositories: names.map((repository) => ({ repository, workflows: catalogWorkflows(config, repository) })),
     };
     const repository = wanted === undefined ? (names.length === 1 ? names[0] : undefined) : names.find((name) => name.toLowerCase() === wanted.toLowerCase());
@@ -91,10 +103,10 @@ export function createTeamRunCatalog(deps: TeamRunCatalogDeps) {
   };
 }
 
-function describe(config: UpdraftConfig, name: string): CatalogAgent | null {
+function describe(config: UpdraftConfig, name: string): (CatalogAgent & { enabled: boolean }) | null {
   const agent = Object.hasOwn(config.agents, name) ? config.agents[name] : undefined;
-  if (!agent?.enabled) return null;
-  return { name, adapter: agent.adapter ?? name, ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort } : {}) };
+  if (!agent) return null;
+  return { name, adapter: agent.adapter ?? name, ...(agent.model ? { model: agent.model } : {}), ...(agent.effort ? { effort: agent.effort } : {}), enabled: agent.enabled };
 }
 
 /** The repository's workflows a team run can use: every one (pinTeamRunConfig's own rule). */
@@ -104,9 +116,18 @@ export function catalogWorkflows(config: UpdraftConfig, repository: string): Cat
   return repo.workflows.map((workflow) => ({ id: workflowId(workflow), actors: allowedActorsFor(config, workflow) }));
 }
 
-/** The pools a team run can name: those with an enabled agent (pinTeamRunConfig's own rule). */
-export function catalogTeams(config: UpdraftConfig): CatalogTeam[] {
+/** Every pool of the config, whether or not a workflow routes to it, with every agent it holds. */
+export function catalogPools(config: UpdraftConfig): CatalogPool[] {
   return Object.entries(config.pools)
-    .map(([name, pool]) => ({ name, agents: pool.agents.map((agent) => describe(config, agent)).filter((agent): agent is CatalogAgent => agent !== null) }))
+    .map(([name, pool]) => ({ name, agents: pool.agents.map((agent) => describe(config, agent)).filter((agent) => agent !== null) }));
+}
+
+/**
+ * The pools a team run can name, whether or not a workflow routes to them: those with an enabled
+ * agent (pinTeamRunConfig's own rule), with those agents only. Callers count on both.
+ */
+export function catalogTeams(config: UpdraftConfig): CatalogTeam[] {
+  return catalogPools(config)
+    .map(({ name, agents }) => ({ name, agents: agents.filter((agent) => agent.enabled).map(({ enabled: _enabled, ...agent }) => agent) }))
     .filter((team) => team.agents.length > 0);
 }

@@ -1,5 +1,6 @@
 import { parse, stringify } from 'yaml';
 import { allowedActorsFor, configSchema, workflowId } from '../../../../src/config/schema.js';
+import { validateConfig } from '../../../../src/config/validate.js';
 import { isAllowedActor } from '../../../../src/poller/review-trigger.js';
 import type { Launcher, LaunchResult } from '../jobs/launch.js';
 import type { Store } from '../store/store.js';
@@ -44,7 +45,7 @@ export interface TeamRunResult extends LaunchResult {
 
 /** The answer: refused as a whole (nothing started), or one result per team, in the order asked. */
 export type TeamRunsResult =
-  | { status: number; disposition: string; team?: string }
+  | { status: number; disposition: string; team?: string; message?: string }
   | { status: 200; disposition: 'dispatched'; baseSha: string; runs: TeamRunResult[] };
 
 /**
@@ -58,7 +59,8 @@ export type TeamRunsResult =
  * again as it was.
  */
 export function createTeamRunDispatch(deps: TeamRunDeps) {
-  const deny = (status: number, disposition: string, team?: string): TeamRunsResult => ({ status, disposition, ...(team ? { team } : {}) });
+  const deny = (status: number, disposition: string, team?: string, message?: string): TeamRunsResult =>
+    ({ status, disposition, ...(team ? { team } : {}), ...(message ? { message } : {}) });
 
   /**
    * A config version's repository and workflow for this request, with each team's private config,
@@ -81,12 +83,18 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
       try {
         pinned = pinTeamRunConfig(config, { repository: name, workflowId: request.workflow, team, executionId: ids.deliveryId });
       } catch (err) {
-        if (err instanceof TeamRunError) return deny(400, 'invalid_team', team);
+        if (err instanceof TeamRunError) return deny(400, 'invalid_team', team, err.message);
         throw err;
       }
+      // The published config is valid, but this team in its workflow may not be: its only agent may
+      // be the only reviewer too. The worker refuses such a config when it loads it (as here: in the
+      // Linux microVM), so it is refused now rather than started to fail.
+      const configYaml = stringify(pinned);
+      const valid = validateConfig(parse(configYaml), { platform: 'linux' });
+      if (!valid.ok) return deny(400, 'invalid_team', team, valid.errors.map((e) => `${e.path}: ${e.message}`).join('; '));
       const pinnedRepo = pinned.repositories[name]!;
       const keys = workflowKeys(pinned, pinnedRepo as unknown as Record<string, unknown>, pinnedRepo.workflows[0] as unknown as Record<string, unknown>);
-      planned.push({ team, ids, configYaml: stringify(pinned), keys });
+      planned.push({ team, ids, configYaml, keys });
     }
     return { name, repo, version, planned, triggerLabel: picked.trigger.label };
   }

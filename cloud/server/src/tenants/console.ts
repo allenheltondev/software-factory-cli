@@ -22,7 +22,8 @@ import { DEFAULT_PROMPTS } from './default-prompts.js';
  *
  * Compiled:
  *
- *   agents.A, pools.P            as written (only agents some pool holds)
+ *   agents.A, pools.P            as written: every pool, whether or not a workflow routes to it (a
+ *                                team run names any of them), and the agents some pool holds
  *   actions.W                    the workflow's prompt and time limit, with reviewPrompt
  *                                ./prompts/W.review.md and revisePrompt ./prompts/W.revise.md
  *                                when it reviews or revises
@@ -911,18 +912,14 @@ export function toTenantSubmission(config: ConsoleConfig): TenantSubmission {
   const actions: Record<string, unknown> = {};
   const prompts: Record<string, string> = {};
 
-  // Only the pools a workflow routes to, and the agents they hold: what no job can start is not
-  // compiled, so it is not checked either (a saved agent this deployment no longer runs, say).
-  const routed = new Set<string>();
-  for (const w of Object.values(config.workflows)) {
-    routed.add(w.pool);
-    if (w.review.enabled) routed.add(w.review.pool);
-  }
-  for (const [name, p] of Object.entries(config.pools)) if (routed.has(name)) pools[name] = { agents: [...p.agents] };
+  // Every pool, routed to or not: a team run names any pool of the published config
+  // (team-runs/config.ts), and the team run catalog lists them from it. An agent in no pool can
+  // be started by nothing, so it is not compiled.
+  for (const [name, p] of Object.entries(config.pools)) pools[name] = { agents: [...p.agents] };
   // The version 1 pool names, for jobs and pull requests that stored them: each resolves to the
   // agents of the pool that replaced it (when that pool is still there and nothing took its name).
   for (const [old, now] of Object.entries(config.legacy?.pools ?? {})) {
-    if (!Object.hasOwn(pools, old) && !Object.hasOwn(config.pools, old) && config.pools[now]) pools[old] = { agents: [...config.pools[now]!.agents] };
+    if (!Object.hasOwn(pools, old) && config.pools[now]) pools[old] = { agents: [...config.pools[now]!.agents] };
   }
   const pooled = new Set(Object.values(pools as Record<string, { agents: string[] }>).flatMap((p) => p.agents));
   for (const [name, a] of Object.entries(config.agents)) {
