@@ -490,6 +490,12 @@ export async function runJob(request, deps) {
       result.summary = run.summary;
       result.summaryMissing = run.summary === null;
       result.updraftOutcome = typeof run.summary?.outcome === 'string' ? run.summary.outcome : null;
+      // The models the installation's Kiro key may use, for its console and MCP server: only when
+      // it has one, the job was not stopped, and there is time to spare. Never fails the job.
+      if (payload.version === 2 && agentEnv.KIRO_API_KEY && !stopRequested && !run.timedOut && watchdogBudgetMs(payload, now()) > AGENT_MODELS_RESERVE_MS) {
+        const kiro = await listJobAgentModels('kiro', payload, stateDir, agentEnv, { ...deps, log });
+        if (kiro) result.agentModels = { kiro };
+      }
       if (run.timedOut) {
         result.outcome = 'timed_out';
         result.error = `stopped by the watchdog after ${Math.round(budgetMs / 1000)} s, before the microVM's maximum duration`;
@@ -777,6 +783,72 @@ function startTokenRefresh(stateDir, deps) {
   return () => clearInterval(timer);
 }
 
+/** How long `updraft models` may take. */
+export const AGENT_MODELS_TIMEOUT_MS = 45_000;
+/** The time a job must have left for the model listing to run at all. */
+const AGENT_MODELS_RESERVE_MS = 3 * 60 * 1000;
+/** The most of its stdout that is read. */
+const AGENT_MODELS_MAX_BYTES = 256 * 1024;
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@/+-]{0,127}$/;
+
+/**
+ * The models an adapter's CLI lists for the job's key: `updraft models <adapter> --json`, run as
+ * the job user with the job's environment, as `updraft run-event` is. It sends no prompt. Returns
+ * { models: [ids], version? }, or undefined (logged) when nothing could be listed, which includes
+ * an Updraft too old to have the command.
+ */
+export async function listJobAgentModels(adapter, payload, stateDir, agentEnv, deps) {
+  const spawn = deps.spawn ?? nodeSpawn;
+  const [command, ...leading] = deps.updraftCommand;
+  const options = { cwd: stateDir, env: jobEnvironment(payload, stateDir, agentEnv, deps), stdio: ['ignore', 'pipe', 'pipe'], detached: true };
+  if (deps.jobUser.uid !== undefined) options.uid = deps.jobUser.uid;
+  if (deps.jobUser.gid !== undefined) options.gid = deps.jobUser.gid;
+  const ran = await new Promise((resolve) => {
+    let stdout = '';
+    let child;
+    try {
+      child = spawn(command, [...leading, 'models', adapter, '--json'], options);
+    } catch (error) {
+      resolve({ error: error?.message ?? String(error) });
+      return;
+    }
+    const timer = setTimeout(() => {
+      signalGroup(child, 'SIGKILL');
+      resolve({ error: 'it timed out' });
+    }, deps.agentModelsTimeoutMs ?? AGENT_MODELS_TIMEOUT_MS);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < AGENT_MODELS_MAX_BYTES) stdout += chunk;
+    });
+    child.stderr.resume();
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ error: error.message });
+    });
+    child.on('close', (exitCode) => {
+      clearTimeout(timer);
+      signalGroup(child, 'SIGKILL');
+      resolve({ exitCode, stdout });
+    });
+  });
+  const why = (reason) => {
+    deps.log(`could not list the ${adapter} models for the console: ${reason}`);
+    return undefined;
+  };
+  if (ran.error) return why(ran.error);
+  let parsed;
+  try {
+    parsed = JSON.parse(ran.stdout.trim().split('\n').pop() ?? '');
+  } catch {
+    return why(`updraft models exited ${ran.exitCode} without JSON (an Updraft without the command?)`);
+  }
+  const models = [...new Set((Array.isArray(parsed?.models) ? parsed.models : []).map((m) => m?.id).filter((id) => typeof id === 'string' && MODEL_ID.test(id)))].slice(0, 200);
+  if (!models.length) return why(typeof parsed?.error === 'string' ? parsed.error.slice(0, 300) : 'none listed');
+  const defaultModel = (parsed.models.find((m) => m?.isDefault === true && models.includes(m.id)) ?? {}).id;
+  deps.log(`${adapter} lists ${models.length} model(s) for this installation's key`);
+  return { models, ...(defaultModel ? { defaultModel } : {}), ...(typeof parsed.version === 'string' ? { version: parsed.version.slice(0, 64) } : {}) };
+}
+
 /**
  * What the broker records of the job for the tenant's console (#71), from the redacted result:
  * how run-event ended, whether verification passed, the pull request, the logs uploaded.
@@ -810,6 +882,8 @@ export function finishDetail(result) {
   }
   else if (result.summary?.routing) detail.routing = result.summary.routing;
   if (result.hiddenTests) detail.hiddenTests = result.hiddenTests;
+  // The models the installation's agent keys may use, as their CLIs listed them after the job.
+  if (result.agentModels && typeof result.agentModels === 'object') detail.agentModels = result.agentModels;
   if (result.validation) detail.validation = result.validation;
   const logs = (result.logs ?? []).map((key) => String(key).split('/').pop());
   if (logs.length) detail.logs = logs;

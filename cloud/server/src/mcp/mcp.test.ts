@@ -192,7 +192,7 @@ describe('the MCP endpoint', () => {
     expect(reader).not.toEqual(expect.arrayContaining(['start_issue']));
     expect(reader.filter((n) => ['start_issue', 'retry_job', 'stop_job', 'resume_job', 'resume_workflow', 'cancel_queued_job', 'get_config', 'get_insights'].includes(n))).toEqual([]);
     expect(await names(['config:read'])).toEqual(['whoami', 'list_installations', 'get_config', 'list_config_versions', 'get_config_version', 'get_readiness',
-      'get_teams', 'preview_config', 'get_agent_keys', 'get_telemetry', 'get_package_registries', 'get_subscription']);
+      'get_teams', 'preview_config', 'get_agent_keys', 'get_agent_models', 'get_telemetry', 'get_package_registries', 'get_subscription']);
     const writer = await names(['all:write']);
     expect(writer).toEqual(expect.arrayContaining(['start_issue', 'retry_job', 'stop_job', 'cancel_queued_job', 'get_config', 'get_insights']));
   });

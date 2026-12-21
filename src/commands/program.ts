@@ -1,6 +1,7 @@
 import { Command, Option } from 'commander';
 import { addCommand, type AddOptions } from './add.js';
 import { agentsCommand, type AgentsOptions } from './agents.js';
+import { modelsCommand, type ModelsOptions } from './models.js';
 import { nativeAuthCommand, type NativeAuthOptions } from './native-auth.js';
 import { cancelCommand } from './cancel.js';
 import { cleanCommand } from './clean.js';
@@ -36,6 +37,7 @@ export interface Handlers {
   doctor(ctx: CommandContext, opts: { json?: boolean }): Promise<number>;
   retry(ctx: CommandContext, jobId: string): Promise<number>;
   agents(ctx: CommandContext, opts: AgentsOptions): Promise<number>;
+  models(ctx: CommandContext, adapter: string, opts: ModelsOptions): Promise<number>;
   nativeAuth(ctx: CommandContext, opts: NativeAuthOptions): Promise<number>;
   clean(ctx: CommandContext, opts: { dryRun?: boolean; olderThan?: string }): Promise<number>;
   publish(ctx: CommandContext, runId: string): Promise<number>;
@@ -60,6 +62,7 @@ export const defaultHandlers: Handlers = {
   doctor: (ctx, opts) => doctorCommand(ctx, opts),
   retry: (ctx, jobId) => retryCommand(ctx, jobId),
   agents: agentsCommand,
+  models: (ctx, adapter, opts) => modelsCommand(ctx, adapter, opts),
   nativeAuth: nativeAuthCommand,
   clean: (ctx, opts) => cleanCommand(ctx, opts),
   publish: (ctx, runId) => publishCommand(ctx, runId),
@@ -192,6 +195,13 @@ export function buildProgram(opts: ProgramOptions): Command {
     .addOption(new Option('--json', 'machine-readable output'))
     .addOption(new Option('--deep', 'also send one trivial headless prompt to each usable agent (uses tokens)'))
     .action((o: AgentsOptions) => exec((ctx) => handlers.agents(ctx, o)));
+
+  program
+    .command('models')
+    .description("List the models an installed agent CLI offers this account (kiro); sends no prompt")
+    .argument('<adapter>', 'the agent adapter, e.g. kiro')
+    .addOption(new Option('--json', 'print one JSON object: adapter, version, models and any error'))
+    .action((adapter: string, o: ModelsOptions) => exec((ctx) => handlers.models(ctx, adapter, o)));
 
   program
     .command('native-auth')

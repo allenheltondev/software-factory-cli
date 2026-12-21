@@ -27,7 +27,8 @@ export const INSTRUCTIONS =
   'retry, stop or resume a job, cancel a queued one and resume a paused workflow. Starting, retrying and resuming run agents that ' +
   'spend the installation\'s quota and agent keys: say what will run and get the person\'s confirmation first. ' +
   'Config tools read the configuration (get_teams first: agents, teams of agents, workflows and repositories), its history and repository readiness; ' +
-  'with write access they add or change agents, teams, workflows, repositories and who may start work. A configuration change previews unless ' +
+  'with write access they add or change agents, teams, workflows, repositories and who may start work. Before setting a Kiro agent\'s model, ' +
+  'get_agent_models lists the ids the installation\'s key may use. A configuration change previews unless ' +
   'confirm is true: show the person the changes and any problems, and publish only once they agree, passing the preview\'s base_version. ' +
   'Insight tools read outcomes over time. ' +
   'Every change goes through the same API the Updraft console uses, as this key\'s person. whoami says who this key is and what it may do.';

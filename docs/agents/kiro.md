@@ -121,6 +121,17 @@ lists the models your account can use and sends no prompt. Pick one, keep **CLI 
 `model` unset, or type an id when the listing fails or the model you want is not in it. A model
 already set with `--model` in `agents.<name>.args` is left alone; edit the args to change it.
 
+`updraft models kiro` prints the same list (`--json` for one JSON object with the ids, the
+CLI's default and version); it exits 1 with the reason when nothing could be listed.
+
+**Updraft Cloud:** set an agent's model in the console or with the MCP server's `set_agent`. After
+each job that has `KIRO_API_KEY`, the job runner runs `updraft models kiro --json` as the job
+user and reports the ids to the broker, which keeps the last list per installation. The console
+route `GET /v1/installations/:id/agent-models` and the MCP tool `get_agent_models` return it with
+when it was seen, so an assistant can offer the models the installation's key may use. The list
+is empty until a Kiro job has run with the key, and its note says when the key was rotated since.
+A failed listing never fails the job (see [mcp-server.md](../mcp-server.md)).
+
 Kiro does not document the listing's output format, so Updraft reads it leniently. If the picker
 shows no models although `kiro-cli chat --list-models` works in your terminal, type the id and
 report the output format.

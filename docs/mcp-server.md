@@ -136,7 +136,8 @@ the person belongs to one installation.
 | `preview_config` | `config:read` | Validate a whole settings object and see its YAML or every problem. Publishes nothing. |
 | `get_readiness` | `config:read` | Per repository: what a job needs, verified, failing with the fix, or unverified. |
 | `get_agent_keys` / `get_telemetry` / `get_package_registries` / `get_subscription` | `config:read` | Which agent keys are set (never values), telemetry, registries, Claude or ChatGPT subscription routing. |
-| `set_agent` / `remove_agent` | `config:write` | Add an agent (provider, model, effort) or change or remove one (and from every team). |
+| `get_agent_models` | `config:read` | The model ids the installation's Kiro key may use, as `kiro-cli` listed them after its last Kiro job, with the CLI's default and when they were seen: the values for an agent's `model` in `set_agent`. Empty until a Kiro job has run with the key. |
+| `set_agent` / `remove_agent` | `config:write` | Add an agent (provider, model, effort) or change or remove one (and from every team). An empty `model` goes back to the CLI's default. |
 | `set_team` / `remove_team` | `config:write` | Create a team (a named list of agents taken in turn), or set, add or remove its agents; remove one no workflow uses. |
 | `assign_team` | `config:write` | Make a team the coding or review team of some workflows, or all. |
 | `set_workflow` / `remove_workflow` | `config:write` | A label that starts work: its teams, review (self-review, acceptance), revisions, time limit, prompts. |

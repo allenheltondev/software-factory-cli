@@ -810,6 +810,55 @@ describe('describeExitCode', () => {
   });
 });
 
+describe.runIf(onLinuxLikeHost)('runJob, version 2: the Kiro models the installation may use', () => {
+  const MODELS_SECRET = 'updraft/tenants/55/agent-keys/FAKE_UPDRAFT_MODELS';
+  const kiroRequest = (extra = {}) => {
+    const req = brokerRequest();
+    req.payload.agentKeySecrets = {
+      ...req.payload.agentKeySecrets,
+      KIRO_API_KEY: 'updraft/tenants/55/agent-keys/KIRO_API_KEY',
+      FAKE_UPDRAFT_MODELS_RECORD: 'updraft/tenants/55/agent-keys/FAKE_UPDRAFT_MODELS_RECORD',
+      ...extra,
+    };
+    return req;
+  };
+  const kiroSecrets = (models) => ({
+    'updraft/tenants/55/agent-keys/KIRO_API_KEY': 'kiro-key-value-0123456789abcdef',
+    'updraft/tenants/55/agent-keys/FAKE_UPDRAFT_MODELS_RECORD': path.join(root, 'models.json'),
+    ...(models === undefined ? {} : { [MODELS_SECRET]: models }),
+  });
+
+  it('lists them with `updraft models kiro --json` as the job, with its Kiro key, and reports the ids', async () => {
+    const listing = JSON.stringify({ adapter: 'kiro', version: '3.5.0', models: [{ id: 'auto', isDefault: true }, { id: 'claude-sonnet-4.5', label: 'Sonnet' }, { id: '--bad' }] });
+    const harness = brokerDeps('success', { secrets: kiroSecrets(listing) });
+    const result = await runJob(kiroRequest({ FAKE_UPDRAFT_MODELS: MODELS_SECRET }), harness.deps);
+    expect(result.outcome).toBe('succeeded');
+    expect(JSON.parse(fs.readFileSync(path.join(root, 'models.json'), 'utf8'))).toEqual({ args: ['models', 'kiro', '--json'], hasKiroKey: true });
+    expect(harness.finishDetails[0].agentModels).toEqual({ kiro: { models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', version: '3.5.0' } });
+    expect(harness.logs.some((l) => /kiro lists 2 model\(s\)/.test(l))).toBe(true);
+  });
+
+  it('reports nothing, and the job still succeeds, when Updraft has no models command or the listing fails', async () => {
+    const old = brokerDeps('success', { secrets: kiroSecrets(undefined) });
+    expect((await runJob(kiroRequest(), old.deps)).outcome).toBe('succeeded');
+    expect(old.finishDetails[0]).not.toHaveProperty('agentModels');
+    expect(old.logs.some((l) => /could not list the kiro models/.test(l))).toBe(true);
+
+    const failed = brokerDeps('success', { secrets: kiroSecrets(JSON.stringify({ adapter: 'kiro', models: [], error: 'not signed in' })) });
+    expect((await runJob(kiroRequest({ FAKE_UPDRAFT_MODELS: MODELS_SECRET }), failed.deps)).outcome).toBe('succeeded');
+    expect(failed.finishDetails[0]).not.toHaveProperty('agentModels');
+    expect(failed.logs.some((l) => /could not list the kiro models for the console: not signed in/.test(l))).toBe(true);
+  });
+
+  it('does not run without a Kiro key', async () => {
+    const harness = brokerDeps('success', { secrets: { [MODELS_SECRET]: '{"models":[{"id":"x"}]}' } });
+    const req = brokerRequest();
+    req.payload.agentKeySecrets = { ...req.payload.agentKeySecrets, FAKE_UPDRAFT_MODELS: MODELS_SECRET };
+    await runJob(req, harness.deps);
+    expect(harness.finishDetails[0]).not.toHaveProperty('agentModels');
+  });
+});
+
 describe('updraftInvocation', () => {
   it('is the run-event contract', () => {
     expect(updraftInvocation({ eventFile: '/s/event.json', eventName: 'issues', deliveryId: 'd', deadlineMinutes: 42 }).slice(0, 8)).toEqual([

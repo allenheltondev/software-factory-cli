@@ -2283,6 +2283,38 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       });
     },
 
+    async recordAgentModels(id, m) {
+      // Only for a tenant that exists, and never over a newer listing.
+      await tryUpdate({
+        TableName: T,
+        Key: { pk: `TENANT#${id}`, sk: `MODELS#${m.adapter}` },
+        UpdateExpression: 'SET adapter = :adapter, models = :models, seenAt = :at, jobId = :job, defaultModel = :default, cliVersion = :version',
+        ConditionExpression: '(attribute_not_exists(seenAt) OR seenAt <= :at)',
+        ExpressionAttributeValues: { ':adapter': m.adapter, ':models': m.models, ':at': m.seenAt, ':job': m.jobId, ':default': m.defaultModel ?? null, ':version': m.cliVersion ?? null },
+      });
+    },
+
+    async listAgentModels(id) {
+      const out = await client.send(
+        new QueryCommand({
+          TableName: T,
+          KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+          ExpressionAttributeValues: { ':pk': `TENANT#${id}`, ':prefix': 'MODELS#' },
+        }),
+      );
+      return (out.Items ?? [])
+        .filter((item) => typeof item.adapter === 'string' && Array.isArray(item.models) && typeof item.seenAt === 'string')
+        .map((item) => ({
+          adapter: item.adapter as string,
+          models: (item.models as unknown[]).filter((v): v is string => typeof v === 'string'),
+          seenAt: item.seenAt as string,
+          jobId: String(item.jobId ?? ''),
+          ...(typeof item.defaultModel === 'string' ? { defaultModel: item.defaultModel } : {}),
+          ...(typeof item.cliVersion === 'string' ? { cliVersion: item.cliVersion } : {}),
+        }))
+        .sort((a, b) => a.adapter.localeCompare(b.adapter));
+    },
+
     async listAgentKeyMeta(id) {
       const out = await client.send(
         new QueryCommand({

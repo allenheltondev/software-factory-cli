@@ -10,7 +10,7 @@ import { createMemoryStore, type Job, type Tenant } from '../store/store.js';
 import { createReconciler } from '../jobs/reconcile.js';
 import { createWorkflowRecorder } from '../workflows/recorder.js';
 import { createMemoryWorkflowStore } from '../workflows/store.js';
-import { createBroker, finishDetail, hashToken, JOB_PERMISSIONS, jobAgentKeys, jobPaths, jobSessionPolicy, OPTIONAL_JOB_PERMISSIONS, SESSION_SECONDS } from './broker.js';
+import { agentModelsOf, createBroker, finishDetail, hashToken, JOB_PERMISSIONS, jobAgentKeys, jobPaths, jobSessionPolicy, OPTIONAL_JOB_PERMISSIONS, SESSION_SECONDS } from './broker.js';
 import { GitHubError } from '../github/client.js';
 import { telemetryView } from '../tenants/telemetry-service.js';
 import { agentKeySecretName, removeAgentKey } from '../tenants/agent-keys.js';
@@ -336,6 +336,30 @@ describe('the job broker', () => {
     await handle({ action: 'start', jobId: noop.jobId, token });
     await handle({ action: 'finish', jobId: noop.jobId, token, outcome: 'succeeded', detail: { updraftOutcome: 'nothing-to-do', adapters: [] } });
     expect(await used()).toEqual({ ANTHROPIC_API_KEY: true, CODEX_API_KEY: true, KIRO_API_KEY: false });
+  });
+
+  it('keeps the Kiro models a finish reports for the installation, checked, only for a key the job was handed', async () => {
+    const kiro = { ...job, agentKeys: ['KIRO_API_KEY'] };
+    await store.putJob(kiro);
+    await handle({ action: 'start', jobId: kiro.jobId, token });
+    await handle({ action: 'finish', jobId: kiro.jobId, token, outcome: 'succeeded', detail: { agentModels: {
+      kiro: { models: ['auto', 'claude-sonnet-4.5', '--evil', 42, 'auto'], defaultModel: 'auto', version: '3.5.0' },
+      claude: { models: ['opus'] },
+      gemini: { models: ['x'] },
+    } } });
+    expect(await store.listAgentModels(55)).toEqual([
+      { adapter: 'kiro', models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: new Date(NOW).toISOString(), jobId: kiro.jobId },
+    ]);
+    // Not kept on the job's own record.
+    expect(JSON.stringify((await store.getJobSummary(55, kiro.jobId))?.detail ?? {})).not.toContain('claude-sonnet');
+    // A job without the Kiro key cannot report a list for it.
+    expect(agentModelsOf({ agentModels: { kiro: { models: ['m'] } } }, ['ANTHROPIC_API_KEY'])).toEqual([]);
+    expect(agentModelsOf({ agentModels: { kiro: { models: ['m'], defaultModel: 'other', version: 'v 1' } } }, ['KIRO_API_KEY'])).toEqual([{ adapter: 'kiro', models: ['m'] }]);
+    expect(agentModelsOf({ agentModels: [] }, ['KIRO_API_KEY'])).toEqual([]);
+    // An older listing never replaces a newer one.
+    await store.recordAgentModels(55, { adapter: 'kiro', models: ['stale'], seenAt: new Date(NOW - 1000).toISOString(), jobId: 'job_old' });
+    expect((await store.listAgentModels(55))[0]!.models).toEqual(['auto', 'claude-sonnet-4.5']);
+    expect(await store.listAgentModels(66)).toEqual([]);
   });
 
   it('keeps the trace a finish reports, and records how the export went', async () => {
