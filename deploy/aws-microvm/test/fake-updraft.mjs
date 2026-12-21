@@ -173,24 +173,6 @@ if (process.env.FAKE_UPDRAFT_RECORD) {
   );
 }
 
-// What an agent step could find on disk: FAKE_UPDRAFT_SCAN ({ roots, marker, out }) lists every
-// file under the roots holding the marker, and every hidden-tests scratch directory (#224).
-if (process.env.FAKE_UPDRAFT_SCAN) {
-  const { roots, marker, out } = JSON.parse(process.env.FAKE_UPDRAFT_SCAN);
-  const found = [];
-  const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name.startsWith('hidden-tests-')) found.push(file);
-        walk(file);
-      } else if (entry.isFile() && fs.readFileSync(file).includes(marker)) found.push(file);
-    }
-  };
-  for (const dir of roots) if (fs.existsSync(dir)) walk(dir);
-  fs.writeFileSync(out, JSON.stringify(found));
-}
-
 const interrupted = { outcome: 'failed', drain: 'stopped', exitCode: 1 };
 // What the real command leaves behind: its own log, and a run log named by the summary.
 const writeLogs = () => {

@@ -195,8 +195,8 @@ export function finalReviewCounts(db: Db, repoId: number, prNumber: number, head
   const review = last ? getRun(db, last.run_id)?.summary?.review : undefined;
   if (!review) return null;
   const out: FinalReviewCounts = {};
-  if (review.acceptance?.benchmark) {
-    out.issueFingerprint = review.acceptance.fingerprint;
+  if (review.acceptance?.benchmark) out.issueFingerprint = review.acceptance.fingerprint;
+  if (review.rubric || review.acceptance?.benchmark) {
     const rubric = benchmarkRubric(review.findings);
     if (rubric) out.rubric = rubric;
   }

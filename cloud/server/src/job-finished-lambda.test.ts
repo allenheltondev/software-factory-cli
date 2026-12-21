@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EVENT_DETAIL_TYPE, EVENT_SOURCE, enrichFinishedJobs, enrichValidatedCases, publishFinishedJobs } from './job-finished-lambda.js';
-import { VALIDATED_DETAIL_TYPE } from './benchmarks/validation.js';
+import { EVENT_DETAIL_TYPE, EVENT_SOURCE, enrichFinishedJobs, publishFinishedJobs } from './job-finished-lambda.js';
 import { jobFinishedDetail, type Attribute, type SummaryItem } from './jobs/job-finished-event.js';
 import { qualityOf, stepsOf } from './jobs/lifecycle.js';
 import { finishDetail as brokerFinishDetail } from './broker/broker.js';
@@ -16,36 +15,11 @@ const row = {
 };
 const record = { eventName: 'MODIFY', dynamodb: { NewImage: row, OldImage: { status: { S: 'launched' } } } };
 
-describe('case validations (#236)', () => {
-  const validation = { M: { status: { S: 'valid' }, base: { M: { status: { S: 'failed' } } },
-    reference: { M: { status: { S: 'passed' }, passed: { N: '4' }, failed: { N: '0' }, total: { N: '4' } } } } };
-  const image = { ...row, jobId: { S: 'job_AAAAAAAAAAAAAAAA' }, sk: { S: `JOB#${time}#job_AAAAAAAAAAAAAAAA` }, benchmarkValidation: { BOOL: true },
-    benchmark: { M: { runId: { S: 'validation' }, caseId: { S: 'vAAAAAAAAAAAAAAAA' }, arm: { S: 'reference' } } }, detail: { M: { validation } } };
-  const finished = { ...record, dynamodb: { ...record.dynamodb, NewImage: image } };
-
-  it('are never Job Finished events, and are their own', async () => {
-    expect(await enrichFinishedJobs([finished], 'test', async () => true)).toEqual([]);
+describe('old case validation summaries', () => {
+  it('are never Job Finished events', async () => {
+    const image = { ...row, benchmarkValidation: { BOOL: true }, benchmark: { M: { runId: { S: 'validation' }, caseId: { S: 'v1' }, arm: { S: 'reference' } } } };
+    expect(await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true)).toEqual([]);
     expect(jobFinishedDetail(image, 'test')).toBeUndefined();
-    expect(await enrichValidatedCases([finished, record], 'test', async () => true)).toEqual([{
-      schemaVersion: 1, stack: 'test', tenantId: '42', validationId: 'val_AAAAAAAAAAAAAAAA', jobId: 'job_AAAAAAAAAAAAAAAA',
-      repository: 'example/repo', issue: 17, createdAt: time, finishedAt: time, outcome: 'succeeded',
-      result: { status: 'valid', base: { status: 'failed' }, reference: { status: 'passed', passed: 4, failed: 0, total: 4 } },
-    }]);
-  });
-
-  it('carry no result when the job reported none, and follow the opt-in and the first finish only', async () => {
-    const bare = { ...finished, dynamodb: { ...finished.dynamodb, NewImage: { ...image, outcome: { S: 'runner_error' }, detail: { M: {} } } } };
-    const [event] = await enrichValidatedCases([bare], 'test', async () => true);
-    expect(event).toMatchObject({ outcome: 'runner_error' });
-    expect(event).not.toHaveProperty('result');
-    expect(await enrichValidatedCases([finished], 'test', async () => false)).toEqual([]);
-    expect(await enrichValidatedCases([{ ...finished, dynamodb: { NewImage: image, OldImage: image } }], 'test', async () => true)).toEqual([]);
-  });
-
-  it('are published under their own detail type', async () => {
-    const put = vi.fn(async () => ({ FailedEntryCount: 0 }));
-    expect(await publishFinishedJobs([{ validationId: 'val_x' }], put, VALIDATED_DETAIL_TYPE)).toBe(1);
-    expect(put).toHaveBeenCalledWith([{ Source: EVENT_SOURCE, DetailType: 'Benchmark Case Validated', Detail: '{"validationId":"val_x"}' }]);
   });
 });
 
@@ -78,30 +52,11 @@ describe('finished job enrichment', () => {
     expect(optedIn).not.toHaveBeenCalled();
   });
 
-  it('carries a benchmark job\'s hidden tests as quality.hiddenTests, and no quality without them (#224)', async () => {
-    const hiddenTests = { M: { status: { S: 'passed' }, expectedTotal: { N: '10' }, passed: { N: '10' }, failed: { N: '0' }, total: { N: '10' }, durationMs: { N: '41000' }, output: { S: 'never sent' } } };
-    const image = { ...row, detail: { M: { ...row.detail.M, hiddenTests } } };
-    const [event] = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true);
-    expect(event?.quality).toEqual({ hiddenTests: { status: 'passed', expectedTotal: 10, passed: 10, failed: 0, total: 10, durationMs: 41000 } });
-    expect(JSON.stringify(event)).not.toContain('never sent');
-    const [plain] = await enrichFinishedJobs([record], 'test', async () => true);
-    expect(JSON.parse(JSON.stringify(plain))).not.toHaveProperty('quality');
-  });
-
   it('includes the benchmark arm from the stored summary even when no runner detail exists', async () => {
     const { detail: _detail, ...summary } = row;
     const benchmark = { M: { runId: { S: 'pilot' }, caseId: { S: 'issue-17' }, arm: { S: 'fast' } } };
     const image = { ...summary, outcome: { S: 'launch_failed' }, benchmark };
-    expect(jobFinishedDetail(image, 'test')).toMatchObject({ benchmarkBase: { status: 'legacy_unpinned' } });
-    const pinned = { ...image, benchmarkBaseSha: { S: 'a'.repeat(40) }, detail: { M: { quality: { M: {
-      startingSha: { S: 'b'.repeat(40) }, caseFingerprint: { S: 'c'.repeat(64) },
-    } } } } };
-    expect(jobFinishedDetail(pinned, 'test')).toMatchObject({ benchmarkBase: { status: 'incomparable' } });
-    expect(jobFinishedDetail(pinned, 'test')).not.toHaveProperty('quality.caseFingerprint');
-    pinned.benchmarkBaseSha.S = 'b'.repeat(40);
-    expect(jobFinishedDetail(pinned, 'test')).toMatchObject({
-      benchmarkBase: { status: 'verified' }, quality: { startingSha: 'b'.repeat(40), caseFingerprint: 'c'.repeat(64) },
-    });
+    expect(jobFinishedDetail(image, 'test')).not.toHaveProperty('benchmarkBase');
     await expect(enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true))
       .resolves.toMatchObject([{ outcome: 'launch_failed', benchmark: { runId: 'pilot', caseId: 'issue-17', arm: 'fast' } }]);
   });
@@ -162,11 +117,10 @@ describe('finished job enrichment', () => {
 });
 
 describe('quality signals', () => {
-  it('keeps only a digest and bounded rubric scores', () => {
+  it('keeps only bounded rubric scores', () => {
     const rubric = { implementation: 4, tests: 2, security: 3, conventions: 0 };
-    const caseFingerprint = 'b'.repeat(64);
-    expect(qualityOf({ caseFingerprint, rubric: { ...rubric, evidence: 'private' } })).toEqual({ caseFingerprint, rubric });
-    expect(qualityOf({ caseFingerprint: 'bad', rubric: { ...rubric, security: 5 } })).toBeUndefined();
+    expect(qualityOf({ rubric: { ...rubric, evidence: 'private' } })).toEqual({ rubric });
+    expect(qualityOf({ caseFingerprint: 'b'.repeat(64), rubric: { ...rubric, security: 5 } })).toBeUndefined();
   });
   const n = (v: number) => ({ N: String(v) });
   const counts = (o: Record<string, number>): Attribute => ({ M: Object.fromEntries(Object.entries(o).map(([k, v]) => [k, n(v)])) });
@@ -212,23 +166,18 @@ describe('quality signals', () => {
     expect(jobFinishedDetail(withQuality({ tests: counts({ passed: 1.5, failed: 0, skipped: 0, total: 1 }) }), 'test')).not.toHaveProperty('quality');
   });
 
-  describe('the runner\'s finish through the broker to the event: #226\'s parts and #225\'s hidden tests together', () => {
+  describe('the runner\'s finish through the broker to the event: #226\'s parts', () => {
     /** A finish detail as DynamoDB holds it on the summary (and the stream image carries it). */
     const toAttribute = (v: unknown): Attribute => typeof v === 'string' ? { S: v } : typeof v === 'number' ? { N: String(v) } : typeof v === 'boolean' ? { BOOL: v }
       : Array.isArray(v) ? { L: v.map(toAttribute) } : { M: Object.fromEntries(Object.entries(v as object).map(([k, x]) => [k, toAttribute(x)])) };
-    const hiddenTests = { status: 'failed', passed: 8, failed: 2, total: 10, durationMs: 41000 };
     const published = (reported: Record<string, unknown>) => {
       const kept = brokerFinishDetail({ repository: 'example/repo' }, { updraftOutcome: 'succeeded', ...reported });
       return jobFinishedDetail({ ...row, detail: toAttribute(kept) }, 'test');
     };
 
-    it('carries all five parts', () => {
-      expect(published({ quality: { acceptance, findings, tests, checks }, hiddenTests: { ...hiddenTests, output: 'never kept' } })?.quality)
-        .toEqual({ acceptance, findings, tests, checks, hiddenTests });
-    });
-
-    it('carries the hidden tests alone', () => {
-      expect(published({ hiddenTests })?.quality).toEqual({ hiddenTests });
+    it('carries all four parts, and nothing the runner sent beside them (an old hiddenTests)', () => {
+      expect(published({ quality: { acceptance, findings, tests, checks }, hiddenTests: { status: 'passed', total: 1 } })?.quality)
+        .toEqual({ acceptance, findings, tests, checks });
     });
 
     it('carries cached input tokens, per step and for the job, and none on a job that did not count them', () => {
@@ -250,20 +199,8 @@ describe('quality signals', () => {
       expect(published({ routing: { ...routing, assessedTier: 'impossible', assessedBy: 'guess' } })?.routing).toEqual({ source: 'fixed', pool: 'benchmark', risk: 'medium' });
     });
 
-    it('carries #226\'s parts alone, with no hiddenTests key', () => {
-      const quality = published({ quality: { acceptance, findings, tests, checks } })?.quality;
-      expect(quality).toEqual({ acceptance, findings, tests, checks });
-      expect(quality).not.toHaveProperty('hiddenTests');
-    });
   });
 
-  it('takes a part recorded elsewhere on the job (a benchmark\'s hiddenTests) only when it is defined', () => {
-    const hiddenTests = { status: 'passed', passed: 3, total: 3 };
-    expect(qualityOf(undefined, { hiddenTests })).toEqual({ hiddenTests });
-    expect(qualityOf({ tests }, { hiddenTests })).toEqual({ tests, hiddenTests });
-    expect(qualityOf({ tests }, { hiddenTests: undefined })).toEqual({ tests });
-    expect(qualityOf(undefined, { hiddenTests: undefined })).toBeUndefined();
-  });
 });
 
 describe('pr.headSha (#244)', () => {

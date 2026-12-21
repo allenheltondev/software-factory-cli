@@ -32,9 +32,7 @@ import { providerKeys, type NativeProvider } from './native/provider.js';
 import { awsJobStopper } from './jobs/stop-aws.js';
 import { BENCHMARK_LABEL } from './benchmarks/config.js';
 import { createBenchmarkCatalog } from './benchmarks/catalog.js';
-import { createBenchmarkDispatch } from './benchmarks/dispatch.js';
 import { createTeamRunDispatch } from './benchmarks/team-runs.js';
-import { createBenchmarkValidation } from './benchmarks/validation.js';
 import { apiKeyHeader, authenticateBenchmarkKey, createDynamoBenchmarkKeyStore, type BenchmarkScope } from './benchmarks/api-keys.js';
 import { safeMessage } from './tenants/redact.js';
 
@@ -307,12 +305,7 @@ async function benchmarkToken(target: BenchmarkTarget, permissions: Record<strin
   benchmarkTokens.set(id, fresh);
   return fresh.token;
 }
-const isPrivateBenchmarkRepository = async (target: BenchmarkTarget, repository: string, permissions: Record<string, 'read'>) => {
-  const repo = await github.repositoryVisibility!(await benchmarkToken(target, permissions), repository);
-  return repo.id === target.repositoryId && repo.visibility === 'private';
-};
-
-/** The GitHub checks a benchmark dispatch and a team run both make, with the benchmark repository's read-only tokens. */
+/** The GitHub checks a team run makes, with the benchmark repository's read-only tokens. */
 const benchmarkChecks = {
   async commitAvailable(installationId: number, repository: string, repositoryId: number, sha: string): Promise<boolean> {
     if (!github.repositoryVisibility || !github.commitSha) return false;
@@ -333,18 +326,6 @@ const benchmarkChecks = {
   },
 };
 
-const dispatchBenchmark = (target: BenchmarkTarget) => launch ? createBenchmarkDispatch({
-  ...target,
-  store,
-  launch,
-  readConfig: readTenantConfig,
-  commitAvailable: (...args) => benchmarkChecks.commitAvailable(...args),
-  issueOpenWithMarker: (...args) => benchmarkChecks.issueOpenWithMarker(...args),
-  async repositoryIsPrivate(installationId, repository, repositoryId) {
-    if (!github.repositoryVisibility) return false;
-    return isPrivateBenchmarkRepository({ installationId, repositoryId }, repository, { metadata: 'read' });
-  },
-}) : undefined;
 /** Team runs (docs/benchmark-dispatch.md): one job per team on an issue of the benchmark repository. */
 const dispatchTeamRuns = (target: BenchmarkTarget) => {
   if (!launch) return undefined;
@@ -370,31 +351,11 @@ const benchmarkCatalog = (target: BenchmarkTarget) => createBenchmarkCatalog({
   store,
   readConfig: readTenantConfig,
   github: {
-    repositoryIsPrivate: (repository: string) => isPrivateBenchmarkRepository(target, repository, { metadata: 'read', issues: 'read', contents: 'read' }),
     async openIssuesWithLabel(repository: string, label: string, limit: number) {
-      return github.openIssuesWithLabel!(await benchmarkToken(target, { metadata: 'read', issues: 'read', contents: 'read' }), repository, label, limit);
-    },
-    async matchingRefs(repository: string, prefix: string, limit: number) {
-      return github.matchingRefs!(await benchmarkToken(target, { metadata: 'read', issues: 'read', contents: 'read' }), repository, prefix, limit);
+      return github.openIssuesWithLabel!(await benchmarkToken(target, { metadata: 'read', issues: 'read' }), repository, label, limit);
     },
   },
 });
-/**
- * Benchmark case validations (#236): the hidden tests run on a base and a reference commit, no
- * agent. GitHub is read as the catalog reads it; the job is launched as a dispatch is.
- */
-const benchmarkValidation = (target: BenchmarkTarget) => launch ? createBenchmarkValidation({
-  ...target,
-  store,
-  launch,
-  readConfig: readTenantConfig,
-  github: {
-    repositoryIsPrivate: (repository: string) => isPrivateBenchmarkRepository(target, repository, { metadata: 'read', contents: 'read' }),
-    async commitSha(repository: string, ref: string) {
-      return github.commitSha!(await benchmarkToken(target, { metadata: 'read', contents: 'read' }), repository, ref);
-    },
-  },
-}) : undefined;
 /**
  * A benchmark route's caller (#241): an `x-api-key` of an installation with benchmarks on, with the
  * route's scope. The routes have no API Gateway authorizer, so they are reachable through
@@ -623,16 +584,6 @@ export async function handler(
       const result = await benchmarkCatalog(caller.target)();
       return reply(result.status, result);
     }
-    if (event.resource === '/api/benchmark/jobs' && event.httpMethod === 'POST') {
-      const caller = await benchmarkCaller(event, 'benchmark:dispatch');
-      if (!('target' in caller)) return reply(caller.status, caller.body);
-      const dispatch = dispatchBenchmark(caller.target);
-      if (!dispatch) return reply(404, { disposition: 'benchmark_unavailable' });
-      const request = json('invalid_benchmark');
-      if (!request.ok) return request.refusal;
-      const result = await dispatch(request.value);
-      return reply(result.status, result);
-    }
     if (event.resource === '/api/benchmark/runs' && event.httpMethod === 'POST') {
       const caller = await benchmarkCaller(event, 'benchmark:dispatch');
       if (!('target' in caller)) return reply(caller.status, caller.body);
@@ -643,24 +594,8 @@ export async function handler(
       const result = await dispatch(request.value);
       return reply(result.status, result);
     }
-    if (event.resource === '/api/benchmark/validations' && event.httpMethod === 'POST') {
-      const caller = await benchmarkCaller(event, 'benchmark:validate');
-      if (!('target' in caller)) return reply(caller.status, caller.body);
-      const validation = benchmarkValidation(caller.target);
-      if (!validation) return reply(404, { disposition: 'benchmark_unavailable' });
-      const request = json('invalid_validation');
-      if (!request.ok) return request.refusal;
-      const result = await validation.request(request.value);
-      return reply(result.status, result);
-    }
-    if (event.resource === '/api/benchmark/validations/{validationId}' && event.httpMethod === 'GET') {
-      const caller = await benchmarkCaller(event, 'benchmark:validate');
-      if (!('target' in caller)) return reply(caller.status, caller.body);
-      const validation = benchmarkValidation(caller.target);
-      if (!validation) return reply(404, { disposition: 'benchmark_unavailable' });
-      const result = await validation.view(String(event.pathParameters?.validationId ?? ''));
-      return reply(result.status, result);
-    }
+    // A route that is gone (the per-agent jobs and case validations, removed in favor of team runs).
+    return reply(404, { disposition: 'not_found' });
   }
   const res = await handleWebhook({ body, headers: event.headers ?? {} });
   return { statusCode: res.status, headers: { 'content-type': 'application/json' }, body: JSON.stringify(res.body) };

@@ -431,9 +431,8 @@ describe('updraft run-event: the whole review loop in one run', { timeout: 180_0
 // App's own pushes start no job there (the launcher drops a `synchronize` its own identity sent:
 // the run that pushed handles what follows), and GitHub showed the commit the push replaced for a
 // moment after it, so the review of the pushed head was canceled as "moved", for good.
-describe('updraft run-event: a benchmark arm with a fixed judge (#228)', { timeout: 180_000 }, () => {
-  // What Updraft Cloud's pinBenchmarkConfig sets for a dispatch with `judge` (cloud/server/src/benchmarks/config.ts):
-  // one reviewer in a pool of its own, acceptance criteria on, and nothing that acts on the verdict.
+describe('updraft run-event: a review that only grades (revise off, a reviewer pool of its own)', { timeout: 180_000 }, () => {
+  // One reviewer in a pool of its own, acceptance criteria on, and nothing that acts on the verdict.
   const JUDGED = { revise: false, review: { pool: 'benchmark-judge', allowSameAgent: false, acceptance: 'enforce', suggestions: 'ignore' } };
   const CRITERIA = ['Please add a widget.', '', '## Acceptance', '- [ ] The widget exists', '- [ ] The widget is documented', '- [ ] The widget has a test', '- [ ] The widget is in the changelog'].join('\n');
 
@@ -449,7 +448,7 @@ describe('updraft run-event: a benchmark arm with a fixed judge (#228)', { timeo
       reviewerArgs: ['--mode', 'review', '--suggest'],
       finalReview: { findings: { blocker: 0, suggestion: 1 } },
     },
-  ])('the judge reviews the arm\'s head once, its counts are reported, and a $verdict verdict queues no revision and no merge', async ({ verdict, reviewerArgs, finalReview }) => {
+  ])('the reviewer reviews the head once, its counts are reported, and a $verdict verdict queues no revision and no merge', async ({ verdict, reviewerArgs, finalReview }) => {
     const w = world();
     if (verdict === 'changes-requested') w.gh.issueBody = CRITERIA;
     const v = vm(w, 'vm one', { repo: JUDGED, reviewerArgs });
@@ -481,7 +480,6 @@ describe('updraft run-event: a benchmark arm with a fixed judge (#228)', { timeo
     ]);
     expect(detail.steps).toHaveLength(2);
     expect(detail.steps[1].review).toEqual({ pullRequest: PR, headSha: head, verdict });
-    expect(r.summary.loop?.finalReview?.issueFingerprint).toBe(r.summary.issueFingerprint);
     expect(r.summary.issueFingerprint).toMatch(/^[a-f0-9]{16}$/);
     expect(detail.quality).toMatchObject(finalReview);
     expect(detail.loop).toMatchObject({ rounds: 0, reviews: 1, verdict, merged: false });

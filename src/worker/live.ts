@@ -711,12 +711,14 @@ export class LiveExecutor implements Executor {
     // it: for the reviewer to assess, and for the coding agent to implement and report on.
     const policy = acceptancePolicy(found.repo);
     const acceptance: AcceptanceSnapshot | null = policy ? extractCriteria(issue, policy) : null;
-    if (acceptance && typeof found.repo.review === 'object' && found.repo.review?.pool === 'benchmark-judge') {
-      acceptance.benchmark = true;
-    }
+    // A benchmark job (a team run, pinned to a base commit) has its review score the code on the
+    // rubric, and holds every criterion to its letter (src/agents/acceptance.ts).
+    // Its rubric is asked for even when acceptance is off for the repository.
+    const scoresRubric = (this.opts.env ?? process.env).UPDRAFT_BENCHMARK_BASE_SHA !== undefined;
+    if (acceptance && scoresRubric) acceptance.benchmark = true;
     // A reviewer's prompt names the base commit, which is only known once the clone was fetched (step 3).
     const reviewPrompt = (r: ReviewRunState, target: { baseBranch: string | null; baseSha: string | null }, baseCheck: BaseCheckPrompt | null = null) =>
-      renderReviewPrompt(actionPrompt, issue, r.request, { headSha: r.request.headSha, baseBranch: target.baseBranch, baseSha: target.baseSha }, acceptance, baseCheck);
+      renderReviewPrompt(actionPrompt, issue, r.request, { headSha: r.request.headSha, baseBranch: target.baseBranch, baseSha: target.baseSha }, acceptance, baseCheck, { rubric: scoresRubric });
     // A code or revision run's prompt is written again once its base checkout exists (step 3).
     const codePrompt = (baseCheck: BaseCheckPrompt | null) =>
       revision
@@ -1227,6 +1229,7 @@ export class LiveExecutor implements Executor {
           findings: parsed.findings,
           findingsCount: parsed.findingsCount,
           ...(acceptance ? { acceptance } : {}),
+          ...(scoresRubric ? { rubric: true as const } : {}),
         };
         await log([`review verdict for ${prepared.baseSha}: ${parsed.verdict}`]);
         // Telemetry only: a missing or malformed count says so here and changes nothing else.

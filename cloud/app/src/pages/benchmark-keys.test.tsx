@@ -9,7 +9,7 @@ import { BenchmarkKeysPage } from './BenchmarkKeysPage';
 const PLAINTEXT = `updraft_bk_55_0123456789abcdef_${'a'.repeat(64)}`;
 const KEY: BenchmarkKey = { keyId: '0123456789abcdef', name: 'Nimbus', scopes: ['benchmark:read', 'benchmark:dispatch'], prefix: 'updraft_bk_55_0123456789abcdef', createdAt: '2026-12-18T00:00:00.000Z', createdBy: 'pat' };
 const view = (over: Partial<BenchmarkKeysView> = {}): BenchmarkKeysView => ({
-  keys: [], enabled: true, max: 10, scopes: ['benchmark:read', 'benchmark:dispatch', 'benchmark:validate'], ...over,
+  keys: [], enabled: true, max: 10, scopes: ['benchmark:read', 'benchmark:dispatch'], ...over,
 });
 
 const show = (api: ReturnType<typeof fakeApi>) =>

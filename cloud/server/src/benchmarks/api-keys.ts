@@ -13,7 +13,8 @@ import type { Store, TenantBenchmark } from '../store/store.js';
  * is created, and never again. Revoking deletes the row, so a revoked key is an unknown one.
  */
 
-export const BENCHMARK_SCOPES = ['benchmark:read', 'benchmark:dispatch', 'benchmark:validate'] as const;
+// A key stored with the removed `benchmark:validate` scope keeps its other scopes (keyOf drops it).
+export const BENCHMARK_SCOPES = ['benchmark:read', 'benchmark:dispatch'] as const;
 export type BenchmarkScope = (typeof BENCHMARK_SCOPES)[number];
 export const MAX_BENCHMARK_KEYS = 10;
 export const BENCHMARK_KEY_HEADER = 'x-api-key';

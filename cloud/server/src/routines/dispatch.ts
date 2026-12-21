@@ -49,8 +49,6 @@ export function createRoutineDispatcher({ store, rules, readToken, fetchImpl = f
     if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(deliveryId)) return null;
     const tenant = await store.getTenant(installationId, { consistent: true });
     if (tenant?.status !== 'active' || tenant.disabledReason) return null;
-    // The benchmark repository is reserved for benchmark jobs (jobs/launch.ts): no routine runs there.
-    if (tenant.benchmark?.repositoryId === repositoryId) return null;
     const candidate = await rules.get(installationId, routineId(repositoryId as number, label));
     const rule = candidate && candidate.repository.toLowerCase() === repository.toLowerCase() &&
       candidate.repositoryId === repositoryId && candidate.label === routineLabel(label) ? candidate : null;

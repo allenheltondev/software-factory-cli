@@ -1,7 +1,5 @@
 import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
 import { benchmarkIdentityOf, benchmarkTagsOf } from '../benchmarks/config.js';
-import { hiddenTestsResultOf } from '../benchmarks/hidden-tests.js';
-import { storedValidationOf } from '../benchmarks/validation.js';
 
 /**
  * Job Finished events (v1, cloud/README.md): what a finished tenant job summary is sent as.
@@ -39,7 +37,8 @@ export function value(raw: Attribute | undefined): unknown {
  * Who has opted in is not decided here.
  */
 export function jobFinishedDetail(row: SummaryItem, stack: string) {
-  // A case validation (#236) is no job of a benchmark arm: it has its own event (caseValidatedDetail).
+  // A case validation of the removed benchmark validations (#236), still kept on a summary up to
+  // 30 days old, is no job: it is never published (an admin replay may read it).
   if (row.status?.S !== 'finished' || row.benchmarkValidation?.BOOL === true) return undefined;
   const tenant = /^TENANT#([1-9]\d*)$/.exec(row.pk?.S ?? '')?.[1];
   const jobId = row.jobId?.S;
@@ -50,12 +49,8 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
   const detail = row.detail?.M ?? {};
   const steps = stepsOf(value(detail.steps));
   const telemetry = telemetryOf(value(detail.telemetry))?.totals;
-  // #224's benchmark hidden tests are kept beside the rest (detail.hiddenTests) and reported in `quality`.
   const benchmark = benchmarkIdentityOf(value(row.benchmark));
-  const pin = row.benchmarkBaseSha?.S;
-  const quality = qualityOf(value(detail.quality), { hiddenTests: hiddenTestsResultOf(value(detail.hiddenTests)) });
-  const baseStatus = !pin ? 'legacy_unpinned' : quality?.startingSha === pin ? 'verified' : 'incomparable';
-  if (benchmark && baseStatus === 'incomparable' && quality) delete quality.caseFingerprint;
+  const quality = qualityOf(value(detail.quality));
   return {
     schemaVersion: 1,
     stack,
@@ -85,7 +80,6 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
     },
     retriedAs: row.retriedAs?.S ?? null,
     benchmark: benchmark ?? null,
-    ...(benchmark ? { benchmarkBase: { status: baseStatus, ...(pin ? { sha: pin } : {}) } } : {}),
     // A benchmark job's tags (a team run's benchmarkId, taskId, team and trial), and what it ran
     // with: the commit it started from and the issue as its agent was given it. Which agents and
     // models wrote and reviewed the code is in `steps`.
@@ -99,34 +93,3 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
 }
 
 export type JobFinishedDetail = NonNullable<ReturnType<typeof jobFinishedDetail>>;
-
-/**
- * The `Benchmark Case Validated` event (#236) of a finished validation's summary, or undefined for
- * anything else. `validationId` is the one `POST /api/benchmark/validations` answered; `result`
- * is absent when the job reported none (it never ran, or the runner failed: `outcome` says).
- */
-export function caseValidatedDetail(row: SummaryItem, stack: string) {
-  if (row.status?.S !== 'finished' || row.benchmarkValidation?.BOOL !== true) return undefined;
-  const tenant = /^TENANT#([1-9]\d*)$/.exec(row.pk?.S ?? '')?.[1];
-  const jobId = row.jobId?.S;
-  const createdAt = row.createdAt?.S;
-  const finishedAt = row.finishedAt?.S;
-  const repository = row.repository?.S;
-  if (!tenant || !jobId?.startsWith('job_') || !createdAt || !finishedAt || !repository || row.sk?.S !== `JOB#${createdAt}#${jobId}`) return undefined;
-  const result = storedValidationOf(value(row.detail?.M?.validation));
-  return {
-    schemaVersion: 1,
-    stack,
-    tenantId: tenant,
-    validationId: `val_${jobId.slice('job_'.length)}`,
-    jobId,
-    repository,
-    issue: value(row.issue),
-    createdAt,
-    finishedAt,
-    outcome: row.outcome?.S,
-    ...(result ? { result } : {}),
-  };
-}
-
-export type CaseValidatedDetail = NonNullable<ReturnType<typeof caseValidatedDetail>>;

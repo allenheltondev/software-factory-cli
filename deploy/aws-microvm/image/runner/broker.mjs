@@ -142,7 +142,7 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
     if (typeof d?.[name] !== 'string' || d[name] === '') throw new Error(`the job broker's descriptor has no ${name}`);
   }
   if (d.benchmarkBaseSha !== undefined && (!d.benchmark || typeof d.benchmarkBaseSha !== 'string' ||
-      !/^[a-f0-9]{40}$/.test(d.benchmarkBaseSha) || !d.benchmarkWorkflow)) throw new Error('invalid benchmark base descriptor');
+      !/^[a-f0-9]{40}$/.test(d.benchmarkBaseSha))) throw new Error('invalid benchmark base descriptor');
   const filled = {
     ...payload,
     bucket: d.bucket,
@@ -151,12 +151,8 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
     resultKeyPrefix: d.resultKeyPrefix,
     stateKey: d.stateKey,
     ...(typeof d.benchmarkConfigKey === 'string' ? { benchmarkConfigKey: d.benchmarkConfigKey } : {}),
-    ...(d.benchmarkBaseSha !== undefined ? { benchmarkBaseSha: d.benchmarkBaseSha, benchmarkWorkflow: d.benchmarkWorkflow } : {}),
+    ...(d.benchmarkBaseSha !== undefined ? { benchmarkBaseSha: d.benchmarkBaseSha } : {}),
     ...(d.benchmark && typeof d.benchmark === 'object' ? { benchmark: d.benchmark } : {}),
-    // A benchmark case's hidden tests (#224), checked again where they are run (hidden-tests.mjs).
-    ...(d.benchmark && d.hiddenTests && typeof d.hiddenTests === 'object' ? { hiddenTests: d.hiddenTests } : {}),
-    // A case validation (#236): no agent runs; the hidden tests run at these two commits.
-    ...(d.benchmark && d.hiddenTests && d.validation && typeof d.validation === 'object' ? { validation: d.validation } : {}),
     agentKeySecrets: d.agentKeySecrets ?? {},
     // The tenant's agent telemetry (telemetry.mjs), when it is on: where to, and the key's secret.
     ...(d.telemetry && typeof d.telemetry === 'object' ? { telemetry: d.telemetry } : {}),

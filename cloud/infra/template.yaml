@@ -827,14 +827,6 @@ Resources:
         # The benchmark routes (#241) have no API Gateway authorizer, so they are reachable through
         # CloudFront's /api/* behaviour: the function checks the `x-api-key` header, a benchmark API
         # key of an installation with benchmarks on, with the route's scope (server/src/benchmarks/api-keys.ts).
-        Benchmark:
-          Type: Api
-          Properties:
-            RestApiId: !Ref UpdraftApi
-            Path: /api/benchmark/jobs
-            Method: post
-            Auth:
-              Authorizer: NONE
         # Team runs: one job per team on an issue (server/src/benchmarks/team-runs.ts).
         BenchmarkRuns:
           Type: Api
@@ -850,23 +842,6 @@ Resources:
           Properties:
             RestApiId: !Ref UpdraftApi
             Path: /api/benchmark/catalog
-            Method: get
-            Auth:
-              Authorizer: NONE
-        # Validating a benchmark case's hidden tests, no agent (server/src/benchmarks/validation.ts, #236).
-        BenchmarkValidate:
-          Type: Api
-          Properties:
-            RestApiId: !Ref UpdraftApi
-            Path: /api/benchmark/validations
-            Method: post
-            Auth:
-              Authorizer: NONE
-        BenchmarkValidation:
-          Type: Api
-          Properties:
-            RestApiId: !Ref UpdraftApi
-            Path: /api/benchmark/validations/{validationId}
             Method: get
             Auth:
               Authorizer: NONE

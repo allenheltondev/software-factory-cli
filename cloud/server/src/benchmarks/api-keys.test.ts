@@ -186,14 +186,13 @@ describe('benchmark API key authentication (#241)', () => {
     const { plaintext } = await (await create({ name: 'reader', scopes: ['benchmark:read'] })).json() as { plaintext: string };
     expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: true });
     expect(await auth(plaintext, 'benchmark:dispatch')).toEqual({ ok: false, status: 403, body: { disposition: 'scope_missing', scope: 'benchmark:dispatch' } });
-    expect(await auth(plaintext, 'benchmark:validate')).toEqual({ ok: false, status: 403, body: { disposition: 'scope_missing', scope: 'benchmark:validate' } });
   });
 
   it('refuses a valid key of an installation that turned benchmarks off (403 installation_not_enabled), and one whose installation was uninstalled (401)', async () => {
     const { store, auth, create, setRepository } = await setup();
     // A key made while OTHER had benchmarks on, then turned off.
     expect((await setRepository(6601, OTHER)).status).toBe(200);
-    const { plaintext } = await (await create({ name: 'old', scopes: ['benchmark:read', 'benchmark:dispatch', 'benchmark:validate'] }, OTHER)).json() as { plaintext: string };
+    const { plaintext } = await (await create({ name: 'old', scopes: ['benchmark:read', 'benchmark:dispatch'] }, OTHER)).json() as { plaintext: string };
     expect(await auth(plaintext, 'benchmark:read')).toMatchObject({ ok: true, installationId: OTHER, benchmark: { repositoryId: 6601 } });
     expect((await setRepository(null, OTHER)).status).toBe(200);
     expect(await auth(plaintext, 'benchmark:read')).toEqual({ ok: false, status: 403, body: { disposition: 'installation_not_enabled' } });

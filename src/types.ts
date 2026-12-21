@@ -494,6 +494,11 @@ export interface ReviewResult {
    * from the findings block. Absent for runs from before it existed, and when acceptance is off.
    */
   acceptance?: AcceptanceSnapshot;
+  /**
+   * The reviewer was asked to score the benchmark rubric (a benchmark job's review), whether or not
+   * acceptance is on. Older benchmark reviews say so as `acceptance.benchmark` instead.
+   */
+  rubric?: true;
 }
 
 /**
