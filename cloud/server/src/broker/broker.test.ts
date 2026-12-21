@@ -817,7 +817,7 @@ describe('jobAgentKeys', () => {
     expect(jobAgentKeys({})).toBeNull();
     expect(jobAgentKeys({ native: { workerId: 'w' }, agentKeys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'] })).toEqual(['CODEX_API_KEY']);
     expect(jobAgentKeys({ native: { workerId: 'w' } })).toEqual([]);
-    expect(jobAgentKeys({ benchmark: {} as NonNullable<Job['benchmark']> })).toEqual([]);
+    expect(jobAgentKeys({ teamRun: {} as NonNullable<Job['teamRun']> })).toEqual([]);
   });
 });
 

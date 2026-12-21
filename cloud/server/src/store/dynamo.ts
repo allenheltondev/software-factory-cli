@@ -1,5 +1,5 @@
 import { destinationOf, jobTelemetrySnapshotOf, loopOf, routingOf, stepsOf, telemetryOf } from '../jobs/lifecycle.js';
-import { benchmarkIdentityOf } from '../benchmarks/config.js';
+import { teamRunIdentityOf } from '../team-runs/config.js';
 import { nativePartition } from '../native/store.js';
 import { NATIVE_SLOT_HOLD_UNTIL } from '../native/route.js';
 import { jobLogins, managedWorkerId } from '../native/provider.js';
@@ -145,8 +145,8 @@ function toJobSummary(i: Record<string, unknown>): JobSummary {
   return {
     jobId: String(i.jobId),
     ...(i.stop && typeof i.stop === 'object' ? { stop: i.stop as JobStop } : {}),
-    ...(typeof i.benchmarkBaseSha === 'string' ? { benchmarkBaseSha: i.benchmarkBaseSha } : {}),
-    ...(benchmarkIdentityOf(i.benchmark) ? { benchmark: benchmarkIdentityOf(i.benchmark) } : {}),
+    ...(typeof i.pinnedBaseSha === 'string' ? { pinnedBaseSha: i.pinnedBaseSha } : {}),
+    ...(teamRunIdentityOf(i.teamRun) ? { teamRun: teamRunIdentityOf(i.teamRun) } : {}),
     ...(i.executionMode === 'subscription' || i.executionMode === 'standard' ? { executionMode: i.executionMode } : {}),
     repository: String(i.repository),
     ...(typeof i.issue === 'number' ? { issue: i.issue } : {}),
@@ -382,11 +382,6 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     if (typeof item.activeConfigVersion === 'number') t.activeConfigVersion = item.activeConfigVersion;
     if (typeof item.firstJobAt === 'string') t.firstJobAt = item.firstJobAt;
     if (typeof item.publishJobFinishedEvents === 'boolean') t.publishJobFinishedEvents = item.publishJobFinishedEvents;
-    const bench = item.benchmark as Record<string, unknown> | undefined;
-    if (bench && typeof bench === 'object' && Number.isSafeInteger(Number(bench.repositoryId)) && Number(bench.repositoryId) > 0 &&
-        typeof bench.repository === 'string' && typeof bench.enabledAt === 'string' && typeof bench.enabledBy === 'string') {
-      t.benchmark = { repositoryId: Number(bench.repositoryId), repository: bench.repository, enabledAt: bench.enabledAt, enabledBy: bench.enabledBy };
-    }
     if (typeof item.adminDisabledAt === 'string') {
       t.adminDisabled = {
         at: item.adminDisabledAt,
@@ -675,8 +670,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       throw new Error(`markUninstalled: tenant ${id} kept changing; retry the delivery`);
     },
 
-    async pinTeamRun(installation, benchmarkId, task, pin) {
-      const key = { pk: `BENCHMARK#${installation}#${benchmarkId}`, sk: `TEAMRUN#${task}` };
+    async pinTeamRun(installation, runKey, pin) {
+      const key = { pk: `TEAMRUN#${installation}`, sk: `PIN#${runKey}` };
       const stored = await tryUpdate({
         TableName: T,
         Key: key,
@@ -690,8 +685,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       if (typeof out.Item?.teamRunPin !== 'string') throw new Error('Team run pin was not readable after a conflicting write');
       return out.Item.teamRunPin;
     },
-    async getTeamRunPin(installation, benchmarkId, task) {
-      const out = await client.send(new GetCommand({ TableName: T, Key: { pk: `BENCHMARK#${installation}#${benchmarkId}`, sk: `TEAMRUN#${task}` }, ConsistentRead: true }));
+    async getTeamRunPin(installation, runKey) {
+      const out = await client.send(new GetCommand({ TableName: T, Key: { pk: `TEAMRUN#${installation}`, sk: `PIN#${runKey}` }, ConsistentRead: true }));
       return typeof out.Item?.teamRunPin === 'string' ? out.Item.teamRunPin : null;
     },
     async putJob(job) {
@@ -715,8 +710,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                     ...jobSummaryKey(job),
                     executionMode: job.native ? 'subscription' : 'standard',
                     jobId: job.jobId,
-                    ...(job.benchmark ? { benchmark: job.benchmark } : {}),
-                    ...(job.benchmarkBaseSha ? { benchmarkBaseSha: job.benchmarkBaseSha } : {}),
+                    ...(job.teamRun ? { teamRun: job.teamRun } : {}),
+                    ...(job.pinnedBaseSha ? { pinnedBaseSha: job.pinnedBaseSha } : {}),
                     repository: job.repository,
                     ...(job.issue !== undefined ? { issue: job.issue } : {}),
                     ...(job.pullRequest !== undefined ? { pullRequest: job.pullRequest } : {}),
@@ -816,8 +811,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(i.stop && typeof i.stop === 'object' ? { stop: i.stop as JobStop } : {}),
         ...(typeof i.resumeOf === 'string' ? { resumeOf: i.resumeOf } : {}),
         ...(typeof i.workflowIssue === 'number' ? { workflowIssue: i.workflowIssue } : {}),
-        ...(typeof i.benchmarkBaseSha === 'string' ? { benchmarkBaseSha: i.benchmarkBaseSha } : {}),
-        ...(benchmarkIdentityOf(i.benchmark) ? { benchmark: benchmarkIdentityOf(i.benchmark) } : {}),
+        ...(typeof i.pinnedBaseSha === 'string' ? { pinnedBaseSha: i.pinnedBaseSha } : {}),
+        ...(teamRunIdentityOf(i.teamRun) ? { teamRun: teamRunIdentityOf(i.teamRun) } : {}),
         tokenHash: String(i.tokenHash),
         ...(i.native ? { native: i.native as Job['native'] } : {}),
         ...(i.onBehalfOf && typeof i.onBehalfOf === 'object' && typeof (i.onBehalfOf as Record<string, unknown>).actor === 'string' && typeof (i.onBehalfOf as Record<string, unknown>).via === 'string'
@@ -1071,21 +1066,6 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         return 'no_tenant';
       }
     },
-    async setTenantBenchmark(id, benchmark) {
-      try {
-        await client.send(new UpdateCommand({
-          TableName: T, Key: tenantKey(id),
-          UpdateExpression: benchmark ? 'SET benchmark = :benchmark' : 'REMOVE benchmark',
-          ConditionExpression: 'attribute_exists(pk) AND (attribute_not_exists(disabledReason) OR disabledReason <> :uninstalled)',
-          ExpressionAttributeValues: { ':uninstalled': 'uninstalled', ...(benchmark ? { ':benchmark': { ...benchmark } } : {}) },
-        }));
-        return 'updated';
-      } catch (error) {
-        if (!(error instanceof ConditionalCheckFailedException)) throw error;
-        return 'no_tenant';
-      }
-    },
-
     async setAdminDisabled(id, disabled) {
       const notUninstalled = 'attribute_exists(pk) AND (attribute_not_exists(disabledReason) OR disabledReason <> :uninstalled)';
       const missingOrUninstalled = async () => ((await getTenantItem(id, true)) ? 'uninstalled' : 'no_tenant');

@@ -15,7 +15,7 @@ import type { BundleKeys } from '../tenants/key-needs.js';
 import { safeMessage } from '../tenants/redact.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
 import { dayOf, monthOf, tenantQuotas, type ThrottleNotice } from './quotas.js';
-import { BENCHMARK_LABEL, isBenchmarkLabel, type BenchmarkIdentity } from '../benchmarks/config.js';
+import { TEAM_RUN_LABEL, isTeamRunLabel, type TeamRunIdentity } from '../team-runs/config.js';
 
 export type { ThrottleNotice } from './quotas.js';
 
@@ -302,8 +302,9 @@ const loginsOfRoute = (route: string): NativeProvider[] => (route === 'standard'
 export interface LaunchRequest {
   /** Server-owned workflow provenance, used by durable recovery after job retention expires. */
   workflowIssue?: number;
-  benchmark?: { baseSha: string; identity: BenchmarkIdentity; configVersion: number; configYaml: string;
-    /** The published workflow's trigger label, which its dispatch rules are checked against (the delivery carries the benchmark marker). */
+  /** A team run's job (team-runs/team-runs.ts): its commit, its identity and its private copy of a published config. */
+  teamRun?: { baseSha: string; identity: TeamRunIdentity; configVersion: number; configYaml: string;
+    /** The published workflow's trigger label, which its dispatch rules are checked against (the delivery carries the team run label). */
     triggerLabel: string;
     /** Every key the pinned workflow can need (its team's and its reviewer's). */
     agentKeys: string[] };
@@ -428,16 +429,16 @@ export function createLauncher(deps: LaunchDeps) {
     if (req.jobId !== undefined && !JOB_ID.test(req.jobId)) return { status: 400, disposition: 'bad_job_id' };
     const eventName = req.eventName ?? 'issues';
     const isIssue = eventName === 'issues';
-    const benchmark = req.benchmark;
-    if (benchmark && !/^[a-f0-9]{40}$/.test(benchmark.baseSha)) {
+    const teamRun = req.teamRun;
+    if (teamRun && !/^[a-f0-9]{40}$/.test(teamRun.baseSha)) {
       return { status: 400, disposition: 'invalid_base_sha' };
     }
-    if (benchmark ? (!isIssue || req.payload.label?.name !== BENCHMARK_LABEL || !req.jobId)
-      : isBenchmarkLabel(req.payload.label?.name)) return skip('not_dispatched');
+    if (teamRun ? (!isIssue || req.payload.label?.name !== TEAM_RUN_LABEL || !req.jobId)
+      : isTeamRunLabel(req.payload.label?.name)) return skip('not_dispatched');
     if (isIssue ? !Number.isInteger(req.payload.issue?.number) : !Object.hasOwn(PULL_REQUEST_ACTIONS, eventName)) return skip('ignored');
     // A trigger label the App applied at a member's request from the console counts as theirs:
     // GitHub records the App's bot as its actor, and the console start says who asked.
-    const onBehalfOf = isIssue && !benchmark ? await consoleStarter(req) : undefined;
+    const onBehalfOf = isIssue && !teamRun ? await consoleStarter(req) : undefined;
     const sender = onBehalfOf?.actor ?? req.payload.sender?.login;
 
     // Strongly consistent, both: a delivery right after a publish sees the new active config (not
@@ -448,11 +449,7 @@ export function createLauncher(deps: LaunchDeps) {
     // A pull request action that leads to no work (opened, labeled, ...): before any more reads.
     if (!isIssue && (typeof req.payload.action !== 'string' || !PULL_REQUEST_ACTIONS[eventName]!.includes(req.payload.action))) return skip('ignored');
     if (tenant.status !== 'active') return skip('tenant_inactive');
-    // A team run's jobs run only in the installation's benchmark repository (docs/benchmark-dispatch.md).
-    if (benchmark && (tenant.benchmark === undefined || req.payload.repository?.id !== tenant.benchmark.repositoryId)) {
-      return skip('not_dispatched', { reason: 'not_benchmark_repository' });
-    }
-    const configVersion = benchmark?.configVersion ?? tenant.activeConfigVersion;
+    const configVersion = teamRun?.configVersion ?? tenant.activeConfigVersion;
     if (configVersion === undefined) return skip('no_config');
     const config = await deps.store.getConfigVersion(req.installationId, configVersion, { consistent: true });
     // What the job is for: an issue (its label) or a pull request (its review loop).
@@ -461,7 +458,7 @@ export function createLauncher(deps: LaunchDeps) {
     // jobAgentKeys). `unchecked`: a close, which runs no agent of its own, is never refused for a
     // key; it is still handed its workflow's keys, as run-event may find review work to do in it.
     let decision: { repository: string; repositoryId: number; keys: string[] | null; unscoped?: true; unchecked?: true; label?: string; issue?: number; pullRequest?: number };
-    const binding = benchmark ? undefined : deps.native?.route.installationId === req.installationId ? deps.native : await deps.resolveNative?.(req.installationId);
+    const binding = teamRun ? undefined : deps.native?.route.installationId === req.installationId ? deps.native : await deps.resolveNative?.(req.installationId);
     const mode = await binding?.mode?.();
     const triggers = binding ? (mode?.triggers ?? legacyNativeTriggers(binding.route)) : [];
     // Codex on a ChatGPT plan (#125): its own session and its own explicit triggers, never legacy ones.
@@ -471,7 +468,7 @@ export function createLauncher(deps: LaunchDeps) {
     let codexBinding: NativeLaunch | undefined;
     let codexMode: NativeMode | undefined;
     let codexFailure: unknown;
-    if (!benchmark && deps.resolveCodex) {
+    if (!teamRun && deps.resolveCodex) {
       try {
         codexBinding = await deps.resolveCodex(req.installationId);
         codexMode = await codexBinding?.mode?.();
@@ -492,14 +489,14 @@ export function createLauncher(deps: LaunchDeps) {
         repositoryFullName: req.payload.repository?.full_name,
         repositoryId: req.payload.repository?.id,
         // A team run is checked as its workflow's own trigger would be: same repository, actor and pause rules.
-        label: benchmark ? benchmark.triggerLabel : req.payload.label?.name,
+        label: teamRun ? teamRun.triggerLabel : req.payload.label?.name,
         sender,
       });
       if (!d.start) {
         log({ delivery: req.deliveryId, installationId: req.installationId, ignored: d.reason });
         return skip('not_dispatched', { reason: d.code, message: d.reason });
       }
-      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: benchmark ? benchmark.agentKeys : d.keys, label: d.label, issue: req.payload.issue!.number as number };
+      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: teamRun ? teamRun.agentKeys : d.keys, label: d.label, issue: req.payload.issue!.number as number };
     } else {
       const subject = pullRequestOfPayload(eventName, req.payload);
       const event = {
@@ -759,8 +756,8 @@ export function createLauncher(deps: LaunchDeps) {
         .recordRefusal(req.installationId, { at: new Date(now()).toISOString(), deliveryId: req.deliveryId, repository: decision.repository, issue: issueNumber, reason })
         .catch((err: unknown) => log({ delivery: req.deliveryId, warning: `could not record the refusal: ${(err as Error)?.name}` }));
       // A person has to add the key: said once on the issue or pull request. Not for queued work
-      // (its own comment says it), a console retry (the person is there) or a benchmark.
-      if (!req.queued && !req.retry && !req.retryRuntime && !benchmark && deps.notifyRefused) {
+      // (its own comment says it), a console retry (the person is there) or a team run.
+      if (!req.queued && !req.retry && !req.retryRuntime && !teamRun && deps.notifyRefused) {
         await deps
           .notifyRefused({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, number: issueNumber, pullRequest: !isIssue, message: reason, missing: Array.isArray(detail.missing) ? (detail.missing as string[]) : [], configVersion })
           .catch((err: unknown) => log({ delivery: req.deliveryId, installationId: req.installationId, warning: `could not comment on the refusal: ${(err as Error)?.name ?? 'error'}` }));
@@ -839,16 +836,16 @@ export function createLauncher(deps: LaunchDeps) {
       const issue = number;
       const first = await deps.store.recordThrottle(req.installationId, month, { repositoryId: decision.repositoryId, issue, day });
       log({ delivery: req.deliveryId, installationId: req.installationId, repository: decision.repository, issue, throttled: limit });
-      if (first && !benchmark && !req.queued && deps.notifyThrottled) {
+      if (first && !teamRun && !req.queued && deps.notifyThrottled) {
         await deps
           .notifyThrottled({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, issue, limit, quotas, ...(decision.pullRequest !== undefined ? { pullRequest: true } : {}) })
           .catch((err: unknown) => log({ delivery: req.deliveryId, installationId: req.installationId, warning: `could not comment on the issue: ${(err as Error)?.message}` }));
       }
       return skip('throttled', { reason: limit });
     };
-    // A fresh delivery of eligible work (not a console retry, a sign-in resume or a benchmark arm,
+    // A fresh delivery of eligible work (not a console retry, a sign-in resume or a team run's job,
     // which keep their own paths) waits in the admission queue rather than being refused for capacity.
-    const queue = deps.queue && !benchmark && !req.retry && !req.resumeClaude && !req.retryRuntime && !req.queued ? deps.queue : undefined;
+    const queue = deps.queue && !teamRun && !req.retry && !req.resumeClaude && !req.retryRuntime && !req.queued ? deps.queue : undefined;
     const enqueue = async (reason: 'concurrent_jobs' | 'platform_concurrency' | 'queue_ahead'): Promise<LaunchResult> => {
       let out;
       // Released once: as soon as the entry is kept, or here if the enqueue failed. Never again
@@ -919,8 +916,7 @@ export function createLauncher(deps: LaunchDeps) {
       repository: decision.repository,
       repositoryId: decision.repositoryId,
       configVersion,
-      ...(benchmark ? { benchmark: benchmark.identity,
-        benchmarkBaseSha: benchmark.baseSha } : {}),
+      ...(teamRun ? { teamRun: teamRun.identity, pinnedBaseSha: teamRun.baseSha } : {}),
       deliveryId: req.deliveryId,
       eventName,
       ...(native ? { native: { workerId: native.route.workerId, ...(native.route.generation ? { generation: native.route.generation } : {}), ...(workerMode?.routingVersion !== undefined ? { routingVersion: workerMode.routingVersion } : {}),
@@ -951,7 +947,7 @@ export function createLauncher(deps: LaunchDeps) {
     let microvmId: string | undefined;
     try {
       const paths = jobPaths(job);
-      if (benchmark && paths.benchmarkConfigKey) await deps.putEvent(paths.benchmarkConfigKey, benchmark.configYaml);
+      if (teamRun && paths.teamRunConfigKey) await deps.putEvent(paths.teamRunConfigKey, teamRun.configYaml);
       await deps.putEvent(paths.eventKey, req.body);
       await deps.store.putJob(job);
       recorded = true;

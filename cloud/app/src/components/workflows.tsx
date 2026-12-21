@@ -275,7 +275,7 @@ export function reasonLabel(code: string): string | undefined {
 
 /**
  * The route a job ran on: its tier (and the tier first chosen, after an escalation), pool and why.
- * A job its tier did not route (a fixed pool, a benchmark arm) shows the difficulty it was assessed at.
+ * A job its tier did not route (a fixed pool, a team run's team) shows the difficulty it was assessed at.
  */
 export function routingLabel(r: NonNullable<WorkflowEvent['routing']>): string {
   const parts = [

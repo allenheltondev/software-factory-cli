@@ -421,7 +421,6 @@ export function assessAcceptance(snapshot: AcceptanceSnapshot, findingsText: str
       else said.set(id, entry);
       continue;
     }
-    if (snapshot.benchmark) continue;
     // A criterion the reviewer adds: one it inferred from the issue, or from authorized steering.
     const text = clean(entry.text, MAX_CRITERION_TEXT);
     if (/^[IS]\d{1,2}$/.test(id) && text && added.length < MAX_INFERRED && !added.some((a) => a.id === id)) {
@@ -459,9 +458,9 @@ export function assessAcceptance(snapshot: AcceptanceSnapshot, findingsText: str
     } else if (status === 'verified' && !evidence.length) {
       status = 'unverified';
       notes.push('it was called verified without a file, test, check, commit or link reference, so it is unverified');
-    } else if (status === 'not-applicable' && (snapshot.benchmark || !note)) {
+    } else if (status === 'not-applicable' && !note) {
       status = 'unverified';
-      notes.push(snapshot.benchmark ? 'benchmark criteria cannot be waived' : 'it was called not applicable without a reason, so it is unverified');
+      notes.push('it was called not applicable without a reason, so it is unverified');
     }
     return { ...base, claimed, status, evidence, note, notes };
   };

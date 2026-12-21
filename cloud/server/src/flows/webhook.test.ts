@@ -79,11 +79,11 @@ describe('verifySignature', () => {
 });
 
 describe('webhook', () => {
-  it('fences ordinary dispatch for the reserved benchmark label', async () => {
+  it('fences ordinary dispatch for the reserved team run label', async () => {
     const launch = vi.fn<Launcher>(async () => ({ status: 202, disposition: 'launched' }));
     const routines = vi.fn(async () => null);
     const { deliver } = await setup(undefined, launch, { routines });
-    expect(await deliver('issues', { action: 'labeled', installation: { id: 55 }, issue: { number: 12 }, label: { name: 'Updraft:Benchmark' } }))
+    expect(await deliver('issues', { action: 'labeled', installation: { id: 55 }, issue: { number: 12 }, label: { name: 'Updraft:Team-Run' } }))
       .toMatchObject({ body: { disposition: 'not_dispatched' } });
     expect(routines).not.toHaveBeenCalled();
     expect(launch).not.toHaveBeenCalled();

@@ -824,24 +824,24 @@ Resources:
               Action: iam:PassRole
               Resource: !GetAtt MicrovmExecutionRole.Arn
       Events:
-        # The benchmark routes (#241) have no API Gateway authorizer, so they are reachable through
-        # CloudFront's /api/* behaviour: the function checks the `x-api-key` header, a benchmark API
-        # key of an installation with benchmarks on, with the route's scope (server/src/benchmarks/api-keys.ts).
-        # Team runs: one job per team on an issue (server/src/benchmarks/team-runs.ts).
-        BenchmarkRuns:
+        # The team run routes (#241) have no API Gateway authorizer, so they are reachable through
+        # CloudFront's /api/* behaviour: the function checks the `x-api-key` header, a team run API
+        # key of the installation with the route's scope (server/src/team-runs/api-keys.ts).
+        # Team runs: one job per team on an issue (server/src/team-runs/team-runs.ts).
+        TeamRuns:
           Type: Api
           Properties:
             RestApiId: !Ref UpdraftApi
-            Path: /api/benchmark/runs
+            Path: /api/team-runs
             Method: post
             Auth:
               Authorizer: NONE
-        # What a benchmark can be built from (server/src/benchmarks/catalog.ts, #235).
-        BenchmarkCatalog:
+        # What a team run can use (server/src/team-runs/catalog.ts, #235).
+        TeamRunCatalog:
           Type: Api
           Properties:
             RestApiId: !Ref UpdraftApi
-            Path: /api/benchmark/catalog
+            Path: /api/team-runs/catalog
             Method: get
             Auth:
               Authorizer: NONE

@@ -1,31 +1,30 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DynamoDBClient, TransactionCanceledException } from '@aws-sdk/client-dynamodb';
 import { DeleteCommand, DynamoDBDocumentClient, GetCommand, QueryCommand, TransactWriteCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
-import type { Store, TenantBenchmark } from '../store/store.js';
+import type { Store } from '../store/store.js';
 
 /**
- * Benchmark API keys (#241): per-installation keys a benchmark harness sends as `x-api-key` to
- * /api/benchmark/*, in place of a SigV4 signature, so it can call the well-known
+ * Team run API keys (#241): per-installation keys a caller (an evaluation harness) sends as
+ * `x-api-key` to /api/team-runs, in place of a SigV4 signature, so it can call the well-known
  * `https://updraft.<domain>/api/...` through CloudFront from any account.
  *
- * A key is `updraft_bk_<installationId>_<keyId>_<secret>`: the installation and key id say which
+ * A key is `updraft_tr_<installationId>_<keyId>_<secret>`: the installation and key id say which
  * row to read, and only a SHA-256 of the secret is stored. The plaintext is returned once, when it
  * is created, and never again. Revoking deletes the row, so a revoked key is an unknown one.
  */
 
-// A key stored with the removed `benchmark:validate` scope keeps its other scopes (keyOf drops it).
-export const BENCHMARK_SCOPES = ['benchmark:read', 'benchmark:dispatch'] as const;
-export type BenchmarkScope = (typeof BENCHMARK_SCOPES)[number];
-export const MAX_BENCHMARK_KEYS = 10;
-export const BENCHMARK_KEY_HEADER = 'x-api-key';
+export const TEAM_RUN_SCOPES = ['team-runs:read', 'team-runs:start'] as const;
+export type TeamRunScope = (typeof TEAM_RUN_SCOPES)[number];
+export const MAX_TEAM_RUN_KEYS = 10;
+export const API_KEY_HEADER = 'x-api-key';
 
-const KEY = /^updraft_bk_([1-9][0-9]{0,15})_([0-9a-f]{16})_([0-9a-f]{64})$/;
+const KEY = /^updraft_tr_([1-9][0-9]{0,15})_([0-9a-f]{16})_([0-9a-f]{64})$/;
 
-export interface BenchmarkKey {
+export interface TeamRunKey {
   keyId: string;
   name: string;
-  scopes: BenchmarkScope[];
-  /** The key's first part, `updraft_bk_<installationId>_<keyId>`: no secret, safe to show. */
+  scopes: TeamRunScope[];
+  /** The key's first part, `updraft_tr_<installationId>_<keyId>`: no secret, safe to show. */
   prefix: string;
   createdAt: string;
   createdBy: string;
@@ -33,64 +32,64 @@ export interface BenchmarkKey {
   /** SHA-256 of the secret, hex. Never leaves the server. */
   hash: string;
 }
-export type PublicBenchmarkKey = Omit<BenchmarkKey, 'hash'>;
-export const publicBenchmarkKey = ({ hash: _hash, ...key }: BenchmarkKey): PublicBenchmarkKey => key;
+export type PublicTeamRunKey = Omit<TeamRunKey, 'hash'>;
+export const publicTeamRunKey = ({ hash: _hash, ...key }: TeamRunKey): PublicTeamRunKey => key;
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
-export const benchmarkKeyPrefix = (installationId: number, keyId: string) => `updraft_bk_${installationId}_${keyId}`;
+export const teamRunKeyPrefix = (installationId: number, keyId: string) => `updraft_tr_${installationId}_${keyId}`;
 
 /** A new key: its plaintext (shown once) and the row that stores only its hash. */
-export function mintBenchmarkKey(installationId: number): { plaintext: string; keyId: string; prefix: string; hash: string } {
+export function mintTeamRunKey(installationId: number): { plaintext: string; keyId: string; prefix: string; hash: string } {
   const keyId = randomBytes(8).toString('hex');
   const secret = randomBytes(32).toString('hex');
-  const prefix = benchmarkKeyPrefix(installationId, keyId);
+  const prefix = teamRunKeyPrefix(installationId, keyId);
   return { plaintext: `${prefix}_${secret}`, keyId, prefix, hash: sha256(secret) };
 }
 
 /** The parts of a well-formed key, or null. Says nothing about whether it is valid. */
-export function parseBenchmarkKey(raw: string): { installationId: number; keyId: string; secret: string } | null {
+export function parseTeamRunKey(raw: string): { installationId: number; keyId: string; secret: string } | null {
   const m = KEY.exec(raw);
   if (!m) return null;
   const installationId = Number(m[1]);
   return Number.isSafeInteger(installationId) ? { installationId, keyId: m[2]!, secret: m[3]! } : null;
 }
 
-export interface BenchmarkKeyStore {
-  list(installationId: number): Promise<BenchmarkKey[]>;
-  get(installationId: number, keyId: string): Promise<BenchmarkKey | null>;
+export interface TeamRunKeyStore {
+  list(installationId: number): Promise<TeamRunKey[]>;
+  get(installationId: number, keyId: string): Promise<TeamRunKey | null>;
   /**
    * Only a new row, only while the tenant is not uninstalled, and only while the installation holds
    * fewer than `max` keys: a counter moved in the same transaction ('full' otherwise).
    */
-  put(installationId: number, key: BenchmarkKey, max: number): Promise<'stored' | 'uninstalled' | 'conflict' | 'full'>;
+  put(installationId: number, key: TeamRunKey, max: number): Promise<'stored' | 'uninstalled' | 'conflict' | 'full'>;
   /** Deletes the row, and gives its place under the cap back; false when there was none. */
   remove(installationId: number, keyId: string): Promise<boolean>;
   /** Best effort: the key's last use, only while it still exists. */
   touch(installationId: number, keyId: string, at: string): Promise<void>;
 }
 
-function keyOf(raw: Record<string, unknown> | undefined): BenchmarkKey | null {
+function keyOf(raw: Record<string, unknown> | undefined): TeamRunKey | null {
   if (!raw || typeof raw.keyId !== 'string' || typeof raw.name !== 'string' || typeof raw.prefix !== 'string' ||
       typeof raw.hash !== 'string' || !/^[0-9a-f]{64}$/.test(raw.hash) || typeof raw.createdAt !== 'string' ||
       typeof raw.createdBy !== 'string' || !Array.isArray(raw.scopes)) return null;
-  const scopes = raw.scopes.filter((s): s is BenchmarkScope => (BENCHMARK_SCOPES as readonly unknown[]).includes(s));
+  const scopes = raw.scopes.filter((s): s is TeamRunScope => (TEAM_RUN_SCOPES as readonly unknown[]).includes(s));
   return { keyId: raw.keyId, name: raw.name, scopes, prefix: raw.prefix, hash: raw.hash, createdAt: raw.createdAt, createdBy: raw.createdBy,
     ...(typeof raw.lastUsedAt === 'string' ? { lastUsedAt: raw.lastUsedAt } : {}) };
 }
 
-export function createDynamoBenchmarkKeyStore(tableName: string, client = DynamoDBDocumentClient.from(new DynamoDBClient({}))): BenchmarkKeyStore {
-  const key = (id: number, keyId: string) => ({ pk: `TENANT#${id}`, sk: `BENCHKEY#${keyId}` });
-  // Not under BENCHKEY#, so a list never reads it.
-  const countKey = (id: number) => ({ pk: `TENANT#${id}`, sk: 'BENCHKEYS' });
+export function createDynamoTeamRunKeyStore(tableName: string, client = DynamoDBDocumentClient.from(new DynamoDBClient({}))): TeamRunKeyStore {
+  const key = (id: number, keyId: string) => ({ pk: `TENANT#${id}`, sk: `TEAMRUNKEY#${keyId}` });
+  // Not under TEAMRUNKEY#, so a list never reads it.
+  const countKey = (id: number) => ({ pk: `TENANT#${id}`, sk: 'TEAMRUNKEYS' });
   return {
     async list(id) {
-      const result: BenchmarkKey[] = [];
+      const result: TeamRunKey[] = [];
       let ExclusiveStartKey: Record<string, unknown> | undefined;
       do {
         const page = await client.send(new QueryCommand({
           TableName: tableName,
           KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
-          ExpressionAttributeValues: { ':pk': `TENANT#${id}`, ':prefix': 'BENCHKEY#' },
+          ExpressionAttributeValues: { ':pk': `TENANT#${id}`, ':prefix': 'TEAMRUNKEY#' },
           ConsistentRead: true, ExclusiveStartKey,
         }));
         for (const raw of page.Items ?? []) { const k = keyOf(raw); if (k) result.push(k); }
@@ -104,7 +103,7 @@ export function createDynamoBenchmarkKeyStore(tableName: string, client = Dynamo
     },
     async put(id, row, max) {
       // With the uninstall check in the same transaction, as agent keys and routines: no key row is
-      // written after the uninstall sweep. The count row (`BENCHKEYS`) holds the cap.
+      // written after the uninstall sweep. The count row (`TEAMRUNKEYS`) holds the cap.
       try {
         await client.send(new TransactWriteCommand({
           TransactItems: [
@@ -162,14 +161,14 @@ export function createDynamoBenchmarkKeyStore(tableName: string, client = Dynamo
   };
 }
 
-export type BenchmarkAuth =
-  | { ok: true; installationId: number; keyId: string; benchmark: TenantBenchmark }
+export type TeamRunAuth =
+  | { ok: true; installationId: number; keyId: string }
   | { ok: false; status: 401; body: { disposition: 'unauthorized' } }
-  | { ok: false; status: 403; body: { disposition: 'installation_not_enabled' } | { disposition: 'scope_missing'; scope: BenchmarkScope } };
+  | { ok: false; status: 403; body: { disposition: 'scope_missing'; scope: TeamRunScope } };
 
 /** The `x-api-key` header, whatever its case. */
 export function apiKeyHeader(headers: Record<string, string | undefined> | null | undefined): string | undefined {
-  for (const [name, value] of Object.entries(headers ?? {})) if (name.toLowerCase() === BENCHMARK_KEY_HEADER) return value;
+  for (const [name, value] of Object.entries(headers ?? {})) if (name.toLowerCase() === API_KEY_HEADER) return value;
   return undefined;
 }
 
@@ -177,19 +176,18 @@ export function apiKeyHeader(headers: Record<string, string | undefined> | null 
 const TOUCH_EVERY_MS = 60_000;
 
 /**
- * Checks a benchmark request's key. 401 for a missing, malformed, unknown or revoked key, or one
- * whose installation was uninstalled; 403 for a valid key of an installation with benchmarks off
- * (no benchmark repository: `installation_not_enabled`) or without the route's scope
+ * Checks a team run request's key. 401 for a missing, malformed, unknown or revoked key, or one
+ * whose installation was uninstalled; 403 for a valid key without the route's scope
  * (`scope_missing`, with the `scope` it needs). The key is never logged or returned. On success it
- * names the key's installation and its benchmark repository, the only ones the request may reach.
+ * names the key's installation, the only one the request may reach.
  */
-export async function authenticateBenchmarkKey(
+export async function authenticateTeamRunKey(
   raw: string | undefined,
-  scope: BenchmarkScope,
-  deps: { keys: BenchmarkKeyStore; tenants: Pick<Store, 'getTenant'>; now?: () => number; logError?: (err: unknown) => void },
-): Promise<BenchmarkAuth> {
+  scope: TeamRunScope,
+  deps: { keys: TeamRunKeyStore; tenants: Pick<Store, 'getTenant'>; now?: () => number; logError?: (err: unknown) => void },
+): Promise<TeamRunAuth> {
   const unauthorized = { ok: false as const, status: 401 as const, body: { disposition: 'unauthorized' as const } };
-  const parsed = raw ? parseBenchmarkKey(raw.trim()) : null;
+  const parsed = raw ? parseTeamRunKey(raw.trim()) : null;
   if (!parsed) return unauthorized;
   const row = await deps.keys.get(parsed.installationId, parsed.keyId);
   // Hash even when there is no row, so an unknown key takes as long as a wrong one.
@@ -199,11 +197,10 @@ export async function authenticateBenchmarkKey(
   // Strongly consistent: an uninstall just committed refuses the key at once (its rows linger on a TTL).
   const tenant = await deps.tenants.getTenant(parsed.installationId, { consistent: true });
   if (!tenant || tenant.disabledReason === 'uninstalled') return unauthorized;
-  if (!tenant.benchmark) return { ok: false, status: 403, body: { disposition: 'installation_not_enabled' } };
   if (!row.scopes.includes(scope)) return { ok: false, status: 403, body: { disposition: 'scope_missing', scope } };
   const now = (deps.now ?? Date.now)();
   if (!row.lastUsedAt || now - Date.parse(row.lastUsedAt) >= TOUCH_EVERY_MS) {
     await deps.keys.touch(parsed.installationId, parsed.keyId, new Date(now).toISOString()).catch((err) => deps.logError?.(err));
   }
-  return { ok: true, installationId: parsed.installationId, keyId: parsed.keyId, benchmark: tenant.benchmark };
+  return { ok: true, installationId: parsed.installationId, keyId: parsed.keyId };
 }

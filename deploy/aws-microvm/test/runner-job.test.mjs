@@ -138,16 +138,17 @@ const written = (calls) => {
 const onLinuxLikeHost = process.platform !== 'win32';
 
 describe.runIf(onLinuxLikeHost)('runJob', () => {
-  it('runs each benchmark arm with its private config and the published prompt', async () => {
-    for (const arm of ['fast', 'deep']) {
-      const benchmark = { runId: 'pilot', caseId: 'issue-12', arm };
-      const benchmarkConfigKey = `events/${arm}/benchmark-config.yaml`;
-      const pinned = `agents:\n  ${arm}: { model: ${arm}-1 }\n`;
-      const { deps } = fakeDeps('success', { objects: { [benchmarkConfigKey]: pinned } });
-      const result = await runJob(request({ benchmark, benchmarkConfigKey, benchmarkBaseSha: 'a'.repeat(40) }), deps);
-      expect(result).toMatchObject({ outcome: 'succeeded', benchmark });
+  it("runs each team run's job with its private config, its pinned commit and the published prompt", async () => {
+    for (const team of ['fast', 'deep']) {
+      const teamRun = { runKey: 'pilot:issue-12:1', team, tags: { benchmarkId: 'pilot' } };
+      const teamRunConfigKey = `events/${team}/team-run-config.yaml`;
+      const pinned = `agents:\n  ${team}: { model: ${team}-1 }\n`;
+      const { deps } = fakeDeps('success', { objects: { [teamRunConfigKey]: pinned } });
+      const result = await runJob(request({ teamRun, teamRunConfigKey, pinnedBaseSha: 'a'.repeat(40) }), deps);
+      expect(result).toMatchObject({ outcome: 'succeeded', teamRun });
       const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
-      expect(record.env.UPDRAFT_BENCHMARK_BASE_SHA).toBe('a'.repeat(40));
+      expect(record.env.UPDRAFT_BASE_SHA).toBe('a'.repeat(40));
+      expect(record.env.UPDRAFT_REVIEW_RUBRIC).toBe('1');
       expect(record.config).toBe(pinned);
       expect(record.prompt).toBe('# Implement the issue\n');
     }
@@ -1139,27 +1140,28 @@ describe('finishDetail (#71)', () => {
     expect(finishDetail({ updraftOutcome: 'failed', summary: older, logs: [] }).steps[0].outcome).toBe('failed');
   });
 
-  it("keeps a benchmark job's assessed difficulty while its routing stays fixed", async () => {
+  it("keeps a team run job's assessed difficulty while its routing stays fixed", async () => {
     const { finishDetail } = await import('../image/runner/job.mjs');
     const routing = { source: 'pool', pool: 'mid', risk: 'medium', confidence: 0.75, assessedTier: 'complex', assessedBy: 'heuristic' };
-    expect(finishDetail({ benchmark: { runId: 'r', caseId: 'c', arm: 'a' }, summary: { routing }, logs: [] }).routing)
-      .toEqual({ source: 'fixed', pool: 'benchmark', assessedTier: 'complex', assessedBy: 'heuristic', risk: 'medium' });
-    expect(finishDetail({ benchmark: { runId: 'r', caseId: 'c', arm: 'a' }, summary: {}, logs: [] }).routing).toEqual({ source: 'fixed', pool: 'benchmark' });
+    const teamRun = { runKey: 'r', team: 'alpha', tags: {} };
+    expect(finishDetail({ teamRun, summary: { routing }, logs: [] }).routing)
+      .toEqual({ source: 'fixed', pool: 'alpha', assessedTier: 'complex', assessedBy: 'heuristic', risk: 'medium' });
+    expect(finishDetail({ teamRun, summary: {}, logs: [] }).routing).toEqual({ source: 'fixed', pool: 'alpha' });
     expect(finishDetail({ summary: { routing }, logs: [] }).routing).toEqual(routing);
   });
 
   it("reports a team run's team as its pool, and the issue its agent was given", async () => {
     const { finishDetail, qualityOf } = await import('../image/runner/job.mjs');
-    const benchmark = { runId: 'pilot', caseId: 'task-1', arm: 'alpha', team: 'alpha' };
-    expect(finishDetail({ benchmark, summary: {}, logs: [] }).routing).toEqual({ source: 'fixed', pool: 'alpha' });
+    const teamRun = { runKey: 'pilot:task-1:1', team: 'alpha', tags: {} };
+    expect(finishDetail({ teamRun, summary: {}, logs: [] }).routing).toEqual({ source: 'fixed', pool: 'alpha' });
     const summary = { baseSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' };
-    expect(qualityOf({ benchmark, summary })).toEqual({ startingSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' });
-    // Only a benchmark job reports either.
+    expect(qualityOf({ teamRun, summary })).toEqual({ startingSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' });
+    // Only a team run's job reports either.
     expect(qualityOf({ summary })).toBeUndefined();
-    // A benchmark job's review rubric, which only a benchmark job's review scores.
+    // A team run job's review rubric, which only its review scores.
     const rubric = { implementation: 4, tests: 2, security: 3, conventions: 1 };
     const reviewed = { ...summary, loop: { finalReview: { rubric } } };
-    expect(qualityOf({ benchmark, summary: reviewed })).toMatchObject({ rubric });
+    expect(qualityOf({ teamRun, summary: reviewed })).toMatchObject({ rubric });
     expect(qualityOf({ summary: reviewed })).toBeUndefined();
   });
 });

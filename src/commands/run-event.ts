@@ -40,7 +40,7 @@ import { decideWebhook, type WebhookDeps, type WebhookEventInfo } from '../polle
 import { consoleContextFromEnv, createAssignmentCommenter, type AssignmentCommenter } from '../publish/assignment-comment.js';
 import { createFailureCommenter, failureCommentsEnabled } from '../publish/failure-comment.js';
 import { createPublisher, publicationEnabled, type PublishDeps } from '../publish/publish.js';
-import { benchmarkRubric, finalReviewCounts, type FinalReviewCounts } from '../publish/acceptance.js';
+import { finalReviewCounts, reviewRubric, type FinalReviewCounts } from '../publish/acceptance.js';
 import { evaluateCiAll, postCiNotices } from '../publish/ci.js';
 import { evaluateAutoMerges } from '../publish/merge.js';
 import { evaluateSuggestionsAll } from '../publish/suggestions.js';
@@ -159,7 +159,7 @@ export interface RunEventJobSummary {
   pushedSha?: string;
   /**
    * A reviewer run's own verdict, from its own record: the pull request and the commit it reviewed,
-   * and what it said of them, with its benchmark rubric scores when it gave them (`rubric`, as
+   * and what it said of them, with its rubric scores when it gave them (`rubric`, as
    * `loop.finalReview.rubric`). Absent when the run recorded no verdict.
    */
   review?: { pullRequest: number; headSha: string; verdict: ReviewVerdict; rubric?: FinalReviewCounts['rubric'] };
@@ -539,9 +539,9 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
   };
 }
 
-/** A reviewer run's own benchmark rubric, as finalReviewCounts reads it: only from a benchmark review's own result. */
-export function ownRubric(review: { rubric?: unknown; acceptance?: { benchmark?: unknown } | null; findings: string } | undefined): { rubric?: FinalReviewCounts['rubric'] } {
-  const rubric = review?.rubric === true || review?.acceptance?.benchmark ? benchmarkRubric(review.findings) : undefined;
+/** A reviewer run's own rubric, as finalReviewCounts reads it: only from the result of a review that was asked for one. */
+export function ownRubric(review: { rubric?: unknown; findings: string } | undefined): { rubric?: FinalReviewCounts['rubric'] } {
+  const rubric = review?.rubric === true ? reviewRubric(review.findings) : undefined;
   return rubric ? { rubric } : {};
 }
 

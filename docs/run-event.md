@@ -462,7 +462,7 @@ has its `run.log`. Without `--json`, stdout carries one line for a person instea
 | `runId`, `agent`, `runOutcome`, `logPath` | The job's last run; `runOutcome` is null when no agent run ended |
 | `error` | The worker's own reason when the job did not succeed or was not published |
 | `branch`, `baseSha`, `headSha`, `commitCount` | What the run left |
-| `review` | A reviewer run's own verdict, from its own record: `{ pullRequest, headSha, verdict, rubric }`, the pull request and commit it reviewed, its verdict (`ready-to-merge`, `changes-requested`) and, for a benchmark review that scored it, its own rubric (as `loop.finalReview.rubric`). Absent when the run recorded no verdict; never the loop's newest verdict |
+| `review` | A reviewer run's own verdict, from its own record: `{ pullRequest, headSha, verdict, rubric }`, the pull request and commit it reviewed, its verdict (`ready-to-merge`, `changes-requested`) and, for a review that was asked to score it, its own rubric (as `loop.finalReview.rubric`). Absent when the run recorded no verdict; never the loop's newest verdict |
 | `pushedSha` | The commit the job's push put on the remote, once that push was confirmed, even when the rest of its publication (the pull request, a comment) then failed. Absent when it pushed nothing |
 | `verification` | `passed` and each command's status; null when the action has no `verify` or it did not run |
 | `publication`, `publicationError`, `prNumber`, `prUrl` | The publication's state (`published`, `skipped` when there were no commits, `failed`), or null when `publish` is off or nothing was attempted. For a revision job: its push to the pull request; for a reviewer job: the posting of its review |

@@ -195,9 +195,10 @@ export function finalReviewCounts(db: Db, repoId: number, prNumber: number, head
   const review = last ? getRun(db, last.run_id)?.summary?.review : undefined;
   if (!review) return null;
   const out: FinalReviewCounts = {};
-  if (review.acceptance?.benchmark) out.issueFingerprint = review.acceptance.fingerprint;
-  if (review.rubric || review.acceptance?.benchmark) {
-    const rubric = benchmarkRubric(review.findings);
+  // A review asked for the rubric is a team run job's: its issue revision is reported with it.
+  if (review.rubric && review.acceptance) out.issueFingerprint = review.acceptance.fingerprint;
+  if (review.rubric) {
+    const rubric = reviewRubric(review.findings);
     if (rubric) out.rubric = rubric;
   }
   const acceptance = review.acceptance ? acceptanceCounts(assessAcceptance(review.acceptance, review.findings)) : null;
@@ -210,7 +211,7 @@ export function finalReviewCounts(db: Db, repoId: number, prNumber: number, head
   return Object.keys(out).length ? out : null;
 }
 
-export function benchmarkRubric(text: string): FinalReviewCounts['rubric'] {
+export function reviewRubric(text: string): FinalReviewCounts['rubric'] {
   const raw = readFindingsBlock(text).data?.rubric;
   if (!raw || typeof raw !== 'object') return;
   const out = { implementation: 0, tests: 0, security: 0, conventions: 0 };

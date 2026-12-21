@@ -30,10 +30,10 @@ import { createDynamoStore } from './store/dynamo.js';
 import { nativeAws } from './native/aws.js';
 import { providerKeys, type NativeProvider } from './native/provider.js';
 import { awsJobStopper } from './jobs/stop-aws.js';
-import { BENCHMARK_LABEL } from './benchmarks/config.js';
-import { createBenchmarkCatalog } from './benchmarks/catalog.js';
-import { createTeamRunDispatch } from './benchmarks/team-runs.js';
-import { apiKeyHeader, authenticateBenchmarkKey, createDynamoBenchmarkKeyStore, type BenchmarkScope } from './benchmarks/api-keys.js';
+import { TEAM_RUN_LABEL } from './team-runs/config.js';
+import { createTeamRunCatalog } from './team-runs/catalog.js';
+import { createTeamRunDispatch } from './team-runs/team-runs.js';
+import { apiKeyHeader, authenticateTeamRunKey, createDynamoTeamRunKeyStore, type TeamRunScope } from './team-runs/api-keys.js';
 import { safeMessage } from './tenants/redact.js';
 
 /**
@@ -276,12 +276,11 @@ const dispatcher = launch
     })
   : undefined;
 /**
- * Benchmarks (docs/benchmark-dispatch.md) are per installation: one a member has turned on in the
- * console with a benchmark repository. A benchmark route's key names the installation, and the
- * tenant names its repository; every service below is bound to that pair for the one request.
- * GitHub is read with a token that reaches only that repository and can only read it.
+ * Team runs (docs/team-runs.md) are per installation: a request's key names the installation, and
+ * the request names one of its configured repositories. GitHub is read with a token that reaches
+ * only that repository and can only read it.
  */
-interface BenchmarkTarget { installationId: number; repositoryId: number }
+interface RepositoryTarget { installationId: number; repositoryId: number }
 const readTenantConfig = async (installationId: number, version: number) => {
   try {
     const result = await s3.send(new GetObjectCommand({ Bucket: env.TENANT_BUCKET, Key: `${configPrefix(installationId, version)}config.yaml` }));
@@ -291,34 +290,34 @@ const readTenantConfig = async (installationId: number, version: number) => {
     throw error;
   }
 };
-/** Read-only installation tokens for a benchmark repository, reused while they have a few minutes left (an hour each). */
-const benchmarkTokens = new Map<string, { token: string; expiresAt: number }>();
-async function benchmarkToken(target: BenchmarkTarget, permissions: Record<string, 'read'>): Promise<string> {
+/** Read-only installation tokens for one repository, reused while they have a few minutes left (an hour each). */
+const readTokens = new Map<string, { token: string; expiresAt: number }>();
+async function readToken(target: RepositoryTarget, permissions: Record<string, 'read'>): Promise<string> {
   const id = `${target.installationId}:${target.repositoryId}:${Object.keys(permissions).sort().join(',')}`;
-  const cached = benchmarkTokens.get(id);
+  const cached = readTokens.get(id);
   if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
   const settings = await loadSettings();
   if (!settings) throw new Error('GitHub App settings are not configured');
   const fresh = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), target.installationId,
     { repositoryIds: [target.repositoryId], permissions });
-  if (benchmarkTokens.size > 50) benchmarkTokens.clear();
-  benchmarkTokens.set(id, fresh);
+  if (readTokens.size > 50) readTokens.clear();
+  readTokens.set(id, fresh);
   return fresh.token;
 }
-/** The GitHub checks a team run makes, with the benchmark repository's read-only tokens. */
-const benchmarkChecks = {
+/** The GitHub checks a team run makes, with its repository's read-only tokens. */
+const teamRunChecks = {
   async commitAvailable(installationId: number, repository: string, repositoryId: number, sha: string): Promise<boolean> {
     if (!github.repositoryVisibility || !github.commitSha) return false;
-    const token = await benchmarkToken({ installationId, repositoryId }, { metadata: 'read', contents: 'read' });
+    const token = await readToken({ installationId, repositoryId }, { metadata: 'read', contents: 'read' });
     return (await github.repositoryVisibility(token, repository)).id === repositoryId &&
       (await github.commitSha(token, repository, sha)) === sha;
   },
   async issueOpenWithMarker(installationId: number, repository: string, repositoryId: number, issue: number): Promise<boolean> {
     if (!github.issueState) return false;
     try {
-      const token = await benchmarkToken({ installationId, repositoryId }, { issues: 'read' });
+      const token = await readToken({ installationId, repositoryId }, { issues: 'read' });
       const state = await github.issueState(token, repository, issue);
-      return state.open && !state.pullRequest && state.labels.some((label) => label.toLowerCase() === BENCHMARK_LABEL);
+      return state.open && !state.pullRequest && state.labels.some((label) => label.toLowerCase() === TEAM_RUN_LABEL);
     } catch (error) {
       if (error instanceof GitHubError && error.status === 404) return false;
       throw error;
@@ -326,51 +325,49 @@ const benchmarkChecks = {
   },
 };
 
-/** Team runs (docs/benchmark-dispatch.md): one job per team on an issue of the benchmark repository. */
-const dispatchTeamRuns = (target: BenchmarkTarget) => {
+/** Team runs (docs/team-runs.md): one job per team on an issue of a configured repository. */
+const startTeamRuns = (installationId: number) => {
   if (!launch) return undefined;
   return createTeamRunDispatch({
-    ...target,
+    installationId,
     store,
     launch,
     readConfig: readTenantConfig,
-    async resolveCommit(installationId, repository, repositoryId, ref) {
+    async resolveCommit(installation, repository, repositoryId, ref) {
       if (!github.repositoryVisibility || !github.commitSha) return null;
-      const token = await benchmarkToken({ installationId, repositoryId }, { metadata: 'read', contents: 'read' });
+      const token = await readToken({ installationId: installation, repositoryId }, { metadata: 'read', contents: 'read' });
       if ((await github.repositoryVisibility(token, repository)).id !== repositoryId) return null;
       return github.commitSha(token, repository, ref);
     },
-    commitAvailable: (...args) => benchmarkChecks.commitAvailable(...args),
-    issueOpenWithMarker: (...args) => benchmarkChecks.issueOpenWithMarker(...args),
+    commitAvailable: (...args) => teamRunChecks.commitAvailable(...args),
+    issueOpenWithMarker: (...args) => teamRunChecks.issueOpenWithMarker(...args),
   });
 };
 
-/** What the installation's benchmark repository can run, for building benchmarks elsewhere (#235). */
-const benchmarkCatalog = (target: BenchmarkTarget) => createBenchmarkCatalog({
-  ...target,
+/** What the installation can run as team runs, for a tool that starts them (#235). */
+const teamRunCatalog = (installationId: number) => createTeamRunCatalog({
+  installationId,
   store,
   readConfig: readTenantConfig,
   github: {
-    async openIssuesWithLabel(repository: string, label: string, limit: number) {
-      return github.openIssuesWithLabel!(await benchmarkToken(target, { metadata: 'read', issues: 'read' }), repository, label, limit);
+    async openIssuesWithLabel(repository: string, repositoryId: number, label: string, limit: number) {
+      return github.openIssuesWithLabel!(await readToken({ installationId, repositoryId }, { metadata: 'read', issues: 'read' }), repository, label, limit);
     },
   },
 });
 /**
- * A benchmark route's caller (#241): an `x-api-key` of an installation with benchmarks on, with the
- * route's scope. The routes have no API Gateway authorizer, so they are reachable through
- * CloudFront's /api/* behaviour; this is their authentication. The target the request may reach,
- * or the refusal to answer with.
+ * A team run route's caller (#241): an `x-api-key` of an installation, with the route's scope. The
+ * routes have no API Gateway authorizer, so they are reachable through CloudFront's /api/*
+ * behaviour; this is their authentication. The installation the request may reach, or the
+ * refusal to answer with.
  */
-const benchmarkKeys = createDynamoBenchmarkKeyStore(env.TABLE_NAME ?? '');
-async function benchmarkCaller(event: APIGatewayProxyEvent, scope: BenchmarkScope): Promise<{ target: BenchmarkTarget } | { status: number; body: object }> {
-  const auth = await authenticateBenchmarkKey(apiKeyHeader(event.headers), scope, {
-    keys: benchmarkKeys, tenants: store,
-    logError: (err) => console.error(JSON.stringify({ benchmarkKey: 'last used not recorded', message: safeMessage(err) })),
+const teamRunKeys = createDynamoTeamRunKeyStore(env.TABLE_NAME ?? '');
+async function teamRunCaller(event: APIGatewayProxyEvent, scope: TeamRunScope): Promise<{ installationId: number } | { status: number; body: object }> {
+  const auth = await authenticateTeamRunKey(apiKeyHeader(event.headers), scope, {
+    keys: teamRunKeys, tenants: store,
+    logError: (err) => console.error(JSON.stringify({ teamRunKey: 'last used not recorded', message: safeMessage(err) })),
   });
-  return auth.ok
-    ? { target: { installationId: auth.installationId, repositoryId: auth.benchmark.repositoryId } }
-    : { status: auth.status, body: auth.body };
+  return auth.ok ? { installationId: auth.installationId } : { status: auth.status, body: auth.body };
 }
 
 const handleWebhook = createWebhookHandler({
@@ -572,29 +569,30 @@ export async function handler(
     return retryJob ? retryJob(event) : { ok: false, status: 503, code: 'jobs_off', message: 'Jobs are not configured' };
   }
   const body = event.isBase64Encoded && event.body ? Buffer.from(event.body, 'base64').toString('utf8') : (event.body ?? '');
-  if (event.resource?.startsWith('/api/benchmark/')) {
+  if (event.resource?.startsWith('/api/team-runs')) {
     const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-    const json = (invalid: string): { ok: true; value: unknown } | { ok: false; refusal: ReturnType<typeof reply> } => {
-      if (Buffer.byteLength(body) > 8192) return { ok: false, refusal: reply(400, { disposition: invalid }) };
-      try { return { ok: true, value: JSON.parse(body) }; } catch { return { ok: false, refusal: reply(400, { disposition: invalid }) }; }
-    };
-    if (event.resource === '/api/benchmark/catalog' && event.httpMethod === 'GET') {
-      const caller = await benchmarkCaller(event, 'benchmark:read');
-      if (!('target' in caller)) return reply(caller.status, caller.body);
-      const result = await benchmarkCatalog(caller.target)();
+    if (event.resource === '/api/team-runs/catalog' && event.httpMethod === 'GET') {
+      const caller = await teamRunCaller(event, 'team-runs:read');
+      if (!('installationId' in caller)) return reply(caller.status, caller.body);
+      const repository = event.queryStringParameters?.repository;
+      const result = await teamRunCatalog(caller.installationId)(repository || undefined);
       return reply(result.status, result);
     }
-    if (event.resource === '/api/benchmark/runs' && event.httpMethod === 'POST') {
-      const caller = await benchmarkCaller(event, 'benchmark:dispatch');
-      if (!('target' in caller)) return reply(caller.status, caller.body);
-      const dispatch = dispatchTeamRuns(caller.target);
-      if (!dispatch) return reply(404, { disposition: 'benchmark_unavailable' });
-      const request = json('invalid_team_run');
-      if (!request.ok) return request.refusal;
-      const result = await dispatch(request.value);
+    if (event.resource === '/api/team-runs' && event.httpMethod === 'POST') {
+      const caller = await teamRunCaller(event, 'team-runs:start');
+      if (!('installationId' in caller)) return reply(caller.status, caller.body);
+      const start = startTeamRuns(caller.installationId);
+      if (!start) return reply(404, { disposition: 'team_runs_unavailable' });
+      let request: unknown;
+      try {
+        if (Buffer.byteLength(body) > 8192) throw new Error('too large');
+        request = JSON.parse(body);
+      } catch {
+        return reply(400, { disposition: 'invalid_team_run' });
+      }
+      const result = await start(request);
       return reply(result.status, result);
     }
-    // A route that is gone (the per-agent jobs and case validations, removed in favor of team runs).
     return reply(404, { disposition: 'not_found' });
   }
   const res = await handleWebhook({ body, headers: event.headers ?? {} });

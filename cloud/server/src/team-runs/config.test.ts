@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { configSchema } from '../../../../src/config/schema.js';
-import { BENCHMARK_LABEL, TeamRunError, benchmarkIdentityOf, benchmarkTagsOf, pinTeamRunConfig, teamRunJobIds } from './config.js';
+import { TEAM_RUN_LABEL, TeamRunError, isRunKey, jobTagsOf, pinTeamRunConfig, teamRunIdentityOf, teamRunJobIds, teamRunTagsOf } from './config.js';
 
 const published = () => configSchema.parse({
   version: 1,
@@ -22,13 +22,13 @@ const published = () => configSchema.parse({
 });
 
 describe('team run configuration', () => {
-  it('runs the workflow with the team writing the code, on the benchmark label, and its review loop as published', () => {
+  it('runs the workflow with the team writing the code, on the team run label, and its review loop as published', () => {
     const config = published();
-    const pinned = pinTeamRunConfig(config, { repository: 'owner/sandbox', workflowId: 'build', team: 'deep', executionId: 'bench-1' });
+    const pinned = pinTeamRunConfig(config, { repository: 'owner/sandbox', workflowId: 'build', team: 'deep', executionId: 'team-1' });
     expect(configSchema.parse(pinned)).toMatchObject({
       maxConcurrent: 1,
       repositories: { 'owner/sandbox': { publish: 'pr', review: { pool: 'reviewers' }, revise: true, maxRevisions: 2,
-        workflows: [{ id: 'bench-1', pool: 'deep', trigger: { event: 'issue.labeled', label: BENCHMARK_LABEL } }] } },
+        workflows: [{ id: 'team-1', pool: 'deep', trigger: { event: 'issue.labeled', label: TEAM_RUN_LABEL } }] } },
     });
     const repo = pinned.repositories['owner/sandbox']!;
     // One workflow of one repository; nothing that reaches past the job; routing fixed to the team.
@@ -47,14 +47,32 @@ describe('team run configuration', () => {
     expect(() => pinTeamRunConfig(config, { repository: 'owner/sandbox', workflowId: 'missing', team: 'deep' })).toThrow('not published');
   });
 
-  it('gives each benchmarkId, taskId, team and trial its own job, and keeps bounded identities only', () => {
-    const ids = (team: string, trial?: number) => teamRunJobIds(55, { benchmarkId: 'pilot', taskId: 'task-1', team, ...(trial ? { trial } : {}) }).jobId;
-    expect(new Set([ids('a'), ids('b'), ids('a', 2), ids('a', 3)]).size).toBe(4);
-    expect(ids('a')).toBe(ids('a'));
-    expect(teamRunJobIds(55, { benchmarkId: 'pilot', taskId: 'task-1', team: 'a' }).deliveryId).toMatch(/^bench-[0-9a-f]{40}$/);
-    expect(benchmarkIdentityOf({ runId: 'pilot', caseId: 'task-1', arm: 'a', team: 'a', trial: 2 })).toEqual({ runId: 'pilot', caseId: 'task-1', arm: 'a', team: 'a', trial: 2 });
-    expect(benchmarkIdentityOf({ runId: 'pilot', caseId: 'task-1', arm: 'a', team: '../x' })).toBeUndefined();
-    expect(benchmarkIdentityOf({ runId: 'pilot', caseId: 'task-1', arm: 'a', trial: 21 })).toBeUndefined();
-    expect(benchmarkTagsOf({ runId: 'pilot', caseId: 'task-1', arm: 'a', team: 'a', trial: 2 })).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', team: 'a', trial: 2 });
+  it('gives each run key and team its own job, the same one every time', () => {
+    const ids = (runKey: string, team: string) => teamRunJobIds(55, { runKey, team }).jobId;
+    expect(new Set([ids('pilot:task-1:1', 'a'), ids('pilot:task-1:1', 'b'), ids('pilot:task-1:2', 'a'), ids('pilot:task-2:1', 'a')]).size).toBe(4);
+    expect(ids('pilot:task-1:1', 'a')).toBe(ids('pilot:task-1:1', 'a'));
+    expect(teamRunJobIds(56, { runKey: 'pilot:task-1:1', team: 'a' }).jobId).not.toBe(ids('pilot:task-1:1', 'a'));
+    expect(teamRunJobIds(55, { runKey: 'pilot:task-1:1', team: 'a' }).deliveryId).toMatch(/^team-[0-9a-f]{40}$/);
+    expect(isRunKey('pilot:task-1:1')).toBe(true);
+    for (const bad of ['', ':x', 'a b', 'x'.repeat(201), 7]) expect(isRunKey(bad)).toBe(false);
+  });
+
+  it('keeps a caller\'s tags as given, and only tags', () => {
+    expect(teamRunTagsOf(undefined)).toEqual({});
+    expect(teamRunTagsOf({ benchmarkId: 'pilot', taskId: 'task-1', trial: 2, note: 'first pass' })).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', trial: 2, note: 'first pass' });
+    const many = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`t${i}`, i]));
+    for (const bad of [null, [], 'x', { team: 'a' }, { '1x': 'a' }, { a: '' }, { a: 'x'.repeat(129) }, { a: 'line\nbreak' }, { a: 1.5 }, { a: true }, { a: {} }, many]) {
+      expect(teamRunTagsOf(bad)).toBeUndefined();
+    }
+  });
+
+  it('reads a stored identity back, and reports its tags with the team', () => {
+    const identity = { runKey: 'pilot:task-1:2', team: 'a', tags: { benchmarkId: 'pilot', taskId: 'task-1', trial: 2 } };
+    expect(teamRunIdentityOf(identity)).toEqual(identity);
+    expect(teamRunIdentityOf({ runKey: 'pilot', team: 'a' })).toEqual({ runKey: 'pilot', team: 'a', tags: {} });
+    for (const bad of [null, [], { runKey: 'pilot', team: '../x' }, { runKey: ' ', team: 'a' }, { runKey: 'pilot', team: 'a', tags: { team: 'b' } }, { runId: 'pilot', caseId: 't', arm: 'a' }]) {
+      expect(teamRunIdentityOf(bad)).toBeUndefined();
+    }
+    expect(jobTagsOf(identity)).toEqual({ benchmarkId: 'pilot', taskId: 'task-1', trial: 2, team: 'a' });
   });
 });

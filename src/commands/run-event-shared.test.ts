@@ -157,7 +157,7 @@ function vm(w: World, name: string, o: VmOptions = {}) {
       claude: { command: process.execPath, args: ['--mode', o.agentMode ?? 'success', '--received', w.received], env },
       codex: { command: process.execPath, args: o.reviewerArgs ?? ['--mode', 'review'], env },
     },
-    pools: { general: { agents: ['claude'] }, reviewers: { agents: ['codex'] }, 'benchmark-judge': { agents: ['codex'] } },
+    pools: { general: { agents: ['claude'] }, reviewers: { agents: ['codex'] }, 'judge': { agents: ['codex'] } },
     actions: { 'implement-issue': { prompt: './prompts/implement.md', revisePrompt: './prompts/revise.md', reviewPrompt: './prompts/review.md', timeoutMinutes: 2 } },
     dispatch: { allowedActors: ['allen'] },
     repositories: {
@@ -433,7 +433,7 @@ describe('updraft run-event: the whole review loop in one run', { timeout: 180_0
 // moment after it, so the review of the pushed head was canceled as "moved", for good.
 describe('updraft run-event: a review that only grades (revise off, a reviewer pool of its own)', { timeout: 180_000 }, () => {
   // One reviewer in a pool of its own, acceptance criteria on, and nothing that acts on the verdict.
-  const JUDGED = { revise: false, review: { pool: 'benchmark-judge', allowSameAgent: false, acceptance: 'enforce', suggestions: 'ignore' } };
+  const JUDGED = { revise: false, review: { pool: 'judge', allowSameAgent: false, acceptance: 'enforce', suggestions: 'ignore' } };
   const CRITERIA = ['Please add a widget.', '', '## Acceptance', '- [ ] The widget exists', '- [ ] The widget is documented', '- [ ] The widget has a test', '- [ ] The widget is in the changelog'].join('\n');
 
   it.each([
@@ -471,7 +471,7 @@ describe('updraft run-event: a review that only grades (revise off, a reviewer p
     const reviewRun = withDb(v.state, (db) => db.prepare("SELECT id FROM runs WHERE agent = 'codex'").get() as { id: string }).id;
     const detail = finishDetail({
       summary: r.summary,
-      benchmark: { runId: 'pilot', caseId: 'issue-7', arm: 'claude' },
+      teamRun: { runKey: 'pilot:issue-7:1', team: 'general', tags: {} },
       telemetry: { runs: [{ runId: reviewRun, adapter: 'codex', model: 'judge-model', modelSource: 'configured', effort: 'high', usage: { inputTokens: 9 } }] },
     });
     expect(detail.steps).toMatchObject([

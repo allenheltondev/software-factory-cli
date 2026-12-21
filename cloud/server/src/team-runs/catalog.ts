@@ -1,7 +1,7 @@
 import { parse } from 'yaml';
 import { allowedActorsFor, configSchema, workflowId, type UpdraftConfig } from '../../../../src/config/schema.js';
 import type { Store } from '../store/store.js';
-import { BENCHMARK_LABEL } from './config.js';
+import { TEAM_RUN_LABEL } from './config.js';
 
 /** At most this many issues, so one answer stays small. */
 export const CATALOG_LIMITS = { issues: 300 } as const;
@@ -17,7 +17,7 @@ export interface CatalogWorkflow {
   id: string;
   /**
    * GitHub logins allowed to start it. A team run names one, and the job checks that login
-   * applied the benchmark label to the issue.
+   * applied the team run label to the issue.
    */
   actors: string[];
 }
@@ -28,55 +28,63 @@ export interface CatalogTeam {
   agents: CatalogAgent[];
 }
 
-export interface BenchmarkCatalog {
+export interface TeamRunCatalog {
   status: 200;
-  repository: string;
   /** The active published config version: what a team run uses unless it names another. */
   configVersion: number;
-  /** The repository's workflows: any of them can be a team run's. */
-  workflows: CatalogWorkflow[];
   /** The pools of the active config with an enabled agent: what a team run's `teams` can name. */
   teams: CatalogTeam[];
-  /** The open issues labeled `updraft:benchmark`: the issues a team run can start on. */
-  issues: { number: number; title: string }[];
-  issuesTruncated: boolean;
+  /** Every repository of the active config with its workflows: where a team run can start. */
+  repositories: { repository: string; workflows: CatalogWorkflow[] }[];
+  /** The repository asked for (`?repository=`), or the only one of the config. Absent otherwise, with what follows. */
+  repository?: string;
+  /** That repository's workflows: any of them can be a team run's. */
+  workflows?: CatalogWorkflow[];
+  /** Its open issues labeled `updraft:team-run`: the issues a team run can start on. */
+  issues?: { number: number; title: string }[];
+  issuesTruncated?: boolean;
 }
 
-export interface BenchmarkCatalogDeps {
+export interface TeamRunCatalogDeps {
   installationId: number;
-  repositoryId: number;
   store: Pick<Store, 'getTenant' | 'getConfigVersion'>;
   readConfig: (installationId: number, version: number) => Promise<string | null>;
-  /** GitHub, read with a token scoped to the benchmark repository. */
+  /** GitHub, read with a token scoped to the one repository. */
   github: {
-    openIssuesWithLabel(repository: string, label: string, limit: number): Promise<{ issues: { number: number; title: string }[]; truncated: boolean }>;
+    openIssuesWithLabel(repository: string, repositoryId: number, label: string, limit: number): Promise<{ issues: { number: number; title: string }[]; truncated: boolean }>;
   };
 }
 
 /**
- * What the benchmark repository can run, for a tool that builds benchmarks (Nimbus): its
- * workflows, the teams that can write the code, and the open issues a task can be. Nothing here
- * starts work.
+ * What the installation can run as team runs, for a tool that starts them (Nimbus): its
+ * repositories and their workflows, the teams that can write the code, and for one repository the
+ * open issues a run can be started on. Nothing here starts work.
  */
-export function createBenchmarkCatalog(deps: BenchmarkCatalogDeps) {
+export function createTeamRunCatalog(deps: TeamRunCatalogDeps) {
   const deny = (status: number, disposition: string) => ({ status, disposition });
-  return async (): Promise<BenchmarkCatalog | { status: number; disposition: string }> => {
+  return async (wanted?: string): Promise<TeamRunCatalog | { status: number; disposition: string }> => {
     const tenant = await deps.store.getTenant(deps.installationId, { consistent: true });
-    if (tenant?.status !== 'active') return deny(404, 'benchmark_unavailable');
+    if (tenant?.status !== 'active') return deny(404, 'team_runs_unavailable');
     const version = tenant.activeConfigVersion;
     if (!version || !(await deps.store.getConfigVersion(deps.installationId, version, { consistent: true }))) return deny(404, 'no_config');
     const yaml = await deps.readConfig(deps.installationId, version);
     if (!yaml) return deny(404, 'no_config');
     const config = configSchema.parse(parse(yaml));
-    const repository = Object.keys(config.repositories).find((name) => config.repositories[name]!.id === deps.repositoryId);
-    if (!repository) return deny(404, 'benchmark_repository_not_configured');
-    const issues = await deps.github.openIssuesWithLabel(repository, BENCHMARK_LABEL, CATALOG_LIMITS.issues);
-    return {
+    const names = Object.keys(config.repositories);
+    const catalog: TeamRunCatalog = {
       status: 200,
-      repository,
       configVersion: version,
-      workflows: benchmarkWorkflows(config, repository),
-      teams: benchmarkTeams(config),
+      teams: catalogTeams(config),
+      repositories: names.map((repository) => ({ repository, workflows: catalogWorkflows(config, repository) })),
+    };
+    const repository = wanted === undefined ? (names.length === 1 ? names[0] : undefined) : names.find((name) => name.toLowerCase() === wanted.toLowerCase());
+    if (wanted !== undefined && !repository) return deny(404, 'repository_not_found');
+    if (!repository) return catalog;
+    const issues = await deps.github.openIssuesWithLabel(repository, config.repositories[repository]!.id, TEAM_RUN_LABEL, CATALOG_LIMITS.issues);
+    return {
+      ...catalog,
+      repository,
+      workflows: catalogWorkflows(config, repository),
       issues: issues.issues.map(({ number, title }) => ({ number, title })),
       issuesTruncated: issues.truncated,
     };
@@ -90,14 +98,14 @@ function describe(config: UpdraftConfig, name: string): CatalogAgent | null {
 }
 
 /** The repository's workflows a team run can use: every one (pinTeamRunConfig's own rule). */
-export function benchmarkWorkflows(config: UpdraftConfig, repository: string): CatalogWorkflow[] {
+export function catalogWorkflows(config: UpdraftConfig, repository: string): CatalogWorkflow[] {
   const repo = config.repositories[repository];
   if (!repo) return [];
   return repo.workflows.map((workflow) => ({ id: workflowId(workflow), actors: allowedActorsFor(config, workflow) }));
 }
 
 /** The pools a team run can name: those with an enabled agent (pinTeamRunConfig's own rule). */
-export function benchmarkTeams(config: UpdraftConfig): CatalogTeam[] {
+export function catalogTeams(config: UpdraftConfig): CatalogTeam[] {
   return Object.entries(config.pools)
     .map(([name, pool]) => ({ name, agents: pool.agents.map((agent) => describe(config, agent)).filter((agent): agent is CatalogAgent => agent !== null) }))
     .filter((team) => team.agents.length > 0);

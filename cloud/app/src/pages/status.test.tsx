@@ -334,10 +334,10 @@ describe('JobPage (#71)', () => {
       expect(await screen.findByRole('link', { name: 'job_newjob0001' })).toHaveAttribute('href', '/installations/55/jobs/job_newjob0001');
       expect(screen.queryByRole('button', { name: 'Retry job' })).not.toBeInTheDocument();
     });
-    it('directs finished benchmark jobs to the harness', async () => {
-      const benchmark = { runId: 'pilot', caseId: 'issue-17', arm: 'fast' };
-      showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ benchmark, retryable: false, logs: [] }), deliveries: [] }), retryJob: vi.fn() }));
-      expect(await screen.findByText('To rerun this benchmark, submit a fresh arm through the benchmark harness.')).toBeInTheDocument();
+    it('directs a finished team run job to a new run', async () => {
+      const teamRun = { runKey: 'pilot:issue-17:1', team: 'fast', tags: {} };
+      showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ teamRun, retryable: false, logs: [] }), deliveries: [] }), retryJob: vi.fn() }));
+      expect(await screen.findByText("A team run's job is not retried here: start the run again under a new run key.")).toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Retry job' })).not.toBeInTheDocument();
     });
 
