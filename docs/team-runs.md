@@ -121,8 +121,10 @@ differs from the pin is refused with `409 team_run_conflict`, and starts nothing
 Refused as a whole, with nothing started:
 - `400 invalid_team_run`: a malformed body, run key or tags.
 - `400 invalid_base_sha`: `baseSha` is not a full commit id.
-- `400 invalid_team` with `team`: a team that is not a pool with an enabled agent. Every team is
-  checked before any starts.
+- `400 invalid_team` with `team` and `message`: a team that is not a pool with an enabled agent, or
+  that the workflow cannot run as published, such as one whose only agent is also the only
+  reviewer. The published review policy is never relaxed for a team run. Every team is checked
+  before any starts.
 - `404 workflow_not_found`: the published config has no such repository, or no such workflow
   in it.
 - `403 actor_not_allowed`: `actor` may not start that workflow.
@@ -170,9 +172,10 @@ installation's token, so anything that token can fetch is not hidden from them.
 
 `GET /api/team-runs/catalog`, with a key that has `team-runs:read`, says what a team run can use:
 - `configVersion`: the active config version, the one a team run uses unless it names another;
-- `teams`: every pool of the config, whether or not a workflow uses it, with its `agents` (name,
-  adapter, model, effort, `enabled`). A team needs an enabled agent to run: one whose agents are
-  all off is listed, and starting it is refused with `400 invalid_team`;
+- `teams`: each pool with an enabled agent, whether or not a workflow uses it, with its enabled
+  `agents` (name, adapter, model, effort). These are the names a team run can give;
+- `pools`: every pool, with every agent it holds and whether each is `enabled`. It says why a pool
+  is not among `teams`: naming one whose agents are all off is refused with `400 invalid_team`;
 - `repositories`: each repository of the config, with its `workflows` (`id` and the `actors`
   allowed to start it).
 
