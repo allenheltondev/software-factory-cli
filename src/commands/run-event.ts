@@ -540,8 +540,8 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
 }
 
 /** A reviewer run's own benchmark rubric, as finalReviewCounts reads it: only from a benchmark review's own result. */
-export function ownRubric(review: { acceptance?: { benchmark?: unknown } | null; findings: string } | undefined): { rubric?: FinalReviewCounts['rubric'] } {
-  const rubric = review?.acceptance?.benchmark ? benchmarkRubric(review.findings) : undefined;
+export function ownRubric(review: { rubric?: unknown; acceptance?: { benchmark?: unknown } | null; findings: string } | undefined): { rubric?: FinalReviewCounts['rubric'] } {
+  const rubric = review?.rubric === true || review?.acceptance?.benchmark ? benchmarkRubric(review.findings) : undefined;
   return rubric ? { rubric } : {};
 }
 

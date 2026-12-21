@@ -1971,6 +1971,17 @@ describe('acceptance criteria', () => {
     expect(finalReviewCounts(s.db, REPO_ID, PR, null)).toBeNull();
   });
 
+  it("reads a benchmark review's rubric with acceptance off, and counts no criteria", async () => {
+    const s = setup({ repo: { review: { acceptance: 'off' } } });
+    const [job] = s.schedule();
+    const e = { evidence: 'file: src/a.ts:1' };
+    const rubric = { implementation: { score: 4, ...e }, tests: { score: 2, ...e }, security: { score: 3, ...e }, conventions: { score: 1, ...e } };
+    await postReview(s.deps, s.reviewed(job!, 'ready-to-merge', block({ findings: [], rubric }), { rubric: true }));
+    const counts = finalReviewCounts(s.db, REPO_ID, PR, H1);
+    expect(counts).toMatchObject({ rubric: { implementation: 4, tests: 2, security: 3, conventions: 1 } });
+    expect(counts).not.toHaveProperty('acceptance');
+  });
+
   it('holds back an issue whose body the review did not have, and says why', async () => {
     const s = setup();
     const { result } = await assess(s, 'ready-to-merge', 'Fine.', snapshotOf(null));

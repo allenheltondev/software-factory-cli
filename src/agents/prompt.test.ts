@@ -149,4 +149,14 @@ describe('baseCheckSection', () => {
     const review = { pullRequest: { number: 1, url: 'u', branch: 'b', baseBranch: null }, headSha: 'h', authorAgent: null, sourceRunId: 'r', originalEventId: 'e', priorReviews: [], changeRequests: [] };
     expect(renderReviewPrompt('Review it.', issue, review, { headSha: 'h', baseBranch: null, baseSha: null })).not.toContain('UPDRAFT_BASE_DIR');
   });
+  it("asks a benchmark job's reviewer for the rubric even with acceptance off, and adds no criteria checklist", () => {
+    const review = { pullRequest: { number: 12, url: 'u', branch: 'b', baseBranch: 'main' }, headSha: 'h', authorAgent: 'claude',
+      sourceRunId: 'r', originalEventId: 'e', priorReviews: [], changeRequests: [] };
+    const target = { headSha: 'h', baseBranch: 'main', baseSha: null };
+    const scored = renderReviewPrompt('Review it.', issue, review, target, null, null, { rubric: true });
+    expect(scored).toContain('Include a rubric object');
+    expect(scored).not.toContain('Assess the acceptance criteria');
+    expect(scored).not.toContain('No criterion may be waived');
+    expect(renderReviewPrompt('Review it.', issue, review, target, null)).not.toContain('Include a rubric object');
+  });
 });
