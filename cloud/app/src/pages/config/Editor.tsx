@@ -560,6 +560,7 @@ function WorkflowsSection({ config, onChange, view, errors, generation }: Editor
 }
 
 function AgentsSection({ config, onChange, view, errors, installationId, keyApi, onKeys, generation, agentModels }: EditorProps) {
+  const ceilings = view.limits.ceilings;
   const offered = view.agents ?? DEFAULT_OFFERED;
   const [adding, setAdding] = useState<AgentAdapter>(offered[0] ?? 'claude');
   const [poolName, setPoolName] = useState('');
@@ -601,6 +602,22 @@ function AgentsSection({ config, onChange, view, errors, installationId, keyApi,
           <CardDescription>The coding agents jobs run, each with your own API key. An agent that is off is never chosen and needs no key.</CardDescription>
         </CardHeader>
         <CardBody className="flex flex-col gap-3">
+          {ceilings.maxConcurrent !== undefined && (
+            <Input
+              label="Jobs at once, for the installation"
+              type="number"
+              min={1}
+              max={ceilings.maxConcurrent}
+              hint={`Up to ${ceilings.maxConcurrent}, within the installation's quota. Empty: the quota (one by default)`}
+              value={config.maxConcurrent?.toString() ?? ''}
+              error={issuesAt(errors, 'maxConcurrent')}
+              onChange={(e) => {
+                const { maxConcurrent: _, ...rest } = config;
+                const v = numberOrUndefined(e.target.value);
+                onChange(v === undefined ? rest : { ...rest, maxConcurrent: v });
+              }}
+            />
+          )}
           {Object.entries(config.agents).map(([name, a]) => {
             const path = `agents.${name}`;
             const isOffered = offered.includes(a.adapter);
@@ -645,6 +662,9 @@ function AgentsSection({ config, onChange, view, errors, installationId, keyApi,
                 <div className="grid gap-4 sm:grid-cols-2">
                   <Input label="Model" {...modelField(a, agentModels, a.adapter === 'vibe' ? 'Mistral API model ID. Default: mistral-medium-latest' : "Empty: the agent's default")} value={a.model ?? ''} error={issuesAt(errors, `${path}.model`)} onChange={(e) => patchAgent(name, { model: e.target.value || undefined })} />
                   <Input label="Reasoning effort" {...effortField(a)} value={a.effort ?? ''} error={issuesAt(errors, `${path}.effort`)} onChange={(e) => patchAgent(name, { effort: e.target.value || undefined })} />
+                  {ceilings.agentMaxConcurrent !== undefined && (
+                    <Input label="Jobs at once" type="number" min={1} max={ceilings.agentMaxConcurrent} hint={`Jobs that can use it as builder or reviewer, up to ${ceilings.agentMaxConcurrent}. Empty: only the overall limit`} value={a.maxConcurrent?.toString() ?? ''} error={issuesAt(errors, `${path}.maxConcurrent`)} onChange={(e) => patchAgent(name, { maxConcurrent: numberOrUndefined(e.target.value) })} />
+                  )}
                 </div>
                 {isOffered && a.enabled && !keySet && <InlineKey adapter={a.adapter} installationId={installationId} api={keyApi} onSaved={onKeys} />}
               </section>

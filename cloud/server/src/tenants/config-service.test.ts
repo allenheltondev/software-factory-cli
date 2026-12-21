@@ -8,6 +8,7 @@ import { createGitHubFlows } from '../flows/github.js';
 import type { GitHubApi } from '../github/client.js';
 import type { AppSettings } from '../github/settings.js';
 import { createMemoryStore, type Store, type Tenant } from '../store/store.js';
+import { DEFAULT_QUOTAS } from '../jobs/quotas.js';
 import { createAgentKeyService } from './agent-key-service.js';
 import type { SecretsPort } from './agent-keys.js';
 import { createConfigService, type ObjectStore } from './config-service.js';
@@ -129,7 +130,7 @@ beforeEach(async () => {
       return sub ? { sub } : null;
     },
     github: flows,
-    config: createConfigService({ store, github: flows, objects: port, now: () => NOW }),
+    config: createConfigService({ store, github: flows, objects: port, now: () => NOW, quotas: DEFAULT_QUOTAS }),
     // The key routes as deployed (membership through the config context); every key the provider accepts.
     agentKeys: createAgentKeyService({ store, github: flows, secrets: secretsPort, check: async () => 'valid', now: () => NOW }),
     logError: () => {},
@@ -779,5 +780,60 @@ describe('owner and member permissions (#193)', () => {
     await store.setSuspended(55, true);
     for (const who of [PAT, SAM]) expect(await publish(settings(), { baseVersion: null }, who)).toMatchObject({ status: 409, body: { error: 'tenant_disabled' } });
     expect(await store.listConfigVersions(55)).toEqual([]);
+  });
+});
+
+describe('concurrency settings', () => {
+  const yamlOf = (v: number) => parse(objects.get(`${configPrefix(55, v)}config.yaml`)!) as { maxConcurrent: number; agents: Record<string, { maxConcurrent: number }> };
+  const withLimits = (global?: unknown, claude?: unknown) => {
+    const s = settings();
+    return { ...s, ...(global !== undefined ? { maxConcurrent: global } : {}), agents: { ...s.agents, claude: { ...s.agents.claude!, ...(claude !== undefined ? { maxConcurrent: claude } : {}) } } };
+  };
+  const limit = (concurrentJobs: number) => store.setTenantLimits(55, { concurrentJobs });
+
+  it('publishes the global and per-agent limits, and loads them back', async () => {
+    await limit(12);
+    const { body } = await publish(withLimits(9, 3));
+    expect(body).toMatchObject({ ok: true, version: 1, warnings: [] });
+    const yaml = yamlOf(1);
+    expect(yaml.maxConcurrent).toBe(9);
+    expect(yaml.agents.claude!.maxConcurrent).toBe(3);
+    expect(yaml.agents.codex!.maxConcurrent).toBe(9);
+    const view = (await call(PAT, 'GET', '/installations/55/config')).body as Body & { config: ConsoleConfig; limits: { ceilings: Record<string, number> } };
+    expect(view.config.maxConcurrent).toBe(9);
+    expect(view.config.agents.claude!.maxConcurrent).toBe(3);
+    expect(view.config.agents.codex).not.toHaveProperty('maxConcurrent');
+    expect(view.limits.ceilings).toMatchObject({ maxConcurrent: 20, agentMaxConcurrent: 16 });
+    // Publishing what was loaded changes nothing.
+    await publish(view.config, { baseVersion: 1 });
+    expect(objects.get(`${configPrefix(55, 2)}config.yaml`)).toBe(objects.get(`${configPrefix(55, 1)}config.yaml`));
+  });
+
+  it('publishes 1 everywhere when neither is set, and shows no field', async () => {
+    await publish(settings());
+    const raw = objects.get(`${configPrefix(55, 1)}config.yaml`)!;
+    const lines = raw.split('\n').filter((l) => l.includes('maxConcurrent'));
+    expect(lines).toEqual(['maxConcurrent: 1', ...lines.slice(1).map(() => '    maxConcurrent: 1')]);
+    expect(lines).toHaveLength(1 + Object.keys(yamlOf(1).agents).length);
+    const { body } = await call(PAT, 'GET', '/installations/55/config');
+    expect(JSON.stringify(body.config)).not.toContain('maxConcurrent');
+  });
+
+  it.each([0, -2, 2.5, 21, '4', ''])('refuses a global %j at preview and publish, naming the setting', async (v) => {
+    const errors = [{ path: 'maxConcurrent', message: 'a whole number from 1 to 20' }];
+    expect((await call(PAT, 'POST', '/installations/55/config/preview', { config: withLimits(v) })).body).toMatchObject({ ok: false, errors });
+    expect(await publish(withLimits(v))).toMatchObject({ status: 400, body: { errors } });
+  });
+
+  it.each([0, -2, 2.5, 17])("refuses an agent's %j, naming the setting", async (v) => {
+    expect((await call(PAT, 'POST', '/installations/55/config/preview', { config: withLimits(undefined, v) })).body)
+      .toMatchObject({ ok: false, errors: [{ path: 'agents.claude.maxConcurrent', message: 'a whole number from 1 to 16' }] });
+  });
+
+  it('warns when the quota keeps a limit from taking effect', async () => {
+    const preview = () => call(PAT, 'POST', '/installations/55/config/preview', { config: withLimits(9) });
+    expect((await preview()).body.warnings).toEqual([{ path: 'maxConcurrent', message: expect.stringMatching(/quota is 1 concurrent job, .*until an Updraft admin raises it/) }]);
+    await limit(9);
+    expect((await preview()).body.warnings).toEqual([]);
   });
 });

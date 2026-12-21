@@ -1506,6 +1506,35 @@ describe('the launcher', () => {
         expect((await store.getJob(relabeled.jobId!))?.agentKeys).toBeUndefined();
       });
 
+      it('counts every limited agent once a republish may have moved the label to another workflow', async () => {
+        // `updraft` started a workflow of `a`; from version 2 on, that is `moved`, and `updraft` runs `b`.
+        const publish = async (pools: Record<string, string>) => {
+          const v = (await store.createConfigVersion(55, { sha256: 'm', files: ['config.yaml'], publishedBy: 's', publishedAt: '', dispatch: dispatchRules(
+            { repositories: { 'acme/web': { id: 9, review: true, revise: true, workflows: Object.entries(pools).map(([label, pool]) => ({ trigger: { label }, allowedActors: ['pat', 'octocat'], pool })) } } },
+            { keysFor: () => ['ANTHROPIC_API_KEY'], concurrency: { jobs: 9, agents: { a: 5, b: 5 } }, agentsFor: (_repo, wf) => [String(wf.pool)] },
+          ) })) as number;
+          await store.markConfigReady(55, v);
+          await store.activateConfig(55, v);
+          return v;
+        };
+        // Minutes apart: events of one pull request at one time wait for each other.
+        const launchAt = (minutes: number) => createLauncher({ ...deps, quotas: { ...deps.quotas, concurrentJobs: 9 }, now: () => NOW + minutes * 60_000 });
+        const holds = async (r: { jobId?: string }) => (await store.getJob(r.jobId!))?.holds;
+        const before = await publish({ updraft: 'a' });
+        await opened('updraft', 12, 52, ['ANTHROPIC_API_KEY'], before);
+        const known = await launchAt(-30)(onIssue(12));
+        expect(known).toMatchObject({ disposition: 'launched' });
+        expect(await holds(known)).toEqual(['agent:a']);
+        await store.finishJob(known.jobId!, 'succeeded', { at: NOW - 29 * 60_000 });
+        await publish({ updraft: 'b', moved: 'a' });
+        const first = await launchAt(-20)(onIssue(12, {}, 'pr-after'));
+        expect((await holds(first))?.sort()).toEqual(['agent:a', 'agent:b']);
+        // The next one finds that job, which has the version active now but only the old label.
+        await store.finishJob(first.jobId!, 'succeeded', { at: NOW - 19 * 60_000 });
+        const next = await launchAt(-10)(onIssue(12, {}, 'pr-later'));
+        expect((await holds(next))?.sort()).toEqual(['agent:a', 'agent:b']);
+      });
+
       it("keeps the workflow across the loop's own jobs: the next event of the pull request finds it on the last one", async () => {
         await opened('updraft', 12, 52);
         const launch = createLauncher({ ...deps, now: () => NOW - 60_000 });

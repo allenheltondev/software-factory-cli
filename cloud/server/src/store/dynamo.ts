@@ -41,7 +41,7 @@ import type {
   Tenant,
   TenantLimits,
 } from './store.js';
-import { CONSOLE_START_CLAIMED_MS, consoleStartKey, finishFields, isFailure, NativeEnqueueRejectedError, pausedOf } from './store.js';
+import { atLimit, CONSOLE_START_CLAIMED_MS, consoleStartKey, countHolds, finishFields, isFailure, lowestFreeSlot, NativeEnqueueRejectedError, pausedOf } from './store.js';
 
 const DAY_SECONDS = 24 * 3600;
 /** How long a GitHub command's audit record (and its dedupe) is kept (#135). */
@@ -237,11 +237,14 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     ...(job.tenantSlot !== undefined ? [tenantSlotKey(job.installationId, job.tenantSlot)] : []),
     ...(job.platformSlot !== undefined ? [platformSlotKey(job.platformSlot)] : []),
   ];
-  /** A free slot below `count` (none, or expired), or null. Strongly consistent. */
-  /** The sort keys of a partition's unexpired slots. */
-  async function heldSlotKeys(pk: string): Promise<Set<string>> {
+  /** The tenant's slot keeps the limits the job counts against (Job.holds); the platform's has none. */
+  const slotExtra = (key: { pk: string }, holds: string[] | undefined) => (holds?.length && key.pk !== PLATFORM ? { holds } : {});
+  /** Moved on by every reservation that counts against a limit, so two cannot both pass on one count. Not a slot (`SLOT#`). */
+  const limitGuardKey = (id: number) => ({ pk: `TENANT#${id}`, sk: 'SLOTLIMITS' });
+  /** A partition's unexpired slots: each one's number and the limits its job counts against. Strongly consistent. */
+  async function heldSlotItems(pk: string): Promise<{ n: number; holds?: string[] }[]> {
     const now = Math.floor(Date.now() / 1000);
-    const held = new Set<string>();
+    const held: { n: number; holds?: string[] }[] = [];
     let ExclusiveStartKey: Record<string, unknown> | undefined;
     do {
       const page = await client.send(
@@ -253,18 +256,22 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
           ExclusiveStartKey,
         }),
       );
-      for (const item of page.Items ?? []) if (typeof item.ttl === 'number' && item.ttl >= now) held.add(String(item.sk));
+      for (const item of page.Items ?? []) {
+        const n = Number(String(item.sk).slice('SLOT#'.length));
+        if (typeof item.ttl === 'number' && item.ttl >= now && Number.isSafeInteger(n)) held.push({ n, ...(Array.isArray(item.holds) ? { holds: item.holds.map(String) } : {}) });
+      }
       ExclusiveStartKey = page.LastEvaluatedKey;
     } while (ExclusiveStartKey);
     return held;
   }
-  async function freeSlot(pk: string, count: number, spread: boolean): Promise<number | null> {
-    const held = await heldSlotKeys(pk);
+  /** A free slot of the platform's (none, or expired), or null. */
+  async function freePlatformSlot(count: number): Promise<number | null> {
+    const held = new Set((await heldSlotItems(PLATFORM)).map((s) => s.n));
     // The platform's slots are shared by every tenant: start anywhere, so launches rarely race.
-    const start = spread && count > 0 ? Math.floor(Math.random() * count) : 0;
+    const start = count > 0 ? Math.floor(Math.random() * count) : 0;
     for (let i = 0; i < count; i++) {
       const n = (start + i) % count;
-      if (!held.has(slotSk(n))) return n;
+      if (!held.has(n)) return n;
     }
     return null;
   }
@@ -833,6 +840,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(typeof i.imageVersion === 'string' ? { imageVersion: i.imageVersion } : {}),
         ...(typeof i.tenantSlot === 'number' ? { tenantSlot: i.tenantSlot } : {}),
         ...(typeof i.platformSlot === 'number' ? { platformSlot: i.platformSlot } : {}),
+        ...(Array.isArray(i.holds) ? { holds: (i.holds as unknown[]).map(String) } : {}),
         ...(typeof i.reservedSeconds === 'number' ? { reservedSeconds: i.reservedSeconds } : {}),
         ...(i.quotas && typeof i.quotas === 'object' ? { quotas: i.quotas as Quotas } : {}),
         ...(typeof i.issue === 'number' ? { issue: i.issue } : {}),
@@ -1551,7 +1559,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                 },
               },
               holdItem(deliveryKey(job.installationId, job.deliveryId), job.jobId, ttl, { installationId: job.installationId, deliveryId: job.deliveryId }),
-              ...slots.map((key) => holdItem(key, job.jobId, ttl)),
+              ...slots.map((key) => holdItem(key, job.jobId, ttl, slotExtra(key, job.holds))),
               ...(job.reservedSeconds
                 ? [
                     {
@@ -1798,7 +1806,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                     ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(releasedAt)',
                   },
                 },
-                holdItem(key, job.jobId, ttl),
+                holdItem(key, job.jobId, ttl, slotExtra(key, job.holds)),
               ],
             }),
           );
@@ -1853,8 +1861,11 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     },
 
     async heldSlots(scope) {
-      const held = await heldSlotKeys(scope === 'platform' ? PLATFORM : `TENANT#${scope}`);
-      return [...held].map((sk) => Number(sk.slice('SLOT#'.length))).filter(Number.isSafeInteger);
+      return (await heldSlotItems(scope === 'platform' ? PLATFORM : `TENANT#${scope}`)).map((s) => s.n);
+    },
+
+    async heldLimits(id) {
+      return countHolds((await heldSlotItems(`TENANT#${id}`)).map((s) => s.holds));
     },
 
     async listPlatformSlots() {
@@ -1923,18 +1934,27 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       for (const key of jobSlotKeys(job)) await deleteIfHeld(key, job.jobId);
     },
 
-    async reserveJob({ installationId: id, jobId, holdUntil, day, month, quotas }) {
+    async reserveJob({ installationId: id, jobId, holdUntil, day, month, quotas, limits = {} }) {
+      const names = Object.keys(limits);
       const ttl = Math.ceil(holdUntil / 1000);
       // A slot another launch took between the read and the write: look again.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const tenantSlot = await freeSlot(`TENANT#${id}`, quotas.concurrentJobs, false);
+      // Jobs that start together all want the tenant's lowest free slot, and each round lets one
+      // through, so the more jobs may run at once the more rounds the last of them needs.
+      const attempts = 3 + quotas.concurrentJobs;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        if (attempt > 1) await new Promise((r) => setTimeout(r, Math.random() * 50));
+        // The guard is read before the slots it covers: a reservation in between moves it on.
+        const guard = names.length ? Number((await client.send(new GetCommand({ TableName: T, Key: limitGuardKey(id), ConsistentRead: true }))).Item?.version ?? 0) : 0;
+        const held = await heldSlotItems(`TENANT#${id}`);
+        const tenantSlot = lowestFreeSlot(held.map((s) => s.n), quotas.concurrentJobs);
         if (tenantSlot === null) return { ok: false, limit: 'concurrent_jobs' };
-        const platformSlot = await freeSlot(PLATFORM, quotas.platformConcurrentJobs, true);
+        if (atLimit(limits, countHolds(held.map((s) => s.holds)))) return { ok: false, limit: 'agent_concurrency' };
+        const platformSlot = await freePlatformSlot(quotas.platformConcurrentJobs);
         if (platformSlot === null) return { ok: false, limit: 'platform_concurrency' };
         const take = (key: { pk: string; sk: string }) => ({
           Put: {
             TableName: T,
-            Item: { ...key, jobId, ttl },
+            Item: { ...key, ...slotExtra(key, names), jobId, ttl },
             ConditionExpression: 'attribute_not_exists(pk) OR #ttl < :now',
             ExpressionAttributeNames: { '#ttl': 'ttl' },
             ExpressionAttributeValues: { ':now': Math.floor(Date.now() / 1000) },
@@ -1986,6 +2006,17 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
                     },
                   },
                 },
+                ...(names.length
+                  ? [{
+                      Put: {
+                        TableName: T,
+                        Item: { ...limitGuardKey(id), version: guard + 1 },
+                        ConditionExpression: 'attribute_not_exists(pk) OR #version = :guard',
+                        ExpressionAttributeNames: { '#version': 'version' },
+                        ExpressionAttributeValues: { ':guard': guard },
+                      },
+                    }]
+                  : []),
               ],
             }),
           );

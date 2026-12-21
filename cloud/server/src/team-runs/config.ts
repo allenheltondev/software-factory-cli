@@ -163,5 +163,5 @@ export function pinTeamRunConfig(
   delete repository.ciFix;
   delete repository.dependencies;
   repository.workflows = [workflow];
-  return { ...config, maxConcurrent: 1, repositories: { [request.repository]: repository } };
+  return { ...config, repositories: { [request.repository]: repository } };
 }

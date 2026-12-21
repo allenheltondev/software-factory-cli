@@ -490,7 +490,7 @@ export interface WorkflowEvent {
 /** A job's time in the admission queue (server/src/jobs/queue.ts). */
 export interface QueueView {
   state: 'queued' | 'admitting' | 'admitted' | 'canceled' | 'refused' | 'expired';
-  reason: 'concurrent_jobs' | 'platform_concurrency' | 'queue_ahead' | 'retrying';
+  reason: 'concurrent_jobs' | 'platform_concurrency' | 'agent_concurrency' | 'queue_ahead' | 'retrying';
   waitMessage: string;
   enqueuedAt: string;
   expiresAt: string;
@@ -867,6 +867,8 @@ export interface ConsoleAgent {
   effort?: string;
   /** false: never chosen, and its key is not needed. */
   enabled: boolean;
+  /** Jobs at once that can run it. Absent: only the global maxConcurrent bounds it. */
+  maxConcurrent?: number;
 }
 
 export interface ConsolePool {
@@ -909,6 +911,8 @@ export interface ConsoleRepository {
 
 export interface ConsoleConfig {
   version: 2;
+  /** Jobs at once, within the installation's quota. Absent: the quota alone. */
+  maxConcurrent?: number;
   agents: Record<string, ConsoleAgent>;
   pools: Record<string, ConsolePool>;
   allowedActors: string[];
@@ -937,7 +941,7 @@ export interface ConfigView {
   notices?: string[];
   defaults: { prompts: { implement: string; review: string; revise: string } };
   limits: {
-    ceilings: { timeoutMinutes: number; verifyTimeoutMinutes: number; autoMergeWaitMinutes: number; maxRevisions: number; /** Absent from an older API. */ ciWaitMinutes?: number };
+    ceilings: { timeoutMinutes: number; verifyTimeoutMinutes: number; autoMergeWaitMinutes: number; maxRevisions: number; /** Absent from an older API. */ ciWaitMinutes?: number; /** Absent from an older API, which refuses the settings. */ maxConcurrent?: number; agentMaxConcurrent?: number };
     console: Record<string, number>;
   };
 }

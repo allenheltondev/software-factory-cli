@@ -443,15 +443,17 @@ npm run tenant-admin --workspace=server -- key status     --installation 55
 **The config** is an ordinary Updraft config: `agents`, `pools`, `actions`, `repositories`, `dispatch` and `review`. Prompts are `./prompts/<name>.md`, taken from the `--prompts` directory. `server/src/tenants/config.ts` compiles it as follows.
 
 - **Tenant input the platform owns is rejected, with its path.** It's never silently overridden:
-  - `github`, `execution`, `maxConcurrent`, `pollIntervalSeconds` and `capacity`;
-  - an agent's `command`, `args`, `env`, `container`, `capacityGroup` or `maxConcurrent`;
+  - `github`, `execution`, `pollIntervalSeconds` and `capacity`;
+  - an agent's `command`, `args`, `env`, `container` or `capacityGroup`;
   - a repository's `id`, `checkoutPath`, `remote` or `dependencies`;
   - any `tiers.triage`;
   - agents other than `claude` and `codex`;
   - publish modes other than `draft-pr` and `pr`;
-  - timeouts over 120 minutes (agent) or 30 minutes (verify).
+  - timeouts over 120 minutes (agent) or 30 minutes (verify);
+  - `maxConcurrent` over 20, or an agent's over 16 (see "Concurrency" below).
 - **What the platform writes:**
-  - live mode, one job at a time;
+  - live mode;
+  - `maxConcurrent`, 1 when it isn't set;
   - the platform App through `tokenFile` (#77), committing as its bot;
   - each agent in the sandbox runtime with only its own key's variable;
   - each repository's id, from what the installation can actually reach, and a checkout under `./clones/`.
@@ -579,6 +581,7 @@ The enqueue and the end of an entry are each one transaction over all four, so t
 **Policy.**
 
 - **One entry per issue or pull request.** A redelivery or a relabel of queued work joins it (listed `deduped`, reason `already_queued`; no second comment). A later event of a queued pull request replaces the queued event, so the newest one is run; a queued close is never replaced. While an entry is being admitted, a pull request's new event is not acknowledged (503, `QueueBusy`): redeliver it.
+- **An agent's own limit is not the line's.** An entry held back only by an agent at its `maxConcurrent` (or by the subscription worker being busy) keeps its place while later entries that can run go on.
 - **FIFO within a tenant, round robin across tenants.** Each dispatch run takes the oldest waiting entry of each tenant in turn, one per tenant per round, so a tenant whose slot is still taken never holds up another, and a long line never starves a short one. A tenant's later entries wait behind its head (no priority for continuations, no dependency ordering yet). Entries enqueued in the same millisecond have no defined order between them.
 - **Bounded.** At most `QUEUE_MAX_PER_TENANT` (25) waiting entries per tenant. Past it, the delivery is throttled (`queue_full`) with the usual once-a-day comment. An entry not admitted within `QUEUE_EXPIRY_MS` (72 hours) expires.
 - **Capacity waits, budgets refuse.** Only concurrency is waited out. A delivery over the day's jobs or the month's minutes is throttled as before, and queued work that meets a budget at admission is refused: nothing runs by surprise when a budget resets. Missing keys, an inactive tenant, no config, dispatch rules that no longer match, and a changed execution route refuse the entry, each with its own reason. The kill switch and a missing job image hold everything (the run does nothing; expiry still applies).
@@ -680,6 +683,27 @@ npm run tenant-admin --workspace=server -- limits set --installation 55 --concur
 ```powershell
 npm run tenant-admin --workspace=server -- limits show --installation 55
 ```
+
+### Concurrency
+
+How many of a tenant's jobs run at once is the lowest of these:
+
+| Limit | Set by | Default | Most |
+| --- | --- | --- | --- |
+| `maxConcurrent` in the settings | An owner: the console, or `publish_config` over MCP | Not set: only the quota applies | 20 |
+| `agents.<name>.maxConcurrent` in the settings | The same | Not set: no limit of its own | 16 |
+| The tenant's concurrent-jobs quota | An admin (`limits set --concurrent-jobs`, or the admin page) | 1 (`QuotaConcurrentJobs`) | 20 |
+| The platform's concurrency, shared by every tenant | The stack (`PlatformConcurrentJobs`) | 20 | |
+
+**So raising `maxConcurrent` alone does nothing past the quota.** Preview and publish warn, on `maxConcurrent`, when the quota or the platform is lower. The setting's ceiling is the most an admin can grant (`LIMIT_CEILING`), so no accepted value is out of reach.
+
+- **The launcher enforces them, not the worker.** Each job is its own microVM with one worker in it, so the `maxConcurrent` in `config.yaml` never holds two jobs apart. A publish also writes what was set to the version's dispatch rules (`concurrency`), and the launcher's slot reservation applies it: the global limit as the number of slots, an agent's as a count of the slots whose jobs can run it (`holds` on the slot; `TENANT#<id>`/`SLOTLIMITS` keeps two reservations from passing on one count).
+- **Unset is 1 in the YAML and nothing in the dispatch rules**, exactly as before the settings existed. An agent without its own takes the global value in the YAML.
+- **An agent's limit counts jobs that can run it**, as coder or reviewer: which agent of a pool runs is decided inside the job. A limit on a reviewer therefore limits every workflow it reviews. A pull request's job counts the agents of its workflow's label, or every limited agent when its workflow isn't known (as after a republish, which may have moved the label).
+- **The active version decides**, for team runs pinned to an earlier version too. A new limit applies from the next job; a lowered one stops nothing that is running. Jobs that started before an agent had a limit aren't counted against it.
+- **A subscription worker runs one job at a time**, whatever the limits. With `maxConcurrent` set, one job at a time holds a slot for it and the rest wait in the admission queue, instead of waiting inside the worker, where a job not started within its maximum duration fails.
+- **Labels queue, team runs don't.** A label over a limit waits in the admission queue. A team run's job answers `throttled` and is sent again ([docs/team-runs.md](../docs/team-runs.md)).
+- **Budgets still apply.** Jobs per day (20) and microVM minutes (1200 a month) are quotas too. A job reserves its maximum duration, 180 minutes, when it starts, so jobs running together hold that much of the month until they end. Provider rate limits on the tenant's own API keys aren't known to Updraft: more jobs on one key reach them sooner.
 ```powershell
 npm run tenant-admin --workspace=server -- limits clear --installation 55
 ```

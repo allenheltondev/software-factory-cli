@@ -3,7 +3,7 @@ import type { GitHubFlows } from '../flows/github.js';
 import type { GitHubInstallation, GitHubRepository } from '../github/client.js';
 import type { KillSwitch, KillSwitchState } from '../jobs/kill-switch.js';
 import { readinessAction, type NativeLaunch, type NativeReadiness } from '../jobs/launch.js';
-import { dayOf, monthOf, tenantQuotas } from '../jobs/quotas.js';
+import { dayOf, launchQuotas, monthOf } from '../jobs/quotas.js';
 import { jobResult, type JobResult } from '../jobs/status.js';
 import type { NativeProvider } from '../native/provider.js';
 import { claudeTakes, legacyNativeTriggers, sameNativeTrigger, type NativeTrigger } from '../native/route.js';
@@ -352,7 +352,7 @@ function unreadSubscriptions(f: InstallationFacts): string {
 function capacityChecks(f: InstallationFacts): ReadinessCheck[] {
   if (!f.quotas || f.usage === null) return [unverifiedCheck('quota', 'capacity', 'Quotas are not checked in this deployment; dispatch applies them.', 'not_checked')];
   if (!f.usage.ok || !f.jobs.ok) return [unverifiedCheck('quota', 'capacity', 'Usage could not be read just now, so whether a quota is reached is unverified.')];
-  const q = tenantQuotas(f.quotas, f.tenant.limits);
+  const q = launchQuotas(f.quotas, f.tenant.limits, f.version?.ok ? f.version.value?.dispatch?.concurrency : undefined);
   const u = f.usage.value;
   const running = f.jobs.value.filter((j) => jobResult(j) === 'running').length;
   const out: ReadinessCheck[] = [];

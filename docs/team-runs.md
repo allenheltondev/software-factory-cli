@@ -107,6 +107,14 @@ team in the order asked: `{ team, status, disposition, jobId }`. Each entry is `
 `duplicate` (200, the job already exists), or what the launcher refused, such as `throttled`
 (429) or `missing_key` (409).
 
+Team runs share the installation's concurrency with its other jobs: its quota, `maxConcurrent` and
+each agent's own ([Concurrency](../cloud/README.md#concurrency)), across all pools. A team over one
+is `throttled`, with `reason` `concurrent_jobs`, `platform_concurrency` or `agent_concurrency`.
+**It is not queued**: nothing is kept, and it starts only when it is sent again. A harness with more
+jobs than slots keeps sending the requests that still have a throttled team until none has.
+`jobs_per_day` and `microvm_minutes` are throttled the same way, but free up only with the day or
+the month (or when running jobs give back the minutes they did not use).
+
 If some teams were throttled, send the same request again: the teams that started answer
 `duplicate`, and the rest start. A team whose launch another request is making at that moment
 answers `409 team_run_in_progress`; send it again shortly.

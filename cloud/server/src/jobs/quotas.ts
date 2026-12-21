@@ -1,4 +1,4 @@
-import type { Job, QuotaLimit, Quotas, TenantLimits } from '../store/store.js';
+import type { DispatchRules, Job, QuotaLimit, Quotas, TenantLimits } from '../store/store.js';
 import { QUEUE_MAX_PER_TENANT } from './queue.js';
 
 /**
@@ -20,6 +20,12 @@ import { QUEUE_MAX_PER_TENANT } from './queue.js';
  *                       quota, so the last one can end over it. What it did not use is refunded
  *                       once Lambda shows its microVM terminated (the broker's terminate, or
  *                       reconciliation every five minutes: reconcile.ts).
+ *
+ * Within its concurrent jobs, a tenant may set limits of its own in its configuration
+ * (`maxConcurrent`, and one per agent: DispatchRules.concurrency), read from the version active at
+ * launch, for team runs too. They lower the quota, never raise it: the quota is what an admin
+ * granted. A job counts against the limit of every agent it can run, as coder or reviewer, since
+ * which one runs is decided inside the job.
  *
  * A delivery that finds the concurrency taken is not refused: it waits in the admission queue
  * (queue.ts) and starts once a slot frees, with nothing counted while it waits. A delivery over a
@@ -75,6 +81,50 @@ export function tenantQuotas(defaults: Quotas, limits: TenantLimits | undefined)
   return { ...defaults, ...Object.fromEntries(Object.entries(limits ?? {}).filter(([, v]) => typeof v === 'number')) };
 }
 
+/** The quotas a launch is held to: the tenant's, with its own `maxConcurrent` where that is lower. */
+export function launchQuotas(defaults: Quotas, limits: TenantLimits | undefined, concurrency: DispatchRules['concurrency']): Quotas {
+  const quotas = tenantQuotas(defaults, limits);
+  return concurrency?.jobs === undefined ? quotas : { ...quotas, concurrentJobs: Math.min(quotas.concurrentJobs, concurrency.jobs) };
+}
+
+const AGENT_LIMIT = 'agent:';
+
+/** The named limits (Store.reserveJob) of the agents a job can run that have one of their own. */
+export function agentLimits(concurrency: DispatchRules['concurrency'], agents: readonly string[]): Record<string, number> {
+  const set = concurrency?.agents ?? {};
+  return Object.fromEntries(agents.filter((a) => Object.hasOwn(set, a)).map((a) => [`${AGENT_LIMIT}${a}`, set[a]!]));
+}
+
+/**
+ * The agents with a limit that a pull request's job can run: those of the workflows on its label,
+ * or, when its workflow is not known (no label to go by, or one that may name another workflow
+ * since a republish) or the label starts nothing now, every one, so a limit is never passed.
+ */
+export function pullRequestAgents(rules: DispatchRules | undefined, repository: string, label: string | undefined): string[] {
+  const all = Object.keys(rules?.concurrency?.agents ?? {});
+  const matching = label === undefined ? [] : (rules?.repositories[repository.toLowerCase()]?.triggers ?? []).filter((t) => t.label === label.toLowerCase());
+  return matching.length ? [...new Set(matching.flatMap((t) => t.agents ?? []))] : all;
+}
+
+/**
+ * A subscription worker runs one job at a time, and a job assigned to it but not started within
+ * its maximum duration fails. So under a `maxConcurrent` the tenant set, one job at a time holds
+ * a slot for the worker, and the rest wait in the admission queue instead. With none set, what the
+ * quota admits is assigned to the worker, as before.
+ */
+export function workerLimit(concurrency: DispatchRules['concurrency'], workerId: string | undefined): Record<string, number> {
+  return concurrency?.jobs !== undefined && workerId !== undefined ? { [`worker:${workerId}`]: 1 } : {};
+}
+
+/**
+ * The limit an entry in the queue counts against now, from the names recorded when it was queued
+ * and the configuration active now. Only a hint: the launch works them out again.
+ */
+export function limitsOfHolds(concurrency: DispatchRules['concurrency'], holds: readonly string[]): Record<string, number> {
+  const worker = holds.find((h) => h.startsWith('worker:'));
+  return { ...agentLimits(concurrency, holds.filter((h) => h.startsWith(AGENT_LIMIT)).map((h) => h.slice(AGENT_LIMIT.length))), ...workerLimit(concurrency, worker?.slice('worker:'.length)) };
+}
+
 /** Checks an admin's overrides: whole numbers from 1 to the ceiling. Returns the problems. */
 export function limitProblems(limits: TenantLimits): string[] {
   const problems: string[] = [];
@@ -113,6 +163,7 @@ export function throttledComment(limit: QuotaLimit | 'queue_full', quotas: Quota
     jobs_per_day: `this account has started its ${quotas.jobsPerDay} Updraft jobs for today (UTC)`,
     microvm_minutes: `this account has used its ${quotas.microvmMinutesPerMonth} minutes of Updraft job time for this month (UTC)`,
     platform_concurrency: 'Updraft Cloud is running as many jobs as it can right now',
+    agent_concurrency: 'an agent or subscription this work uses is already running as many jobs as it may at once',
   };
   const when: Record<QuotaLimit | 'queue_full', string> = {
     queue_full: 'once some of the queued work has started',
@@ -120,6 +171,7 @@ export function throttledComment(limit: QuotaLimit | 'queue_full', quotas: Quota
     jobs_per_day: 'tomorrow',
     microvm_minutes: 'next month',
     platform_concurrency: 'in a few minutes',
+    agent_concurrency: 'once one of those jobs finishes',
   };
   // A please-act comment (#173): what happened and what to do, in two sentences, with the console.
   const open = link ? ` [Open Updraft](${link})` : '';

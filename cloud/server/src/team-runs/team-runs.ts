@@ -4,7 +4,7 @@ import { validateConfig } from '../../../../src/config/validate.js';
 import { isAllowedActor } from '../../../../src/poller/review-trigger.js';
 import type { Launcher, LaunchResult } from '../jobs/launch.js';
 import type { Store } from '../store/store.js';
-import { workflowKeys } from '../tenants/key-needs.js';
+import { workflowAgents, workflowKeys } from '../tenants/key-needs.js';
 import { TEAM_RUN_LABEL, TeamRunError, isRunKey, isTeamRunId, pinTeamRunConfig, teamRunJobIds, teamRunTagsOf, type TeamRunTags } from './config.js';
 
 /** What every team of one run runs on, pinned by its first request (Store.pinTeamRun). */
@@ -76,7 +76,7 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
     const picked = repo?.workflows.find((entry) => workflowId(entry) === request.workflow);
     if (!name || !repo || !picked) return deny(404, 'workflow_not_found');
     if (!isAllowedActor(allowedActorsFor(config, picked), request.actor)) return deny(403, 'actor_not_allowed');
-    const planned: { team: string; ids: ReturnType<typeof teamRunJobIds>; configYaml: string; keys: string[] }[] = [];
+    const planned: { team: string; ids: ReturnType<typeof teamRunJobIds>; configYaml: string; keys: string[]; agents: string[] }[] = [];
     for (const team of request.teams) {
       const ids = teamRunJobIds(deps.installationId, { runKey: request.runKey, team });
       let pinned;
@@ -93,8 +93,8 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
       const valid = validateConfig(parse(configYaml), { platform: 'linux' });
       if (!valid.ok) return deny(400, 'invalid_team', team, valid.errors.map((e) => `${e.path}: ${e.message}`).join('; '));
       const pinnedRepo = pinned.repositories[name]!;
-      const keys = workflowKeys(pinned, pinnedRepo as unknown as Record<string, unknown>, pinnedRepo.workflows[0] as unknown as Record<string, unknown>);
-      planned.push({ team, ids, configYaml, keys });
+      const args = [pinned, pinnedRepo as unknown as Record<string, unknown>, pinnedRepo.workflows[0] as unknown as Record<string, unknown>] as const;
+      planned.push({ team, ids, configYaml, keys: workflowKeys(...args), agents: workflowAgents(...args) });
     }
     return { name, repo, version, planned, triggerLabel: picked.trigger.label };
   }
@@ -162,7 +162,7 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
       const identity = { runKey, team: plan.team, tags: kept };
       const result = await deps.launch({
         ...plan.ids, installationId: deps.installationId, body: JSON.stringify(payload), payload,
-        teamRun: { baseSha: base, identity, configVersion: pinnedVersion, configYaml: plan.configYaml, triggerLabel, agentKeys: plan.keys },
+        teamRun: { baseSha: base, identity, configVersion: pinnedVersion, configYaml: plan.configYaml, triggerLabel, agentKeys: plan.keys, agents: plan.agents },
       });
       if (result.disposition === 'duplicate') {
         // The launcher found the delivery claimed: by a concurrent request that may still be

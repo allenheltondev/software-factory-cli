@@ -1,4 +1,4 @@
-import { poolAgentKeys, workflowKeys, workflowPools } from './key-needs.js';
+import { poolAgentKeys, workflowAgents, workflowKeys, workflowPools } from './key-needs.js';
 import { createHash } from 'node:crypto';
 import { stringify } from 'yaml';
 // The CLI's own schema and validator (the `@allenheltondev/updraft/config` entry point), from this
@@ -16,14 +16,17 @@ import { dispatchRules } from './dispatch.js';
  * for any of those is rejected with the path, never silently overridden, and then the platform
  * writes them:
  *
- *   - `version: 1`, `execution.mode: live`, `maxConcurrent: 1`
+ *   - `version: 1`, `execution.mode: live`
  *   - `github.app`: the platform App, read from a token file the runner keeps current
  *     (`tokenFile`, #77), committing as the App's bot. The App's private key never enters a job.
- *   - every agent: one at a time, in the microVM's sandbox runtime (the #63 `container` block,
+ *   - every agent: in the microVM's sandbox runtime (the #63 `container` block,
  *     AgentIsolation=enforced), with only its own API key's variable passed in
  *   - every repository: cloned under `./clones/`, published as a draft PR (or a PR), never
  *     anything else
  *   - timeouts within ceilings
+ *   - `maxConcurrent`, the tenant's own within ceilings, else 1; an agent without one takes the
+ *     global one. A microVM runs one job, so what enforces them is the launcher, from the dispatch
+ *     rules (`concurrency`), not the worker reading the YAML (cloud/README.md, "Concurrency").
  *
  * And the result is validated with the worker's own `validateConfig`, so a config that passes
  * here is one the job accepts.
@@ -47,7 +50,15 @@ export const CEILINGS = {
   /** The CI step's wait for pending checks on one head. */
   ciWaitMinutes: 120,
   maxRevisions: 5,
+  /** Jobs at once: the most an admin may grant a tenant (jobs/quotas.ts LIMIT_CEILING), so no accepted value is out of reach. */
+  maxConcurrent: 20,
+  /** Jobs at once that can run one agent. */
+  agentMaxConcurrent: 16,
 } as const;
+
+/** A concurrency setting's problem, or null: a whole number from 1 to its ceiling. */
+export const concurrencyProblem = (v: unknown, max: number): string | null =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= max ? null : `a whole number from 1 to ${max}`;
 
 export interface ConfigIssue {
   path: string;
@@ -76,16 +87,15 @@ export type CompileResult =
   | { ok: true; files: Record<string, string>; sha256: string; warnings: ConfigIssue[]; dispatch: DispatchRules; keys: AgentKeyNeed[] }
   | { ok: false; errors: ConfigIssue[] };
 
-const TOP_LEVEL = new Set(['agents', 'pools', 'actions', 'repositories', 'dispatch', 'review']);
+const TOP_LEVEL = new Set(['maxConcurrent', 'agents', 'pools', 'actions', 'repositories', 'dispatch', 'review']);
 const PLATFORM_TOP_LEVEL: Record<string, string> = {
   version: 'set by the platform (1)',
   execution: 'jobs always run live in the platform runtime',
   github: 'jobs act as the platform GitHub App',
-  maxConcurrent: 'one job runs at a time per tenant (quotas)',
   pollIntervalSeconds: 'jobs start from webhooks, not polling',
   capacity: 'capacity groups describe local subscriptions, which a hosted job does not have',
 };
-const AGENT_KEYS = new Set(['adapter', 'enabled', 'model', 'effort']);
+const AGENT_KEYS = new Set(['adapter', 'enabled', 'model', 'effort', 'maxConcurrent']);
 /** The reasoning levels the hosted Vibe wrapper writes (THINKING_LEVELS in deploy/aws-microvm/image/hosted-vibe.py). */
 const VIBE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 /** The models whose levels are known, and the levels their API takes (KNOWN_MODELS and MISTRAL_5_LEVELS in hosted-vibe.py). Any other model keeps VIBE_EFFORTS: its API decides. */
@@ -97,7 +107,6 @@ const PLATFORM_AGENT_KEYS: Record<string, string> = {
   env: 'API keys are set as agent keys, never in the config',
   container: 'every agent runs in the platform sandbox',
   capacityGroup: 'capacity groups describe local subscriptions',
-  maxConcurrent: 'one agent run at a time',
 };
 const PLATFORM_REPO_KEYS: Record<string, string> = {
   checkoutPath: 'set by the platform (./clones/<name>)',
@@ -129,6 +138,14 @@ export function compileTenantConfig(submission: TenantSubmission, platform: Plat
     else if (!TOP_LEVEL.has(key)) err(key, 'not a setting Updraft Cloud accepts');
   }
 
+  // Concurrency: the tenant's, else 1 as before the setting existed. Only what was set is enforced.
+  const jobs = input.maxConcurrent as number | undefined;
+  if (jobs !== undefined) {
+    const problem = concurrencyProblem(jobs, CEILINGS.maxConcurrent);
+    if (problem) err('maxConcurrent', problem);
+  }
+  const agentLimits: Record<string, number> = {};
+
   // Agents: only the ones the image ships, only the keys that choose a model.
   const agents: Record<string, Record<string, unknown>> = {};
   if (input.agents !== undefined) {
@@ -158,10 +175,15 @@ export function compileTenantConfig(submission: TenantSubmission, platform: Plat
           const efforts: readonly unknown[] = mistral5 ? MISTRAL_5_EFFORTS : VIBE_EFFORTS;
           if (!efforts.includes(value.effort)) err(`${path}.effort`, mistral5 ? `${value.model as string} takes ${MISTRAL_5_EFFORTS.join(', ')}` : `one of ${VIBE_EFFORTS.join(', ')}`);
         }
+        if (value.maxConcurrent !== undefined) {
+          const problem = concurrencyProblem(value.maxConcurrent, CEILINGS.agentMaxConcurrent);
+          if (problem) err(`${path}.maxConcurrent`, problem);
+          else agentLimits[name] = value.maxConcurrent as number;
+        }
         agents[name] = {
           ...value,
           ...(adapter === 'vibe' && value.model === undefined ? { model: 'mistral-medium-latest' } : {}),
-          maxConcurrent: 1,
+          maxConcurrent: value.maxConcurrent ?? jobs ?? 1,
           container: { ...SANDBOX_CONTAINER, env: [SUPPORTED_AGENT_KEY_ENV[adapter as CloudAgent]] },
         };
       }
@@ -250,7 +272,7 @@ export function compileTenantConfig(submission: TenantSubmission, platform: Plat
   const compiled = {
     version: 1,
     execution: { mode: 'live' },
-    maxConcurrent: 1,
+    maxConcurrent: jobs ?? 1,
     github: { app: { appId: platform.appId, tokenFile: TOKEN_FILE, commitAsApp: true } },
     dispatch,
     ...(input.review !== undefined ? { review: input.review } : {}),
@@ -267,7 +289,9 @@ export function compileTenantConfig(submission: TenantSubmission, platform: Plat
   for (const file of Object.keys(prompts)) if (!usedPrompts.has(file)) warnings.push({ path: file, message: 'not referenced by any action; it is stored anyway' });
 
   const files: Record<string, string> = { 'config.yaml': stringify(compiled), ...prompts };
-  const rules = dispatchRules(compiled, { paused, keysFor: (repo, wf) => workflowKeys(compiled, repo, wf) });
+  const rules = dispatchRules(compiled, { paused, keysFor: (repo, wf) => workflowKeys(compiled, repo, wf),
+    ...(jobs !== undefined || Object.keys(agentLimits).length ? { concurrency: { ...(jobs !== undefined ? { jobs } : {}), ...(Object.keys(agentLimits).length ? { agents: agentLimits } : {}) } } : {}),
+    agentsFor: (repo, wf) => workflowAgents(compiled, repo, wf) });
   // The version's record holds its dispatch rules and file list, in one DynamoDB item (400 KB).
   const recordBytes = Buffer.byteLength(JSON.stringify({ dispatch: rules, files: [...Object.keys(files), 'source.json'] }), 'utf8');
   if (recordBytes > MAX_VERSION_RECORD_BYTES) {

@@ -14,7 +14,7 @@ import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 import type { BundleKeys } from '../tenants/key-needs.js';
 import { safeMessage } from '../tenants/redact.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
-import { dayOf, monthOf, tenantQuotas, type ThrottleNotice } from './quotas.js';
+import { agentLimits, dayOf, launchQuotas, monthOf, pullRequestAgents, workerLimit, type ThrottleNotice } from './quotas.js';
 import { TEAM_RUN_LABEL, isTeamRunLabel, type TeamRunIdentity } from '../team-runs/config.js';
 
 export type { ThrottleNotice } from './quotas.js';
@@ -307,7 +307,9 @@ export interface LaunchRequest {
     /** The published workflow's trigger label, which its dispatch rules are checked against (the delivery carries the team run label). */
     triggerLabel: string;
     /** Every key the pinned workflow can need (its team's and its reviewer's). */
-    agentKeys: string[] };
+    agentKeys: string[];
+    /** Every agent that workflow can run, as coder or reviewer: whose concurrency limits the job counts against. */
+    agents: string[] };
   installationId: number;
   deliveryId: string;
   /** The X-GitHub-Event header. Absent: `issues`. */
@@ -361,6 +363,9 @@ export interface LaunchResult {
   reason?: string;
   /** The same for people (no secret, no AWS message). */
   message?: string;
+  /** capacity_wait: the named limits the job counts against now, and the version they were read from. */
+  holds?: string[];
+  configVersion?: number;
   /** launch_failed: the error's class. */
   errorClass?: string;
   /** coalesced: the job of the same pull request this event was folded into. */
@@ -452,12 +457,17 @@ export function createLauncher(deps: LaunchDeps) {
     const configVersion = teamRun?.configVersion ?? tenant.activeConfigVersion;
     if (configVersion === undefined) return skip('no_config');
     const config = await deps.store.getConfigVersion(req.installationId, configVersion, { consistent: true });
+    // How many jobs run at once is the installation's setting now, not part of what a pinned run is:
+    // a team run pinned to an earlier version follows the active one's limits.
+    const active = configVersion === tenant.activeConfigVersion ? config
+      : tenant.activeConfigVersion !== undefined ? await deps.store.getConfigVersion(req.installationId, tenant.activeConfigVersion, { consistent: true }) : null;
+    const concurrency = active?.dispatch?.concurrency;
     // What the job is for: an issue (its label) or a pull request (its review loop).
     // `unscoped`: the workflow, and so its keys, is not known here (a pull request job): nothing is
     // checked, and the job is recorded without keys, so the broker hands it every key (broker.ts,
     // jobAgentKeys). `unchecked`: a close, which runs no agent of its own, is never refused for a
     // key; it is still handed its workflow's keys, as run-event may find review work to do in it.
-    let decision: { repository: string; repositoryId: number; keys: string[] | null; unscoped?: true; unchecked?: true; label?: string; issue?: number; pullRequest?: number };
+    let decision: { repository: string; repositoryId: number; keys: string[] | null; agents: string[]; unscoped?: true; unchecked?: true; label?: string; issue?: number; pullRequest?: number };
     const binding = teamRun ? undefined : deps.native?.route.installationId === req.installationId ? deps.native : await deps.resolveNative?.(req.installationId);
     const mode = await binding?.mode?.();
     const triggers = binding ? (mode?.triggers ?? legacyNativeTriggers(binding.route)) : [];
@@ -496,7 +506,7 @@ export function createLauncher(deps: LaunchDeps) {
         log({ delivery: req.deliveryId, installationId: req.installationId, ignored: d.reason });
         return skip('not_dispatched', { reason: d.code, message: d.reason });
       }
-      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: teamRun ? teamRun.agentKeys : d.keys, label: d.label, issue: req.payload.issue!.number as number };
+      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: teamRun ? teamRun.agentKeys : d.keys, agents: teamRun ? teamRun.agents : d.agents ?? [], label: d.label, issue: req.payload.issue!.number as number };
     } else {
       const subject = pullRequestOfPayload(eventName, req.payload);
       const event = {
@@ -531,6 +541,8 @@ export function createLauncher(deps: LaunchDeps) {
       let keys: string[] | null = [];
       let known = false;
       let label: string | undefined;
+      /** `label`, when it still names the workflow the job will follow: whose agents' limits it counts against. */
+      let workflowLabel: string | undefined;
       {
         const recent = await deps.store.listRecentJobs(req.installationId, ORIGIN_LOOKUP_JOBS);
         const sameRepo = (j: { repository: string }) => j.repository.toLowerCase() === d.repository.toLowerCase();
@@ -564,13 +576,16 @@ export function createLauncher(deps: LaunchDeps) {
             if (inherited) {
               keys = inherited;
               known = true;
+              // Not on the label alone: a loop job carries its origin's label into versions where
+              // it names another workflow, and only a job that was scoped says it does not here.
+              if (originJob) workflowLabel = label;
             }
           }
         } else {
           log({ delivery: req.deliveryId, installationId: req.installationId, note: `no kept job names the workflow of pull request #${d.pullRequest}: its keys are left to the job` });
         }
       }
-      decision = { repository: d.repository, repositoryId: d.repositoryId, keys, ...(known ? {} : { unscoped: true as const }), ...(d.closing ? { unchecked: true as const } : {}), pullRequest: d.pullRequest, ...(label ? { label } : {}) };
+      decision = { repository: d.repository, repositoryId: d.repositoryId, keys, agents: pullRequestAgents(active?.dispatch, d.repository, workflowLabel), ...(known ? {} : { unscoped: true as const }), ...(d.closing ? { unchecked: true as const } : {}), pullRequest: d.pullRequest, ...(label ? { label } : {}) };
     }
     // The issue or pull request the job is for: refusals and over-quota comments name it.
     const number = (decision.issue ?? decision.pullRequest)!;
@@ -828,7 +843,9 @@ export function createLauncher(deps: LaunchDeps) {
     // The slots are held for the job's lifetime from the start, before its microVM exists: a launch
     // that later fails gives them back, and one that stops partway (its Lambda timed out) keeps
     // them until reconciliation releases the job. Nothing after RunMicrovm has to extend them.
-    const quotas = tenantQuotas(deps.quotas, tenant.limits);
+    const quotas = launchQuotas(deps.quotas, tenant.limits, concurrency);
+    const limits = { ...agentLimits(concurrency, decision.agents), ...workerLimit(concurrency, native?.route.workerId) };
+    const holds = Object.keys(limits);
     const day = dayOf(launchedAt);
     const month = monthOf(launchedAt);
     /** The over-quota comment, once a day per issue; never for queued work (its acknowledgement says why). */
@@ -846,7 +863,7 @@ export function createLauncher(deps: LaunchDeps) {
     // A fresh delivery of eligible work (not a console retry, a sign-in resume or a team run's job,
     // which keep their own paths) waits in the admission queue rather than being refused for capacity.
     const queue = deps.queue && !teamRun && !req.retry && !req.resumeClaude && !req.retryRuntime && !req.queued ? deps.queue : undefined;
-    const enqueue = async (reason: 'concurrent_jobs' | 'platform_concurrency' | 'queue_ahead'): Promise<LaunchResult> => {
+    const enqueue = async (reason: 'concurrent_jobs' | 'platform_concurrency' | 'agent_concurrency' | 'queue_ahead'): Promise<LaunchResult> => {
       let out;
       // Released once: as soon as the entry is kept, or here if the enqueue failed. Never again
       // after that, when a dispatcher may already hold this delivery's claim under the same job id.
@@ -865,7 +882,7 @@ export function createLauncher(deps: LaunchDeps) {
           ...(decision.pullRequest !== undefined ? { pullRequest: decision.pullRequest } : {}),
           ...(workflowIssue !== undefined ? { workflowIssue } : {}),
           ...(decision.label ? { label: decision.label } : {}),
-          route: native?.route.workerId ?? 'standard', ...(native ? { logins } : {}), configVersion, reason,
+          route: native?.route.workerId ?? 'standard', ...(native ? { logins } : {}), configVersion, reason, ...(holds.length ? { holds } : {}),
           notifications: config?.dispatch?.repositories[decision.repository.toLowerCase()]?.verbose ? 'verbose' : 'quiet',
           persisted: releaseOnce,
         });
@@ -891,18 +908,18 @@ export function createLauncher(deps: LaunchDeps) {
     }
     let reserved;
     try {
-      reserved = await deps.store.reserveJob({ installationId: req.installationId, jobId, holdUntil: native ? NATIVE_SLOT_HOLD_UNTIL : launchedAt + durationMs, day, month, quotas });
+      reserved = await deps.store.reserveJob({ installationId: req.installationId, jobId, holdUntil: native ? NATIVE_SLOT_HOLD_UNTIL : launchedAt + durationMs, day, month, quotas, limits });
     } catch (err) {
       await releaseClaims();
       throw err;
     }
     if (!reserved.ok) {
-      const capacity = reserved.limit === 'concurrent_jobs' || reserved.limit === 'platform_concurrency';
-      if (capacity && queue) return enqueue(reserved.limit as 'concurrent_jobs' | 'platform_concurrency');
+      const capacity = reserved.limit === 'concurrent_jobs' || reserved.limit === 'platform_concurrency' || reserved.limit === 'agent_concurrency';
+      if (capacity && queue) return enqueue(reserved.limit as 'concurrent_jobs' | 'platform_concurrency' | 'agent_concurrency');
       // Not this delivery's to keep: re-applying the label (a new delivery) or redelivering it tries again.
       await releaseClaims();
       // Queued work that finds capacity gone again goes back in line (jobs/queue.ts); nothing is recorded.
-      if (capacity && req.queued) return { status: 200, disposition: 'capacity_wait', reason: reserved.limit };
+      if (capacity && req.queued) return { status: 200, disposition: 'capacity_wait', reason: reserved.limit, holds, configVersion };
       return throttled(reserved.limit);
     }
     const reservation = { installationId: req.installationId, jobId, tenantSlot: reserved.tenantSlot, platformSlot: reserved.platformSlot, day, month };
@@ -933,6 +950,7 @@ export function createLauncher(deps: LaunchDeps) {
       imageVersion,
       tenantSlot: reserved.tenantSlot,
       platformSlot: reserved.platformSlot,
+      ...(holds.length ? { holds } : {}),
       reservedSeconds: s.maximumDurationSeconds,
       quotas,
       // Always recorded, even empty (a workflow that needs no key is handed none), unless the

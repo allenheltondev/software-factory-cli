@@ -72,7 +72,8 @@ const REASON: Record<string, string> = {
   missing_key: 'An agent key is not set.',
   jobs_off: 'Jobs were not available yet.',
   jobs_paused: 'Updraft had paused all jobs.',
-  concurrent_jobs: 'A job was already running (one at a time).',
+  concurrent_jobs: 'As many jobs as this installation may run at once were already running.',
+  agent_concurrency: 'An agent or subscription this work uses was already running as many jobs as it may at once.',
   queue_ahead: 'Earlier queued work of this installation starts first.',
   already_queued: 'The same issue or pull request already has queued work: this delivery was folded into it.',
   queue_full: 'The installation already had the most work queued that it may.',
@@ -92,7 +93,7 @@ export function deliveryReason(d: Delivery): string {
   if (d.disposition === 'routine_unknown') return 'The request may have started a Claude task. Check Claude Code sessions before reapplying the label.';
   if (d.disposition === 'launched') return 'A job was started.';
   if (d.disposition === 'queued') {
-    const why = d.reason === 'platform_concurrency' ? 'Updraft Cloud was at capacity' : d.reason === 'queue_ahead' ? 'earlier queued work of this installation starts first' : 'the installation’s execution slot was occupied';
+    const why = d.reason === 'platform_concurrency' ? 'Updraft Cloud was at capacity' : d.reason === 'agent_concurrency' ? 'an agent or subscription it uses was already running as many jobs as it may at once' : d.reason === 'queue_ahead' ? 'earlier queued work of this installation starts first' : 'the installation’s execution slot was occupied';
     return `Queued: ${why}. It starts automatically when capacity is available.`;
   }
   if (d.disposition === 'deduped' && d.reason === 'already_queued') return REASON.already_queued!;

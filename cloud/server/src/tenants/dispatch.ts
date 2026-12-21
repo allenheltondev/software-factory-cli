@@ -20,6 +20,10 @@ export interface DispatchOptions {
   paused?: ReadonlySet<string>;
   /** The agent keys a job of this workflow can need (key-needs.ts workflowKeys). Absent: triggers record none. */
   keysFor?: (repo: Record<string, unknown>, workflow: Record<string, unknown>) => string[];
+  /** The concurrency the tenant set (nothing when unset). */
+  concurrency?: DispatchRules['concurrency'];
+  /** The agents a job of this workflow can run; those with a limit of their own are recorded on its trigger. */
+  agentsFor?: (repo: Record<string, unknown>, workflow: Record<string, unknown>) => string[];
 }
 
 const lowerStrings = (value: unknown): string[] =>
@@ -33,13 +37,15 @@ export function dispatchRules(compiled: { repositories?: Record<string, unknown>
   for (const [fullName, raw] of Object.entries(compiled.repositories ?? {})) {
     const repo = raw as Repository;
     if (typeof repo.id !== 'number') continue;
-    const triggers: { label: string; actors: string[]; keys?: string[] }[] = [];
+    const triggers: { label: string; actors: string[]; keys?: string[]; agents?: string[] }[] = [];
     for (const wf of Array.isArray(repo.workflows) ? (repo.workflows as Workflow[]) : []) {
       const label = wf.trigger?.label;
       if (typeof label !== 'string' || label === '') continue;
       // Each workflow's own keys: two workflows on one label, for different actors, each keep theirs.
       const keys = options.keysFor ? options.keysFor(repo as Record<string, unknown>, wf as Record<string, unknown>) : undefined;
-      triggers.push({ label: label.toLowerCase(), actors: wf.allowedActors === undefined ? fallbackActors : lowerStrings(wf.allowedActors), ...(keys ? { keys } : {}) });
+      const limits = options.concurrency?.agents ?? {};
+      const limited = (options.agentsFor?.(repo as Record<string, unknown>, wf as Record<string, unknown>) ?? []).filter((a) => Object.hasOwn(limits, a));
+      triggers.push({ label: label.toLowerCase(), actors: wf.allowedActors === undefined ? fallbackActors : lowerStrings(wf.allowedActors), ...(keys ? { keys } : {}), ...(limited.length ? { agents: limited } : {}) });
     }
     // One shared list (of actors, of keys) is stored once, not copied to each trigger.
     const same = (a: string[] | undefined, b: string[] | undefined) => a !== undefined && b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]);
@@ -67,14 +73,15 @@ export function dispatchRules(compiled: { repositories?: Record<string, unknown>
       triggers: stored,
     };
   }
-  return { repositories, loop: true };
+  return { repositories, loop: true, ...(options.concurrency ? { concurrency: options.concurrency } : {}) };
 }
 
 /**
  * `keys`: the agent keys the job can need (those of every matching trigger the sender may
  * apply), or null when the version predates them and they must be read from its bundle.
+ * `agents`: the agents with a concurrency limit of their own that the job can run; absent: none.
  */
-export type DispatchDecision = { start: true; repository: string; repositoryId: number; label: string; keys: string[] | null } | { start: false; reason: string; code: DispatchRefusalCode };
+export type DispatchDecision = { start: true; repository: string; repositoryId: number; label: string; keys: string[] | null; agents?: string[] } | { start: false; reason: string; code: DispatchRefusalCode };
 
 /** Why a delivery started nothing, as the console shows it (#71). */
 export type DispatchRefusalCode = 'no_rules' | 'unknown_repo' | 'paused' | 'not_trigger' | 'actor_not_allowed';
@@ -102,7 +109,8 @@ export function decideDispatch(
   if (allowed.length === 0) return { start: false, reason: 'the sender may not dispatch work', code: 'actor_not_allowed' };
   const keysOf = (t: { keys?: string[] }) => t.keys ?? repo.keys;
   const keys = allowed.every((t) => Array.isArray(keysOf(t))) ? [...new Set(allowed.flatMap((t) => keysOf(t)!))].sort() : null;
-  return { start: true, repository: event.repositoryFullName, repositoryId: event.repositoryId, label: event.label, keys };
+  const agents = [...new Set(allowed.flatMap((t) => t.agents ?? []))].sort();
+  return { start: true, repository: event.repositoryFullName, repositoryId: event.repositoryId, label: event.label, keys, ...(agents.length ? { agents } : {}) };
 }
 
 /**
