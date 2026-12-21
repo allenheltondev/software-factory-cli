@@ -33,6 +33,7 @@ import { awsJobStopper } from './jobs/stop-aws.js';
 import { BENCHMARK_LABEL } from './benchmarks/config.js';
 import { createBenchmarkCatalog } from './benchmarks/catalog.js';
 import { createBenchmarkDispatch } from './benchmarks/dispatch.js';
+import { createTeamRunDispatch } from './benchmarks/team-runs.js';
 import { createBenchmarkValidation } from './benchmarks/validation.js';
 import { apiKeyHeader, authenticateBenchmarkKey, createDynamoBenchmarkKeyStore, type BenchmarkScope } from './benchmarks/api-keys.js';
 import { safeMessage } from './tenants/redact.js';
@@ -311,18 +312,15 @@ const isPrivateBenchmarkRepository = async (target: BenchmarkTarget, repository:
   return repo.id === target.repositoryId && repo.visibility === 'private';
 };
 
-const dispatchBenchmark = (target: BenchmarkTarget) => launch ? createBenchmarkDispatch({
-  ...target,
-  store,
-  launch,
-  readConfig: readTenantConfig,
-  async commitAvailable(installationId, repository, repositoryId, sha) {
+/** The GitHub checks a benchmark dispatch and a team run both make, with the benchmark repository's read-only tokens. */
+const benchmarkChecks = {
+  async commitAvailable(installationId: number, repository: string, repositoryId: number, sha: string): Promise<boolean> {
     if (!github.repositoryVisibility || !github.commitSha) return false;
     const token = await benchmarkToken({ installationId, repositoryId }, { metadata: 'read', contents: 'read' });
     return (await github.repositoryVisibility(token, repository)).id === repositoryId &&
       (await github.commitSha(token, repository, sha)) === sha;
   },
-  async issueOpenWithMarker(installationId, repository, repositoryId, issue) {
+  async issueOpenWithMarker(installationId: number, repository: string, repositoryId: number, issue: number): Promise<boolean> {
     if (!github.issueState) return false;
     try {
       const token = await benchmarkToken({ installationId, repositoryId }, { issues: 'read' });
@@ -333,11 +331,39 @@ const dispatchBenchmark = (target: BenchmarkTarget) => launch ? createBenchmarkD
       throw error;
     }
   },
+};
+
+const dispatchBenchmark = (target: BenchmarkTarget) => launch ? createBenchmarkDispatch({
+  ...target,
+  store,
+  launch,
+  readConfig: readTenantConfig,
+  commitAvailable: (...args) => benchmarkChecks.commitAvailable(...args),
+  issueOpenWithMarker: (...args) => benchmarkChecks.issueOpenWithMarker(...args),
   async repositoryIsPrivate(installationId, repository, repositoryId) {
     if (!github.repositoryVisibility) return false;
     return isPrivateBenchmarkRepository({ installationId, repositoryId }, repository, { metadata: 'read' });
   },
 }) : undefined;
+/** Team runs (docs/benchmark-dispatch.md): one job per team on an issue of the benchmark repository. */
+const dispatchTeamRuns = (target: BenchmarkTarget) => {
+  if (!launch) return undefined;
+  return createTeamRunDispatch({
+    ...target,
+    store,
+    launch,
+    readConfig: readTenantConfig,
+    async resolveCommit(installationId, repository, repositoryId, ref) {
+      if (!github.repositoryVisibility || !github.commitSha) return null;
+      const token = await benchmarkToken({ installationId, repositoryId }, { metadata: 'read', contents: 'read' });
+      if ((await github.repositoryVisibility(token, repository)).id !== repositoryId) return null;
+      return github.commitSha(token, repository, ref);
+    },
+    commitAvailable: (...args) => benchmarkChecks.commitAvailable(...args),
+    issueOpenWithMarker: (...args) => benchmarkChecks.issueOpenWithMarker(...args),
+  });
+};
+
 /** What the installation's benchmark repository can run, for building benchmarks elsewhere (#235). */
 const benchmarkCatalog = (target: BenchmarkTarget) => createBenchmarkCatalog({
   ...target,
@@ -603,6 +629,16 @@ export async function handler(
       const dispatch = dispatchBenchmark(caller.target);
       if (!dispatch) return reply(404, { disposition: 'benchmark_unavailable' });
       const request = json('invalid_benchmark');
+      if (!request.ok) return request.refusal;
+      const result = await dispatch(request.value);
+      return reply(result.status, result);
+    }
+    if (event.resource === '/api/benchmark/runs' && event.httpMethod === 'POST') {
+      const caller = await benchmarkCaller(event, 'benchmark:dispatch');
+      if (!('target' in caller)) return reply(caller.status, caller.body);
+      const dispatch = dispatchTeamRuns(caller.target);
+      if (!dispatch) return reply(404, { disposition: 'benchmark_unavailable' });
+      const request = json('invalid_team_run');
       if (!request.ok) return request.refusal;
       const result = await dispatch(request.value);
       return reply(result.status, result);

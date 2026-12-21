@@ -306,6 +306,8 @@ export interface LaunchRequest {
   benchmark?: { baseSha?: string; validationId?: string; identity: BenchmarkIdentity; configVersion: number; configYaml: string; agent: string; workflow: string; hiddenTests?: HiddenTestsSpec;
     /** The key the arm's agent needs; absent for a validation (#236), which runs no agent and is handed none. */
     agentKey?: string;
+    /** A team run's keys: every key its pinned workflow can need (its team's and its reviewer's). Wins over agentKey. */
+    agentKeys?: string[];
     /** A case validation (#236): no agent runs; the hidden tests run at these two commits instead. */
     validation?: import('../benchmarks/validation.js').ValidationTarget;
     /** The fixed judge of the arm (#228): its agent profile and the key its review step needs. */
@@ -503,7 +505,7 @@ export function createLauncher(deps: LaunchDeps) {
         log({ delivery: req.deliveryId, installationId: req.installationId, ignored: d.reason });
         return skip('not_dispatched', { reason: d.code, message: d.reason });
       }
-      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: benchmark ? (benchmark.validation ? [] : [...new Set([benchmark.agentKey!, ...(benchmark.judge ? [benchmark.judge.agentKey] : [])])]) : d.keys, label: d.label, issue: req.payload.issue!.number as number };
+      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: benchmark ? (benchmark.validation ? [] : benchmark.agentKeys ?? [...new Set([benchmark.agentKey!, ...(benchmark.judge ? [benchmark.judge.agentKey] : [])])]) : d.keys, label: d.label, issue: req.payload.issue!.number as number };
     } else {
       const subject = pullRequestOfPayload(eventName, req.payload);
       const event = {

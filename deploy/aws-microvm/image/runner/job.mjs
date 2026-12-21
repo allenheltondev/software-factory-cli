@@ -871,11 +871,11 @@ export function finishDetail(result) {
   const prHeadSha = prHeadOf(result.summary);
   if (prHeadSha) detail.prHeadSha = prHeadSha;
   if (result.benchmark) {
-    // The arm's agent is fixed, but the issue's assessed difficulty is kept: results by tier.
+    // The arm's agent (or a team run's team) is fixed, but the issue's assessed difficulty is kept: results by tier.
     const r = result.summary?.routing;
     detail.routing = {
       source: 'fixed',
-      pool: 'benchmark',
+      pool: result.benchmark.team ?? 'benchmark',
       ...(r?.assessedTier ? { assessedTier: r.assessedTier, assessedBy: r.assessedBy } : {}),
       ...(r?.assessedTier && r.risk ? { risk: r.risk } : {}),
     };
@@ -1010,6 +1010,8 @@ export function qualityOf(result) {
   const quality = {};
   const review = finalReviewOf(result.summary);
   if (result.benchmark && /^[a-f0-9]{40}$/.test(result.summary?.baseSha)) quality.startingSha = result.summary.baseSha;
+  // The issue as the agent was given it (title and body), so runs of one task can be told apart when it was edited.
+  if (result.benchmark && /^[a-f0-9]{16}$/.test(result.summary?.issueFingerprint)) quality.issueFingerprint = result.summary.issueFingerprint;
   if (result.benchmark && result.caseFingerprint) {
     quality.caseFingerprint = result.caseFingerprint;
     if (review?.rubric) quality.rubric = review.rubric;

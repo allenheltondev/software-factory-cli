@@ -33,6 +33,7 @@ the installation cannot create keys (`409 benchmark_unavailable`), and the keys 
 | --- | --- |
 | `GET /api/benchmark/catalog` | `benchmark:read` |
 | `POST /api/benchmark/jobs` | `benchmark:dispatch` |
+| `POST /api/benchmark/runs` | `benchmark:dispatch` |
 | `POST /api/benchmark/validations` | `benchmark:validate` |
 | `GET /api/benchmark/validations/{validationId}` | `benchmark:validate` |
 
@@ -63,6 +64,84 @@ keys: a SigV4 request without a key is `401`. To switch a harness over: deploy t
 key in the console, and move the harness to `https://updraft.<domain>/api/benchmark/...` with the key.
 Calls made between the deploy and the harness's switch are refused (nothing is started), so deploy
 when no benchmark run is in flight. The harness's `execute-api:Invoke` policy can be removed.
+
+## Team runs
+
+A team run starts one ordinary run of a workflow per team on one issue and stamps each job with
+tags. Nimbus groups the Job Finished events by those tags and grades them itself. Updraft only
+executes the jobs. Use a key with `benchmark:dispatch`.
+
+```http
+POST /api/benchmark/runs HTTP/1.1
+x-api-key: updraft_bk_123_0123456789abcdef_<secret>
+content-type: application/json
+
+{
+  "repository": "example/sandbox",
+  "issue": 17,
+  "workflow": "build",
+  "actor": "octocat",
+  "teams": ["sonnet-team", "codex-team"],
+  "tags": { "benchmarkId": "pilot", "taskId": "issue-17", "trial": 1 }
+}
+```
+
+The fields:
+
+- `teams` lists 1 to 16 pools of the published config, each with an enabled agent. Each team
+  gets its own job, which writes the code from that pool. A pool of one agent fixes the agent;
+  a pool of several takes them in turn.
+- `tags.benchmarkId` and `tags.taskId` are ids
+  (`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`). `tags.trial` is optional, an integer from 1 to 20. No
+  other tags are accepted.
+- `baseSha` is optional. Every team starts from it, or from where the repository's base branch
+  (`baseBranch`, else the default branch) is when the request arrives. The answer says which.
+- `configVersion` is optional and defaults to the active version.
+
+Each job runs the repository's review loop as published:
+- its review, with the workflow's `reviewPool`, else `review.pool`, else the team itself;
+- revisions, up to `maxRevisions`;
+- acceptance criteria and suggestions.
+
+Three things are turned off, because they would reach past the job:
+- **Auto-merge.** A team run is never merged; a head the reviewer finds ready is only marked
+  ready for review.
+- **`ciFix`.** CI results arrive as later jobs, which would run outside the team's own state.
+- **Dependency waits.**
+
+Each job gets its own state, branch and pull request, and the keys of its team and its reviewer.
+It runs on API keys, never on a subscription worker.
+
+The answer is `200 { "disposition": "dispatched", "baseSha", "runs": [...] }`, with one entry per
+team in the order asked: `{ team, status, disposition, jobId }`. Each entry is `launched` (202),
+`duplicate` (200, the job already exists), or what the launcher refused, such as `throttled`
+(429) or `missing_key` (409).
+
+A request is idempotent per benchmarkId, taskId, team and trial. If some teams were throttled,
+send the same request again: the teams that started answer `duplicate`, and the rest start.
+Another trial number makes new jobs.
+
+Refused as a whole, with nothing started:
+- `400 invalid_team_run`: a malformed body.
+- `400 invalid_team` with `team`: a team that is not a pool with an enabled agent. Every team is
+  checked before any starts.
+- `404 benchmark_workflow_not_found`, `403 actor_not_allowed`, `409 issue_needs_benchmark_label`
+  and `409 base_unavailable`, as for a benchmark job.
+
+For now a team run uses the installation's benchmark repository, a workflow triggered by
+`updraft:benchmark` and an issue that carries that label, as a benchmark job does. Judges, hidden
+tests and validations are not part of team runs.
+
+**In Job Finished**, a team run's event has:
+- `tags`: `{ benchmarkId, taskId, team, trial? }`;
+- `ran`: what the job ran with:
+  - `baseSha`, the commit it started from;
+  - `issueFingerprint`, the issue's title and body as its agent was given them
+    (`src/agents/acceptance.ts`).
+
+Two teams' runs of one task compare when their `ran` values match. Which agents and models
+wrote and reviewed the code, and their verdicts and costs, are in `steps`. A job of the per-agent
+dispatch below carries `tags` too, with `arm` in place of `team`.
 
 ## The catalog
 

@@ -1,5 +1,5 @@
 import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
-import { benchmarkIdentityOf } from '../benchmarks/config.js';
+import { benchmarkIdentityOf, benchmarkTagsOf } from '../benchmarks/config.js';
 import { hiddenTestsResultOf } from '../benchmarks/hidden-tests.js';
 import { storedValidationOf } from '../benchmarks/validation.js';
 
@@ -86,6 +86,13 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
     retriedAs: row.retriedAs?.S ?? null,
     benchmark: benchmark ?? null,
     ...(benchmark ? { benchmarkBase: { status: baseStatus, ...(pin ? { sha: pin } : {}) } } : {}),
+    // A benchmark job's tags (a team run's benchmarkId, taskId, team and trial), and what it ran
+    // with: the commit it started from and the issue as its agent was given it. Which agents and
+    // models wrote and reviewed the code is in `steps`.
+    ...(benchmark ? { tags: benchmarkTagsOf(benchmark), ran: {
+      ...(quality?.startingSha ? { baseSha: quality.startingSha } : {}),
+      ...(quality?.issueFingerprint ? { issueFingerprint: quality.issueFingerprint } : {}),
+    } } : {}),
     // Counts only; a job with none of them (an older one) has no `quality` key at all.
     ...(quality ? { quality } : {}),
   };
