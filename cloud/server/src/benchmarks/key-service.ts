@@ -7,7 +7,7 @@ export interface BenchmarkKeysView {
   keys: PublicBenchmarkKey[];
   /** Benchmarks are on: the installation has a benchmark repository, and its keys are accepted. */
   enabled: boolean;
-  /** The benchmark repository, reserved for benchmark jobs; absent while benchmarks are off. */
+  /** The benchmark repository, where team runs start; absent while benchmarks are off. */
   benchmark?: TenantBenchmark;
   max: number;
   scopes: readonly BenchmarkScope[];
@@ -43,8 +43,8 @@ export function createBenchmarkKeyService({ keys, github, store, now = Date.now 
     },
     /**
      * Turns benchmarks on with one of the installation's repositories (`{ repositoryId }`), or off
-     * (`{ repositoryId: null }`). That repository is then reserved for benchmark jobs: its ordinary
-     * trigger labels start nothing. Keys are kept when benchmarks go off, and refused until they are on again.
+     * (`{ repositoryId: null }`). Team runs then start in that repository, and its keys reach only
+     * it. Keys are kept when benchmarks go off, and refused until they are on again.
      */
     async setRepository(caller: Caller, installationId: number, raw: unknown): Promise<BenchmarkKeysView> {
       const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};

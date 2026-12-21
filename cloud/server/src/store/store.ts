@@ -117,8 +117,8 @@ export interface Tenant {
   publishJobFinishedEvents?: boolean;
   /**
    * The installation's benchmark repository (docs/benchmark-dispatch.md), set by a member in the
-   * console. Absent: benchmarks are off for it. That one repository is reserved for benchmark jobs:
-   * its ordinary trigger labels start nothing; every other repository works as usual.
+   * console. Absent: benchmarks are off for it. Team runs start only there, and its benchmark API
+   * keys reach only it; its ordinary trigger labels and routines work as in any repository.
    */
   benchmark?: TenantBenchmark;
 }
@@ -188,8 +188,6 @@ export interface JobSummary {
   stop?: JobStop;
   benchmarkBaseSha?: string;
   benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
-  /** A benchmark case validation (#236): published as Benchmark Case Validated, never Job Finished. */
-  benchmarkValidation?: true;
   executionMode?: 'subscription' | 'standard';
   jobId: string;
   repository: string;
@@ -241,10 +239,6 @@ export interface JobFinishDetail {
   telemetry?: JobTelemetryReport;
   /** The agent adapters that ran (claude, codex, kiro): whose keys the job used. Absent: not known. */
   adapters?: string[];
-  /** A benchmark job's hidden tests (#224): status and counts only. */
-  hiddenTests?: import('../benchmarks/hidden-tests.js').HiddenTestsResult;
-  /** A benchmark case validation's result (#236). */
-  validation?: import('../benchmarks/validation.js').BenchmarkValidationResult;
 }
 
 /**
@@ -456,15 +450,6 @@ export interface Job {
   workflowIssue?: number;
   benchmarkBaseSha?: string;
   benchmark?: import('../benchmarks/config.js').BenchmarkIdentity;
-  benchmarkValidationId?: string;
-  benchmarkAgent?: string;
-  benchmarkWorkflow?: string;
-  /** The benchmark case's hidden tests (#224): run by the runner after the job's last agent step. */
-  benchmarkHiddenTests?: import('../benchmarks/hidden-tests.js').HiddenTestsSpec;
-  /** The agent profile that judges the benchmark arm (#228): its one reviewer. */
-  benchmarkJudge?: string;
-  /** A benchmark case validation (#236): no agent runs; the hidden tests run at these two commits. */
-  benchmarkValidation?: import('../benchmarks/validation.js').ValidationTarget;
   /**
    * Started from the console (#start-from-console): the App applied the trigger label, at the
    * request of `actor` (an allowed actor, recorded as the job's `sender`). `via` is the App's bot
@@ -814,8 +799,6 @@ export interface Store {
    * week after the job may last, and in the same write its summary in the tenant's partition.
    */
   putJob(job: Job): Promise<void>;
-  /** First dispatch owns this run/case, including concurrent arms. */
-  pinBenchmarkCase(installation: number, run: string, caseId: string, pin: string): Promise<boolean>;
   /**
    * A team run's inputs for one task and trial of a benchmark (team-runs.ts): the first request
    * stores `pin` and every later one gets it back, so teams started later (a retry after a
@@ -1042,7 +1025,6 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
   const agentModels = new Map<string, AgentModels>();
   const refusals: { id: number; r: DispatchRefusal }[] = [];
   const deliveries2: { id: number; d: DeliveryRecord }[] = [];
-  const casePins = new Map<string, string>();
   const teamRunPins = new Map<string, string>();
   const jobs = new Map<string, Job>();
   const pauses = new Map<string, WorkflowPause>();
@@ -1532,11 +1514,6 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     async getTeamRunPin(installation, benchmarkId, task) {
       return teamRunPins.get(JSON.stringify([installation, benchmarkId, task])) ?? null;
     },
-    async pinBenchmarkCase(installation, run, caseId, pin) {
-      const key = JSON.stringify([installation, run, caseId]);
-      if (!casePins.has(key)) casePins.set(key, pin);
-      return casePins.get(key) === pin;
-    },
     async putJob(job) {
       jobs.set(job.jobId, { ...job });
       summaries.set(job.jobId, {
@@ -1544,7 +1521,6 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
         jobId: job.jobId,
         ...(job.benchmark ? { benchmark: job.benchmark } : {}),
         ...(job.benchmarkBaseSha ? { benchmarkBaseSha: job.benchmarkBaseSha } : {}),
-        ...(job.benchmarkValidation ? { benchmarkValidation: true as const } : {}),
         repository: job.repository,
         ...(job.issue !== undefined ? { issue: job.issue } : {}),
         ...(job.pullRequest !== undefined ? { pullRequest: job.pullRequest } : {}),

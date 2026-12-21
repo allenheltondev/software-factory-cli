@@ -711,9 +711,9 @@ export class LiveExecutor implements Executor {
     // it: for the reviewer to assess, and for the coding agent to implement and report on.
     const policy = acceptancePolicy(found.repo);
     const acceptance: AcceptanceSnapshot | null = policy ? extractCriteria(issue, policy) : null;
-    if (acceptance && typeof found.repo.review === 'object' && found.repo.review?.pool === 'benchmark-judge') {
-      acceptance.benchmark = true;
-    }
+    // A benchmark job (a team run, pinned to a base commit) has its review score the code on the
+    // rubric, and holds every criterion to its letter (src/agents/acceptance.ts).
+    if (acceptance && (this.opts.env ?? process.env).UPDRAFT_BENCHMARK_BASE_SHA !== undefined) acceptance.benchmark = true;
     // A reviewer's prompt names the base commit, which is only known once the clone was fetched (step 3).
     const reviewPrompt = (r: ReviewRunState, target: { baseBranch: string | null; baseSha: string | null }, baseCheck: BaseCheckPrompt | null = null) =>
       renderReviewPrompt(actionPrompt, issue, r.request, { headSha: r.request.headSha, baseBranch: target.baseBranch, baseSha: target.baseSha }, acceptance, baseCheck);

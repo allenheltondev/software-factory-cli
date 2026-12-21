@@ -164,7 +164,6 @@ export interface JobQuality {
   startingSha?: string;
   /** A benchmark job's issue as its agent was given it: the title and body's fingerprint (src/agents/acceptance.ts). */
   issueFingerprint?: string;
-  caseFingerprint?: string;
   rubric?: { implementation: number; tests: number; security: number; conventions: number };
   /** The final review's mandatory criteria by status, and its optional ones (not-applicable in none). */
   acceptance?: { total: number; met: number; unmet: number; unverified: number; needsClarification: number; optionalTotal: number; optionalMet: number };
@@ -194,7 +193,6 @@ function countsOf<K extends string>(raw: unknown, keys: readonly K[]): Record<K,
 const QUALITY_PARTS = {
   startingSha: (raw: unknown) => typeof raw === 'string' && /^[a-f0-9]{40}$/.test(raw) ? raw : undefined,
   issueFingerprint: (raw: unknown) => typeof raw === 'string' && /^[a-f0-9]{16}$/.test(raw) ? raw : undefined,
-  caseFingerprint: (raw: unknown) => typeof raw === 'string' && /^[a-f0-9]{64}$/.test(raw) ? raw : undefined,
   rubric: (raw: unknown) => {
     const scores = countsOf(raw, ['implementation', 'tests', 'security', 'conventions']);
     return scores && Object.values(scores).every((score) => score <= 4) ? scores : undefined;
@@ -205,20 +203,15 @@ const QUALITY_PARTS = {
   checks: (raw: unknown) => countsOf(raw, ['errors', 'warnings']),
 } satisfies { [K in keyof JobQuality]-?: (raw: unknown) => JobQuality[K] | undefined };
 
-/**
- * The job's `quality`: the parts under `detail.quality` that check out, and `extra` parts recorded
- * elsewhere on the job and already checked by their own reader (a benchmark's hiddenTests, #224),
- * each only when it is defined. Undefined when there is no part at all.
- */
-export function qualityOf<E extends Record<string, object | undefined>>(raw: unknown, extra?: E): (JobQuality & Partial<E>) | undefined {
+/** The job's `quality`: the parts under `detail.quality` that check out. Undefined when there is none. */
+export function qualityOf(raw: unknown): JobQuality | undefined {
   const r = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const out: Record<string, unknown> = {};
   for (const [key, part] of Object.entries(QUALITY_PARTS)) {
     const value = part(r[key]);
     if (value) out[key] = value;
   }
-  for (const [key, value] of Object.entries(extra ?? {})) if (value !== undefined) out[key] = value;
-  return Object.keys(out).length ? (out as JobQuality & Partial<E>) : undefined;
+  return Object.keys(out).length ? (out as JobQuality) : undefined;
 }
 
 /** What a job's runner sent to the tenant's telemetry: the trace, for a link, and how many spans got there. */

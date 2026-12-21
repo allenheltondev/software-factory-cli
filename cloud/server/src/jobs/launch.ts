@@ -16,7 +16,6 @@ import { safeMessage } from '../tenants/redact.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
 import { dayOf, monthOf, tenantQuotas, type ThrottleNotice } from './quotas.js';
 import { BENCHMARK_LABEL, isBenchmarkLabel, type BenchmarkIdentity } from '../benchmarks/config.js';
-import type { HiddenTestsSpec } from '../benchmarks/hidden-tests.js';
 
 export type { ThrottleNotice } from './quotas.js';
 
@@ -303,15 +302,11 @@ const loginsOfRoute = (route: string): NativeProvider[] => (route === 'standard'
 export interface LaunchRequest {
   /** Server-owned workflow provenance, used by durable recovery after job retention expires. */
   workflowIssue?: number;
-  benchmark?: { baseSha?: string; validationId?: string; identity: BenchmarkIdentity; configVersion: number; configYaml: string; agent: string; workflow: string; hiddenTests?: HiddenTestsSpec;
-    /** The key the arm's agent needs; absent for a validation (#236), which runs no agent and is handed none. */
-    agentKey?: string;
-    /** A team run's keys: every key its pinned workflow can need (its team's and its reviewer's). Wins over agentKey. */
-    agentKeys?: string[];
-    /** A case validation (#236): no agent runs; the hidden tests run at these two commits instead. */
-    validation?: import('../benchmarks/validation.js').ValidationTarget;
-    /** The fixed judge of the arm (#228): its agent profile and the key its review step needs. */
-    judge?: { agent: string; agentKey: string } };
+  benchmark?: { baseSha: string; identity: BenchmarkIdentity; configVersion: number; configYaml: string;
+    /** The published workflow's trigger label, which its dispatch rules are checked against (the delivery carries the benchmark marker). */
+    triggerLabel: string;
+    /** Every key the pinned workflow can need (its team's and its reviewer's). */
+    agentKeys: string[] };
   installationId: number;
   deliveryId: string;
   /** The X-GitHub-Event header. Absent: `issues`. */
@@ -434,7 +429,7 @@ export function createLauncher(deps: LaunchDeps) {
     const eventName = req.eventName ?? 'issues';
     const isIssue = eventName === 'issues';
     const benchmark = req.benchmark;
-    if (benchmark && !benchmark.validation && !/^[a-f0-9]{40}$/.test(benchmark.baseSha ?? '')) {
+    if (benchmark && !/^[a-f0-9]{40}$/.test(benchmark.baseSha)) {
       return { status: 400, disposition: 'invalid_base_sha' };
     }
     if (benchmark ? (!isIssue || req.payload.label?.name !== BENCHMARK_LABEL || !req.jobId)
@@ -453,11 +448,9 @@ export function createLauncher(deps: LaunchDeps) {
     // A pull request action that leads to no work (opened, labeled, ...): before any more reads.
     if (!isIssue && (typeof req.payload.action !== 'string' || !PULL_REQUEST_ACTIONS[eventName]!.includes(req.payload.action))) return skip('ignored');
     if (tenant.status !== 'active') return skip('tenant_inactive');
-    // The installation's benchmark repository is reserved: a benchmark job runs only there, and
-    // nothing else starts there (docs/benchmark-dispatch.md).
-    const onBenchmarkRepository = tenant.benchmark !== undefined && req.payload.repository?.id === tenant.benchmark.repositoryId;
-    if (benchmark ? !onBenchmarkRepository : onBenchmarkRepository) {
-      return skip('not_dispatched', benchmark ? { reason: 'not_benchmark_repository' } : { reason: 'benchmark_repository', message: 'This repository is the installation\'s benchmark repository: only benchmark jobs run here' });
+    // A team run's jobs run only in the installation's benchmark repository (docs/benchmark-dispatch.md).
+    if (benchmark && (tenant.benchmark === undefined || req.payload.repository?.id !== tenant.benchmark.repositoryId)) {
+      return skip('not_dispatched', { reason: 'not_benchmark_repository' });
     }
     const configVersion = benchmark?.configVersion ?? tenant.activeConfigVersion;
     if (configVersion === undefined) return skip('no_config');
@@ -498,14 +491,15 @@ export function createLauncher(deps: LaunchDeps) {
       const d = decideDispatch(config?.dispatch, {
         repositoryFullName: req.payload.repository?.full_name,
         repositoryId: req.payload.repository?.id,
-        label: req.payload.label?.name,
+        // A team run is checked as its workflow's own trigger would be: same repository, actor and pause rules.
+        label: benchmark ? benchmark.triggerLabel : req.payload.label?.name,
         sender,
       });
       if (!d.start) {
         log({ delivery: req.deliveryId, installationId: req.installationId, ignored: d.reason });
         return skip('not_dispatched', { reason: d.code, message: d.reason });
       }
-      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: benchmark ? (benchmark.validation ? [] : benchmark.agentKeys ?? [...new Set([benchmark.agentKey!, ...(benchmark.judge ? [benchmark.judge.agentKey] : [])])]) : d.keys, label: d.label, issue: req.payload.issue!.number as number };
+      decision = { repository: d.repository, repositoryId: d.repositoryId, keys: benchmark ? benchmark.agentKeys : d.keys, label: d.label, issue: req.payload.issue!.number as number };
     } else {
       const subject = pullRequestOfPayload(eventName, req.payload);
       const event = {
@@ -926,9 +920,7 @@ export function createLauncher(deps: LaunchDeps) {
       repositoryId: decision.repositoryId,
       configVersion,
       ...(benchmark ? { benchmark: benchmark.identity,
-        ...(benchmark.baseSha ? { benchmarkBaseSha: benchmark.baseSha } : {}),
-        ...(benchmark.validationId ? { benchmarkValidationId: benchmark.validationId } : {}),
-        benchmarkAgent: benchmark.agent, benchmarkWorkflow: benchmark.workflow, ...(benchmark.hiddenTests ? { benchmarkHiddenTests: benchmark.hiddenTests } : {}), ...(benchmark.judge ? { benchmarkJudge: benchmark.judge.agent } : {}), ...(benchmark.validation ? { benchmarkValidation: benchmark.validation } : {}) } : {}),
+        benchmarkBaseSha: benchmark.baseSha } : {}),
       deliveryId: req.deliveryId,
       eventName,
       ...(native ? { native: { workerId: native.route.workerId, ...(native.route.generation ? { generation: native.route.generation } : {}), ...(workerMode?.routingVersion !== undefined ? { routingVersion: workerMode.routingVersion } : {}),

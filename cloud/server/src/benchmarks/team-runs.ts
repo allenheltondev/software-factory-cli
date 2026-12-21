@@ -72,7 +72,7 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
     const name = Object.keys(config.repositories).find((entry) => entry.toLowerCase() === request.repository.toLowerCase());
     const repo = name ? config.repositories[name] : undefined;
     const picked = repo?.workflows.find((entry) => workflowId(entry) === request.workflow);
-    if (!name || !repo || repo.id !== deps.repositoryId || picked?.trigger.label !== BENCHMARK_LABEL) return deny(404, 'benchmark_workflow_not_found');
+    if (!name || !repo || repo.id !== deps.repositoryId || !picked) return deny(404, 'benchmark_workflow_not_found');
     if (!isAllowedActor(allowedActorsFor(config, picked), request.actor)) return deny(403, 'actor_not_allowed');
     const planned: { team: string; ids: ReturnType<typeof teamRunJobIds>; configYaml: string; keys: string[] }[] = [];
     for (const team of request.teams) {
@@ -88,7 +88,7 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
       const keys = workflowKeys(pinned, pinnedRepo as unknown as Record<string, unknown>, pinnedRepo.workflows[0] as unknown as Record<string, unknown>);
       planned.push({ team, ids, configYaml: stringify(pinned), keys });
     }
-    return { name, repo, version, planned };
+    return { name, repo, version, planned, triggerLabel: picked.trigger.label };
   }
   return async (raw: unknown): Promise<TeamRunsResult> => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return deny(400, 'invalid_team_run');
@@ -144,7 +144,7 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
         if ('status' in loaded) return loaded;
       }
     }
-    const { name, repo, version: pinnedVersion, planned } = loaded;
+    const { name, repo, version: pinnedVersion, planned, triggerLabel } = loaded;
     const base = pin.baseSha;
 
     const runs: TeamRunResult[] = [];
@@ -159,7 +159,7 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
       const identity = { runId: benchmarkId, caseId: taskId, arm: plan.team, team: plan.team, ...(trial !== undefined ? { trial: trial as number } : {}) };
       const result = await deps.launch({
         ...plan.ids, installationId: deps.installationId, body: JSON.stringify(payload), payload,
-        benchmark: { baseSha: base, identity, configVersion: pinnedVersion, configYaml: plan.configYaml, agent: plan.team, workflow, agentKeys: plan.keys },
+        benchmark: { baseSha: base, identity, configVersion: pinnedVersion, configYaml: plan.configYaml, triggerLabel, agentKeys: plan.keys },
       });
       if (result.disposition === 'duplicate') {
         // The launcher found the delivery claimed: by a concurrent request that may still be

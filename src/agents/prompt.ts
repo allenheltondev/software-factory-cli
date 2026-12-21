@@ -28,7 +28,6 @@ function neutralize(text: string): string {
 /**
  * An issue body exactly as the agent reads it inside its fence: trimmed, line endings
  * normalised, block tags neutralised. '' for an empty body, which the prompt shows as "(empty)".
- * The benchmark catalog's `bodySha256` is a digest of this (#243).
  */
 export function issueBodyText(body: string): string {
   return neutralize(body.trim());

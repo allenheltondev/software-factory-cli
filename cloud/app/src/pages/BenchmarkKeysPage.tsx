@@ -9,8 +9,7 @@ type Load = { state: 'loading' } | { state: 'ok'; view: BenchmarkKeysView } | { 
 
 const SCOPE_HELP: Record<BenchmarkScope, string> = {
   'benchmark:read': 'GET /api/benchmark/catalog',
-  'benchmark:dispatch': 'POST /api/benchmark/jobs',
-  'benchmark:validate': 'POST /api/benchmark/validations and GET /api/benchmark/validations/{id}',
+  'benchmark:dispatch': 'POST /api/benchmark/runs',
 };
 
 /**
@@ -117,16 +116,16 @@ export function BenchmarkKeysPage({ api = defaultApi }: { api?: Api }) {
                 <div className="flex flex-col gap-3 text-sm">
                   <p>
                     Benchmarks are on, in <strong>{load.view.benchmark.repository}</strong> (turned on {relativeTime(load.view.benchmark.enabledAt)} by {load.view.benchmark.enabledBy}).
-                    That repository is reserved for benchmark jobs: its ordinary trigger labels start nothing. The
-                    installation's other repositories work as usual.
+                    Team runs start there, on issues labeled updraft:benchmark. Its ordinary trigger labels work as
+                    usual, so turn auto-merge off for it if you do not want those runs merged.
                   </p>
                   <div><Button variant="secondary" disabled={busy} onClick={() => void setRepository(null)}>Turn benchmarks off</Button></div>
                 </div>
               ) : (
                 <form className="flex flex-col gap-3 text-sm" onSubmit={(e) => { e.preventDefault(); if (choice) void setRepository(Number(choice)); }}>
                   <p data-testid="benchmark-keys-off">
-                    Benchmarks are off for this installation. Choose a sandbox repository to run them in. It is reserved for
-                    benchmark jobs, so pick one you do not ship from. Hidden tests need it to be private.
+                    Benchmarks are off for this installation. Choose a sandbox repository for team runs, one you do not
+                    ship from. A benchmark API key can start and read work only there.
                   </p>
                   <label className="flex flex-col gap-1">
                     <span>Repository</span>

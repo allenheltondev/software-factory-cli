@@ -144,7 +144,7 @@ describe.runIf(onLinuxLikeHost)('runJob', () => {
       const benchmarkConfigKey = `events/${arm}/benchmark-config.yaml`;
       const pinned = `agents:\n  ${arm}: { model: ${arm}-1 }\n`;
       const { deps } = fakeDeps('success', { objects: { [benchmarkConfigKey]: pinned } });
-      const result = await runJob(request({ benchmark, benchmarkConfigKey, benchmarkBaseSha: 'a'.repeat(40), benchmarkWorkflow: 'build' }), deps);
+      const result = await runJob(request({ benchmark, benchmarkConfigKey, benchmarkBaseSha: 'a'.repeat(40) }), deps);
       expect(result).toMatchObject({ outcome: 'succeeded', benchmark });
       const record = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
       expect(record.env.UPDRAFT_BENCHMARK_BASE_SHA).toBe('a'.repeat(40));
@@ -1156,5 +1156,10 @@ describe('finishDetail (#71)', () => {
     expect(qualityOf({ benchmark, summary })).toEqual({ startingSha: 'a'.repeat(40), issueFingerprint: '0123456789abcdef' });
     // Only a benchmark job reports either.
     expect(qualityOf({ summary })).toBeUndefined();
+    // A benchmark job's review rubric, which only a benchmark job's review scores.
+    const rubric = { implementation: 4, tests: 2, security: 3, conventions: 1 };
+    const reviewed = { ...summary, loop: { finalReview: { rubric } } };
+    expect(qualityOf({ benchmark, summary: reviewed })).toMatchObject({ rubric });
+    expect(qualityOf({ summary: reviewed })).toBeUndefined();
   });
 });

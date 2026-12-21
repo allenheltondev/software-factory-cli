@@ -34,14 +34,14 @@ So far it covers these phases:
     - **Versions published before this:** their dispatch rules have no keys, so the launcher reads them from the version's `config.yaml` (once per version per process; `tenants/key-needs.ts`). A version whose bundle cannot tell is refused, never run unchecked; the console shows every key as required for it.
   - **Handed to a job:** only the keys its workflow can need, never every key the tenant has stored. The launcher records them on the job (`agentKeys`): every enabled agent of every pool the workflow can route to (its pool, the pool's rules and default, the tier pools, the high-risk pool) and, with review on, the reviewer's pool, so a Codex reviewer of a Claude workflow brings `CODEX_API_KEY` along. A revision, CI fix or close of a pull request inherits the keys of the job that opened it. A close is never refused for a key that is not set (it runs no agent of its own), but it is handed them, since `run-event` polls the pull request again and may run a review or revision in the same job. The broker's `start` and `credentials` hand out exactly those (`agentKeySecrets`), and the session policy reaches exactly those secrets, each by its own ARN (`…/agent-keys/<NAME>/<credentialId>-??????`, the value the key's row names when the broker answers, with the six characters Secrets Manager appends; `…/agent-keys/<NAME>-??????` for a key saved before values had their own secrets). A key with no row is neither handed nor granted, even if a secret is left at its name (a removal whose secret delete failed), so the runner treats it as not set, plus the telemetry key when the job sends telemetry. A workflow that needs no key is recorded with none and handed none.
     - **No keys on record:** an ordinary job recorded without `agentKeys` (launched by a release before this, or a pull request job, close included, whose workflow is not known here: no kept job opened it, the opening job has no keys on record, the configuration was republished since, or the label is shared by workflows with different keys) keeps the earlier handoff: every supported agent's key and the tenant's whole `agent-keys/` prefix. It is not failed; the runner checks its own key.
-    - **Native jobs** (Claude on the subscription) get their recorded keys minus `ANTHROPIC_API_KEY`, and a native job with no keys on record gets none (no prefix grant), as before. **Benchmark jobs** get their arm's key only, and with a `judge` ([#228](https://github.com/allenheltondev/software-factory-cli/issues/228)) the judge's key as well, as any job with a reviewer gets its reviewer's: the sandbox of each agent is passed that agent's own key and no other, so the arm's step never sees the judge's key and the judge's step never sees the arm's. Dispatch refuses a judge when the published config would not keep them apart (an agent without the sandbox, or one whose sandbox names the other's key).
+    - **Native jobs** (Claude on the subscription) get their recorded keys minus `ANTHROPIC_API_KEY`, and a native job with no keys on record gets none (no prefix grant), as before. **Benchmark jobs** (team runs) get the keys of their team and their reviewer only, and the sandbox of each agent is passed that agent's own key and no other.
   - **Last used:** the job pins the keys its trigger needs; when it finishes, each is marked OK (`succeeded`) or failed (any other outcome that was not a termination). A job that started before the key was rotated says nothing about the new value, so it is not recorded.
   - **Redaction:**
     - **In the microVM** (`deploy/aws-microvm/image/runner/redact.mjs`): with the keys the runner loaded, before anything leaves it. That covers the job's stdout and stderr on their way to the log stream (line by line, so a key split across writes is still found; a very long line is written in pieces cut only where no key or key-shaped token crosses), `updraft.log` and the run log before they are uploaded, the result document (`summary`, `error`, `stderrTail`) and the runner's own log lines. Anything shaped like a provider key, bearer token or key header goes too.
     - **In the API** (`server/src/tenants/redact.ts`): the same rules for the API's logged errors and the launcher's logged launch failures.
 
 - **AI assistants (MCP)**: `POST /api/mcp` is a Model Context Protocol server, so Claude Code, Claude Desktop or any MCP client can see what's running, read jobs, logs, workflows, config and insights, and (with `jobs:write`) start work on an issue, retry, stop and resume jobs, and (with `config:write`) change agents, teams, workflows, repositories and who may start work, previewed first and published once the person agrees, as the person whose key it holds. Keys are personal (`updraft_mcp_…`), made on the console's **AI assistant keys** page within 15 minutes of signing in, scoped per area, at most 5 a person, 90 days by default; only a hash is stored, and the person is checked against the user pool on every request. There is no OAuth sign-in, so a client must be able to send the key as a header. Tools call the console's own routes in-process. When an assistant starts an issue, the App's comment says it was through an AI assistant. See [docs/mcp-server.md](../docs/mcp-server.md).
-- **Benchmark API keys** ([#241](https://github.com/allenheltondev/software-factory-cli/issues/241)): the benchmark routes (`/api/benchmark/catalog`, `/jobs`, `/validations`, `/validations/{id}`) take an `x-api-key` instead of `AWS_IAM`, so a harness calls `https://updraft.<domain>/api/benchmark/...` through CloudFront from any account. Benchmarks are a per-installation setting: a member turns them on in the console's **Benchmarks** page by choosing a benchmark repository, which is then reserved for benchmark jobs (the installation's other repositories work as usual). Members then create keys on the same page with a name and scopes (`benchmark:read` for the catalog, `benchmark:dispatch` for jobs, `benchmark:validate` for validations); the key is shown once and only a SHA-256 of its secret is stored (`TENANT#<id>` / `BENCHKEY#<keyId>`, write-once, with the uninstall check and a per-installation count (`BENCHKEYS`) in the same transaction, so the cap of 10 holds under concurrent creates; a revoke gives its place back in the same transaction). Creating and revoking need only the membership check, no GitHub call, so a compromised key can be revoked while GitHub is down. The list shows name, scopes, prefix, creator, created and last used; revoking deletes the row, so the key is refused at once. The webhook function checks the key in the handler (`server/src/benchmarks/api-keys.ts`, constant-time hash compare): `401 unauthorized` for a missing, unknown or revoked key, `403 installation_not_enabled` (a key of an installation with benchmarks off) or `403 scope_missing` (with the `scope` needed). A key is never logged, and redaction removes anything shaped like one. API: member-only `GET`/`POST /api/v1/installations/:id/benchmark-keys`, `DELETE .../benchmark-keys/:keyId` and `PUT .../benchmark-repository`. The IAM routes are gone (one authorizer per route): see the cutover in [docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md#benchmark-api-keys).
+- **Benchmark API keys** ([#241](https://github.com/allenheltondev/software-factory-cli/issues/241)): the benchmark routes (`/api/benchmark/catalog`, `/runs`) take an `x-api-key` instead of `AWS_IAM`, so a harness calls `https://updraft.<domain>/api/benchmark/...` through CloudFront from any account. Benchmarks are a per-installation setting: a member turns them on in the console's **Benchmarks** page by choosing a benchmark repository, the one repository team runs start in and keys can reach. Members then create keys on the same page with a name and scopes (`benchmark:read` for the catalog, `benchmark:dispatch` for team runs); the key is shown once and only a SHA-256 of its secret is stored (`TENANT#<id>` / `BENCHKEY#<keyId>`, write-once, with the uninstall check and a per-installation count (`BENCHKEYS`) in the same transaction, so the cap of 10 holds under concurrent creates; a revoke gives its place back in the same transaction). Creating and revoking need only the membership check, no GitHub call, so a compromised key can be revoked while GitHub is down. The list shows name, scopes, prefix, creator, created and last used; revoking deletes the row, so the key is refused at once. The webhook function checks the key in the handler (`server/src/benchmarks/api-keys.ts`, constant-time hash compare): `401 unauthorized` for a missing, unknown or revoked key, `403 installation_not_enabled` (a key of an installation with benchmarks off) or `403 scope_missing` (with the `scope` needed). A key is never logged, and redaction removes anything shaped like one. API: member-only `GET`/`POST /api/v1/installations/:id/benchmark-keys`, `DELETE .../benchmark-keys/:keyId` and `PUT .../benchmark-repository`. The IAM routes are gone (one authorizer per route): see the cutover in [docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md#benchmark-api-keys).
 
 - **Status and diagnostics** ([#71](https://github.com/allenheltondev/software-factory-cli/issues/71)): each installation's page says whether it is working, and if not, why.
   - **Overview** (`GET /api/v1/installations/:id/overview`): the installation's status as GitHub has it now (active, suspended, missing permissions, disabled, uninstalled), the repositories it reaches and which are configured (and any configured one it no longer reaches), the active config version, the agent keys, and 30 days of activity in counts (or the latest 500 of each, which it says). What needs attention is listed with where to fix it. It also names the labels that start a job (`config.triggers`) and whether traces are set up (`telemetry`), for the console's **Get set up** checklist: the App and its permissions, its repositories, a published configuration, the keys of the agents it runs, traces (optional), and a first job, each with where to do it, the next one open. The checklist is shown until every step jobs need is done.
@@ -279,11 +279,8 @@ finding or a test name. Each part is present only when the job produced it, neve
 | `tests` | `passed`, `failed`, `skipped`, `total` | The last verification any run of the job did (the worker's verify commands of the last run that had one), added up over its commands; absent when none of them printed a test summary the runner reads ([agent-telemetry.md](../docs/agent-telemetry.md)). Go's per-package counts are left out |
 | `checks` | `errors`, `warnings` | The same verification's tsc, eslint, mypy and ruff output, added up |
 
-`quality.hiddenTests` is reserved for benchmark hidden tests.
-A benchmark job has no reviewer unless its dispatch names a `judge`
-([docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md#a-fixed-judge)): then `acceptance` and
-`findings` are the judge's one review of the arm's head, and `steps` ends with that review
-(`kind: review`, the judge's `agent`, `adapter`, `model` and `effort`).
+A benchmark job (a team run, [docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md#team-runs))
+runs the repository's review loop, and its final review also scores `rubric`.
 Consumers should deduplicate delivery attempts using `stack`, `tenantId` and `jobId`. A batch
 retry can deliver an event twice, and several Updraft stacks in one account share the default
 bus, told apart by `stack`. A later metadata update to an already finished job does not create
@@ -294,55 +291,6 @@ than the stream's 24 hours are not sent.
 Insights uses recorded response models while the source job summaries are retained for
 30 days. After a summary expires, historical groups use the configured model from the
 durable run history. Longer views can therefore include both attribution sources.
-
-#### Benchmark hidden tests
-
-A benchmark case can carry a test suite the coding agent never sees ([#224](https://github.com/allenheltondev/software-factory-cli/issues/224)).
-Its result is the event's `quality.hiddenTests`: `{ "status": "passed" | "failed" | "error" | "not-run", "passed", "failed", "total", "durationMs" }`,
-counts only (no test names or output), each count present only when the test output had a summary the runner can read
-(vitest, jest, pytest, go, cargo, mocha, rspec, node:test). The rest of `quality` is [#223](https://github.com/allenheltondev/software-factory-cli/issues/223)'s.
-
-**What keeps them hidden is the sandbox boundary, not GitHub permissions.** The hidden ref lives in the benchmark
-repository itself. Agent steps can't read it because they run in the sandbox with no GitHub credential: the job's
-installation token stays in the state directory, which the per-job isolation self-test proves the sandbox cannot read,
-and nothing of the ref is fetched until every agent step has exited. So hidden tests need two things:
-
-- **A private benchmark repository.** An agent's sandbox can reach github.com without credentials, and could fetch
-  any ref of a public repository. Dispatch enforces this: a dispatch with `hiddenTests` asks GitHub for the
-  repository's visibility (`GET /repos/{owner}/{repo}`, with the installation's token) and launches only when it is
-  `private`. Public, internal, unknown visibility or a failed lookup answers `409 hidden_tests_need_private_repo` and
-  launches nothing. A resubmitted arm that already launched still answers `duplicate`; a dispatch without
-  `hiddenTests` makes no visibility lookup.
-- **Enforced agent isolation.** On a job whose agents did not run in the proven sandbox (`AgentIsolation=disabled`
-  on the microVM stack), the runner fetches nothing and reports `error`. Cloud always launches jobs with isolation
-  enforced; a job whose isolation check fails never starts.
-
-Anyone or anything with read access to the repository (collaborators, other apps, CI) can see the ref: it is hidden
-from the agents, not from people.
-
-To set one up:
-
-1. Keep the benchmark repository **private** (see above; dispatch refuses hidden tests otherwise).
-2. Commit the hidden files on a commit of their own and push it to a ref outside branches, tags and pull requests,
-   for example `git push origin <sha>:refs/updraft/hidden/<caseId>`. A clone, the base-branch fetch and GitHub's branch
-   list never bring such a ref in front of an agent. Dispatch refuses `refs/heads/`, `refs/tags/` and `refs/pull/`.
-3. Add `hiddenTests` to the dispatch body (see [docs/benchmark-dispatch.md](../docs/benchmark-dispatch.md)):
-   `{ "ref": "refs/updraft/hidden/<caseId>", "sha": "<40-hex commit>", "paths": ["tests/hidden/"], "command": "npm test -- tests/hidden" }`.
-   `sha` pins the grader revision for the run: send the same one for every arm of a case (resolve the ref once, for
-   example with `git ls-remote`). The runner refuses to grade when the ref no longer points at it (`error`).
-   `paths` are relative, with no `.`, `..` or `.git` segment and no wildcards. The spec is part of the arm's identity:
-   resubmitting an arm with a different one is a `409`.
-
-How it runs: the runner (`deploy/aws-microvm/image/runner/hidden-tests.mjs`) starts only after `updraft run-event`,
-and so every agent step of the job, has exited. As the job user, it makes an empty scratch repository in the job's state
-directory, fetches the job's final pull request head (`refs/pull/<n>/head`) and the hidden ref from the job's own repository
-with the installation token in git's environment only, checks that the ref is at `sha`, checks out the head, then
-exactly `paths` from that commit over it. Every git step runs within the same 10-minute budget as the command. The command runs in the sandbox runtime with the arguments the agents' containers get: only the scratch
-checkout bound, `HOME` and nothing else in its environment, with a 10-minute limit (run-event's deadline leaves that
-much). Its output goes only to the runner's log, redacted; the scratch checkout is deleted. Nothing is pushed.
-`error` is a harness failure (a missing ref, a ref no longer at `sha`, isolation not enforced, no sandbox, a command not found, the time limit, a non-zero exit with
-every counted test passing, a changed PR head, or a zero exit without a complete passing summary); `failed` is a failing test or a non-zero exit without a summary (code that does not build);
-`not-run` is a job that reached no pull request head.
 
 #### Replaying Job Finished events (backfill)
 

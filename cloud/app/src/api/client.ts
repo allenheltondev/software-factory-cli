@@ -178,7 +178,7 @@ export interface RoutineRule {
 export interface RoutinesView { rules: RoutineRule[]; }
 
 /** A benchmark API key (#241), as listed: never the key itself, which is shown once, when it is created. */
-export type BenchmarkScope = 'benchmark:read' | 'benchmark:dispatch' | 'benchmark:validate';
+export type BenchmarkScope = 'benchmark:read' | 'benchmark:dispatch';
 export interface BenchmarkKey {
   keyId: string;
   name: string;
@@ -193,7 +193,7 @@ export interface BenchmarkKeysView {
   keys: BenchmarkKey[];
   /** Benchmarks are on: the installation has a benchmark repository, and its keys are accepted. */
   enabled: boolean;
-  /** The repository reserved for benchmark jobs; absent while benchmarks are off. */
+  /** The repository team runs start in; absent while benchmarks are off. */
   benchmark?: { repositoryId: number; repository: string; enabledAt: string; enabledBy: string };
   max: number;
   scopes: BenchmarkScope[];
