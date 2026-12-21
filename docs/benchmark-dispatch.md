@@ -119,7 +119,15 @@ team in the order asked: `{ team, status, disposition, jobId }`. Each entry is `
 
 A request is idempotent per benchmarkId, taskId, team and trial. If some teams were throttled,
 send the same request again: the teams that started answer `duplicate`, and the rest start.
-Another trial number makes new jobs.
+A team whose launch another request is making at that moment answers
+`409 benchmark_dispatch_in_progress`; send it again shortly.
+
+The first request for a benchmarkId, taskId and trial pins what every team of it runs on: the
+repository, issue, workflow, base commit and config version. Every later request for it uses the
+pin, including a retry after a throttle and a team added later, even if the branch has moved or
+a new version was published since. A later request whose issue, workflow, `baseSha` or
+`configVersion` differs from the pin is refused with `409 team_run_conflict`, and starts nothing.
+Another trial number is pinned afresh. Pins are kept 30 days.
 
 Refused as a whole, with nothing started:
 - `400 invalid_team_run`: a malformed body.

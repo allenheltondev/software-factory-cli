@@ -680,6 +680,25 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       throw new Error(`markUninstalled: tenant ${id} kept changing; retry the delivery`);
     },
 
+    async pinTeamRun(installation, benchmarkId, task, pin) {
+      const key = { pk: `BENCHMARK#${installation}#${benchmarkId}`, sk: `TEAMRUN#${task}` };
+      const stored = await tryUpdate({
+        TableName: T,
+        Key: key,
+        ConditionExpression: 'attribute_not_exists(pk)',
+        UpdateExpression: 'SET teamRunPin = :pin, #ttl = :ttl',
+        ExpressionAttributeNames: { '#ttl': 'ttl' },
+        ExpressionAttributeValues: { ':pin': pin, ':ttl': usageTtl(30) },
+      });
+      if (stored) return pin;
+      const out = await client.send(new GetCommand({ TableName: T, Key: key, ConsistentRead: true }));
+      if (typeof out.Item?.teamRunPin !== 'string') throw new Error('Team run pin was not readable after a conflicting write');
+      return out.Item.teamRunPin;
+    },
+    async getTeamRunPin(installation, benchmarkId, task) {
+      const out = await client.send(new GetCommand({ TableName: T, Key: { pk: `BENCHMARK#${installation}#${benchmarkId}`, sk: `TEAMRUN#${task}` }, ConsistentRead: true }));
+      return typeof out.Item?.teamRunPin === 'string' ? out.Item.teamRunPin : null;
+    },
     async pinBenchmarkCase(installation, run, caseId, pin) {
       return tryUpdate({
         TableName: T,
