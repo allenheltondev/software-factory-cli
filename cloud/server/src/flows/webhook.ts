@@ -59,7 +59,6 @@ export function createWebhookHandler({
   loadSettings,
   launch,
   routines,
-  benchmarkInstallationId,
   queueEvents,
   mentions,
   now = () => Date.now(),
@@ -76,7 +75,6 @@ export function createWebhookHandler({
   launch?: Launcher;
   /** A matched routine runs on Anthropic, without an Updraft microVM. */
   routines?: RoutineDispatcher;
-  benchmarkInstallationId?: number;
   now?: () => number;
   log?: (message: string) => void;
 }) {
@@ -147,8 +145,9 @@ export function createWebhookHandler({
       }
     }
     const launches = (event === 'issues' && action === 'labeled') || (Object.hasOwn(PULL_REQUEST_ACTIONS, event) && PULL_REQUEST_ACTIONS[event]!.includes(action));
-    if (launches && ((validInstallation && installationId === benchmarkInstallationId) ||
-      (event === 'issues' && isBenchmarkLabel(payload.label?.name)))) return done('not_dispatched');
+    // The benchmark label is reserved: only a benchmark dispatch starts that work. (The benchmark
+    // repository's ordinary labels are refused by the launcher, which reads the tenant.)
+    if (launches && event === 'issues' && isBenchmarkLabel(payload.label?.name)) return done('not_dispatched');
     if (event === 'issues' && action === 'labeled' && validInstallation && routines) {
       const routed = await routines({ installationId, deliveryId: delivery, eventName: event, payload });
       if (routed) {

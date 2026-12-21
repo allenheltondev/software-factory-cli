@@ -49,8 +49,9 @@ import type { McpKeyService } from './mcp/key-service.js';
  *   PUT    /api/v1/installations/:id/agent-keys/:name    { value }: checked with the provider, then saved as a new value that replaces the old (409 when the key changed meanwhile)
  *   DELETE /api/v1/installations/:id/agent-keys/:name    removes it (?updatedAt=<last rotated seen>: kept, 409, if rotated since)
  *
- * A tenant's benchmark API keys (benchmarks/key-service.ts, #241), members only. Only a hash is stored:
- *   GET    /api/v1/installations/:id/benchmark-keys          name, scopes, prefix, created, last used; never a key
+ * A tenant's benchmarks (benchmarks/key-service.ts, #241), members only. Only a key's hash is stored:
+ *   GET    /api/v1/installations/:id/benchmark-keys          the benchmark repository; each key's name, scopes, prefix, created, last used; never a key
+ *   PUT    /api/v1/installations/:id/benchmark-repository    { repositoryId | null }: turns benchmarks on with it, or off
  *   POST   /api/v1/installations/:id/benchmark-keys          { name, scopes }: the new key's `plaintext`, this once
  *   DELETE /api/v1/installations/:id/benchmark-keys/:keyId   revokes it at once
  *
@@ -432,6 +433,11 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
       // The plaintext is in this answer only: nothing on the way may keep it.
       c.header('Cache-Control', 'no-store');
       return c.json(created, 201);
+    });
+    app.put('/v1/installations/:id/benchmark-repository', async (c) => {
+      const id = positive(c.req.param('id'));
+      if (!id) return c.json({ error: 'not_found' }, 404);
+      return c.json(await benchmarkKeys.setRepository(c.get('caller'), id, await c.req.json().catch(() => null)));
     });
     app.delete('/v1/installations/:id/benchmark-keys/:keyId', async (c) => {
       const id = positive(c.req.param('id'));

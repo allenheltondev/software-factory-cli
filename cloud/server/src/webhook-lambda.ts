@@ -55,11 +55,6 @@ const secrets = new SecretsManagerClient(clientOptions);
 const microvms = new LambdaMicrovmsClient(clientOptions);
 const github = createGitHubApi();
 const loadSettings = createSettingsLoader();
-const benchmarkInstallationId = Number(env.BENCHMARK_INSTALLATION_ID);
-const benchmarkRepositoryId = Number(env.BENCHMARK_REPOSITORY_ID);
-const benchmarkInstallationConfigured = Number.isSafeInteger(benchmarkInstallationId) && benchmarkInstallationId > 0;
-const benchmarkEnabled = benchmarkInstallationConfigured &&
-  Number.isSafeInteger(benchmarkRepositoryId) && benchmarkRepositoryId > 0;
 
 const killSwitch = createKillSwitch({
   read: async () => {
@@ -179,7 +174,6 @@ function launcher(): Launcher | undefined {
     store,
     stopJob: stopJob.advance,
     workflows,
-    ...(benchmarkInstallationConfigured ? { benchmarkInstallationId } : {}),
     native: nativeWorker.launch,
     resolveNative: nativeWorker.resolveNative,
     ...(nativeWorker.resolveCodex ? { resolveCodex: nativeWorker.resolveCodex } : {}),
@@ -282,34 +276,56 @@ const dispatcher = launch
       ...(consoleOrigin ? { consoleOrigin } : {}),
     })
   : undefined;
-const dispatchBenchmark = benchmarkEnabled && launch ? createBenchmarkDispatch({
-  installationId: benchmarkInstallationId,
-  repositoryId: benchmarkRepositoryId,
+/**
+ * Benchmarks (docs/benchmark-dispatch.md) are per installation: one a member has turned on in the
+ * console with a benchmark repository. A benchmark route's key names the installation, and the
+ * tenant names its repository; every service below is bound to that pair for the one request.
+ * GitHub is read with a token that reaches only that repository and can only read it.
+ */
+interface BenchmarkTarget { installationId: number; repositoryId: number }
+const readTenantConfig = async (installationId: number, version: number) => {
+  try {
+    const result = await s3.send(new GetObjectCommand({ Bucket: env.TENANT_BUCKET, Key: `${configPrefix(installationId, version)}config.yaml` }));
+    return (await result.Body?.transformToString('utf8')) ?? null;
+  } catch (error) {
+    if ((error as Error)?.name === 'NoSuchKey') return null;
+    throw error;
+  }
+};
+/** Read-only installation tokens for a benchmark repository, reused while they have a few minutes left (an hour each). */
+const benchmarkTokens = new Map<string, { token: string; expiresAt: number }>();
+async function benchmarkToken(target: BenchmarkTarget, permissions: Record<string, 'read'>): Promise<string> {
+  const id = `${target.installationId}:${target.repositoryId}:${Object.keys(permissions).sort().join(',')}`;
+  const cached = benchmarkTokens.get(id);
+  if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
+  const settings = await loadSettings();
+  if (!settings) throw new Error('GitHub App settings are not configured');
+  const fresh = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), target.installationId,
+    { repositoryIds: [target.repositoryId], permissions });
+  if (benchmarkTokens.size > 50) benchmarkTokens.clear();
+  benchmarkTokens.set(id, fresh);
+  return fresh.token;
+}
+const isPrivateBenchmarkRepository = async (target: BenchmarkTarget, repository: string, permissions: Record<string, 'read'>) => {
+  const repo = await github.repositoryVisibility!(await benchmarkToken(target, permissions), repository);
+  return repo.id === target.repositoryId && repo.visibility === 'private';
+};
+
+const dispatchBenchmark = (target: BenchmarkTarget) => launch ? createBenchmarkDispatch({
+  ...target,
   store,
   launch,
-  async readConfig(installationId, version) {
-    try {
-      const result = await s3.send(new GetObjectCommand({ Bucket: env.TENANT_BUCKET, Key: `${configPrefix(installationId, version)}config.yaml` }));
-      return (await result.Body?.transformToString('utf8')) ?? null;
-    } catch (error) {
-      if ((error as Error)?.name === 'NoSuchKey') return null;
-      throw error;
-    }
-  },
+  readConfig: readTenantConfig,
   async commitAvailable(installationId, repository, repositoryId, sha) {
-    const settings = await loadSettings();
-    if (!settings || !github.repositoryVisibility || !github.commitSha) return false;
-    const { token } = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), installationId,
-      { repositoryIds: [repositoryId], permissions: { metadata: 'read', contents: 'read' } });
+    if (!github.repositoryVisibility || !github.commitSha) return false;
+    const token = await benchmarkToken({ installationId, repositoryId }, { metadata: 'read', contents: 'read' });
     return (await github.repositoryVisibility(token, repository)).id === repositoryId &&
       (await github.commitSha(token, repository, sha)) === sha;
   },
   async issueOpenWithMarker(installationId, repository, repositoryId, issue) {
-    const settings = await loadSettings();
-    if (!settings || !github.issueState) return false;
+    if (!github.issueState) return false;
     try {
-      const { token } = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), installationId,
-        { repositoryIds: [repositoryId], permissions: { issues: 'read' } });
+      const token = await benchmarkToken({ installationId, repositoryId }, { issues: 'read' });
       const state = await github.issueState(token, repository, issue);
       return state.open && !state.pullRequest && state.labels.some((label) => label.toLowerCase() === BENCHMARK_LABEL);
     } catch (error) {
@@ -318,107 +334,56 @@ const dispatchBenchmark = benchmarkEnabled && launch ? createBenchmarkDispatch({
     }
   },
   async repositoryIsPrivate(installationId, repository, repositoryId) {
-    const settings = await loadSettings();
-    if (!settings || !github.repositoryVisibility) return false;
-    const { token } = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), installationId,
-      { repositoryIds: [repositoryId], permissions: { metadata: 'read' } });
-    const repo = await github.repositoryVisibility(token, repository);
-    return repo.id === repositoryId && repo.visibility === 'private';
+    if (!github.repositoryVisibility) return false;
+    return isPrivateBenchmarkRepository({ installationId, repositoryId }, repository, { metadata: 'read' });
   },
 }) : undefined;
-/**
- * What the benchmark installation can run, for building benchmarks elsewhere (#235). GitHub is
- * read with a token that reaches only the benchmark repository and can only read it.
- */
-const benchmarkCatalog = benchmarkEnabled ? createBenchmarkCatalog({
-  installationId: benchmarkInstallationId,
-  repositoryId: benchmarkRepositoryId,
+/** What the installation's benchmark repository can run, for building benchmarks elsewhere (#235). */
+const benchmarkCatalog = (target: BenchmarkTarget) => createBenchmarkCatalog({
+  ...target,
   store,
-  async readConfig(installationId, version) {
-    try {
-      const result = await s3.send(new GetObjectCommand({ Bucket: env.TENANT_BUCKET, Key: `${configPrefix(installationId, version)}config.yaml` }));
-      return (await result.Body?.transformToString('utf8')) ?? null;
-    } catch (error) {
-      if ((error as Error)?.name === 'NoSuchKey') return null;
-      throw error;
-    }
+  readConfig: readTenantConfig,
+  github: {
+    repositoryIsPrivate: (repository: string) => isPrivateBenchmarkRepository(target, repository, { metadata: 'read', issues: 'read', contents: 'read' }),
+    async openIssuesWithLabel(repository: string, label: string, limit: number) {
+      return github.openIssuesWithLabel!(await benchmarkToken(target, { metadata: 'read', issues: 'read', contents: 'read' }), repository, label, limit);
+    },
+    async matchingRefs(repository: string, prefix: string, limit: number) {
+      return github.matchingRefs!(await benchmarkToken(target, { metadata: 'read', issues: 'read', contents: 'read' }), repository, prefix, limit);
+    },
   },
-  github: (() => {
-    let cached: { token: string; expiresAt: number } | undefined;
-    const token = async () => {
-      // An installation token lasts an hour: reuse one with a few minutes to spare.
-      if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
-      const settings = await loadSettings();
-      if (!settings) throw new Error('GitHub App settings are not configured');
-      cached = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), benchmarkInstallationId,
-        { repositoryIds: [benchmarkRepositoryId], permissions: { metadata: 'read', issues: 'read', contents: 'read' } });
-      return cached.token;
-    };
-    return {
-      async repositoryIsPrivate(repository: string) {
-        const repo = await github.repositoryVisibility!(await token(), repository);
-        return repo.id === benchmarkRepositoryId && repo.visibility === 'private';
-      },
-      async openIssuesWithLabel(repository: string, label: string, limit: number) {
-        return github.openIssuesWithLabel!(await token(), repository, label, limit);
-      },
-      async matchingRefs(repository: string, prefix: string, limit: number) {
-        return github.matchingRefs!(await token(), repository, prefix, limit);
-      },
-    };
-  })(),
-}) : undefined;
+});
 /**
  * Benchmark case validations (#236): the hidden tests run on a base and a reference commit, no
  * agent. GitHub is read as the catalog reads it; the job is launched as a dispatch is.
  */
-const benchmarkValidation = benchmarkEnabled && launch ? createBenchmarkValidation({
-  installationId: benchmarkInstallationId,
-  repositoryId: benchmarkRepositoryId,
+const benchmarkValidation = (target: BenchmarkTarget) => launch ? createBenchmarkValidation({
+  ...target,
   store,
   launch,
-  async readConfig(installationId, version) {
-    try {
-      const result = await s3.send(new GetObjectCommand({ Bucket: env.TENANT_BUCKET, Key: `${configPrefix(installationId, version)}config.yaml` }));
-      return (await result.Body?.transformToString('utf8')) ?? null;
-    } catch (error) {
-      if ((error as Error)?.name === 'NoSuchKey') return null;
-      throw error;
-    }
+  readConfig: readTenantConfig,
+  github: {
+    repositoryIsPrivate: (repository: string) => isPrivateBenchmarkRepository(target, repository, { metadata: 'read', contents: 'read' }),
+    async commitSha(repository: string, ref: string) {
+      return github.commitSha!(await benchmarkToken(target, { metadata: 'read', contents: 'read' }), repository, ref);
+    },
   },
-  github: (() => {
-    let cached: { token: string; expiresAt: number } | undefined;
-    const token = async () => {
-      if (cached && cached.expiresAt - Date.now() > 5 * 60_000) return cached.token;
-      const settings = await loadSettings();
-      if (!settings) throw new Error('GitHub App settings are not configured');
-      cached = await github.createInstallationToken(appJwt(settings.appId, settings.privateKey, Date.now()), benchmarkInstallationId,
-        { repositoryIds: [benchmarkRepositoryId], permissions: { metadata: 'read', contents: 'read' } });
-      return cached.token;
-    };
-    return {
-      async repositoryIsPrivate(repository: string) {
-        const repo = await github.repositoryVisibility!(await token(), repository);
-        return repo.id === benchmarkRepositoryId && repo.visibility === 'private';
-      },
-      async commitSha(repository: string, ref: string) {
-        return github.commitSha!(await token(), repository, ref);
-      },
-    };
-  })(),
 }) : undefined;
 /**
- * A benchmark route's caller (#241): an `x-api-key` of the benchmark installation with the route's
- * scope. The routes have no API Gateway authorizer, so they are reachable through CloudFront's
- * /api/* behaviour; this is their authentication. null when the call may go ahead.
+ * A benchmark route's caller (#241): an `x-api-key` of an installation with benchmarks on, with the
+ * route's scope. The routes have no API Gateway authorizer, so they are reachable through
+ * CloudFront's /api/* behaviour; this is their authentication. The target the request may reach,
+ * or the refusal to answer with.
  */
 const benchmarkKeys = createDynamoBenchmarkKeyStore(env.TABLE_NAME ?? '');
-async function benchmarkCaller(event: APIGatewayProxyEvent, scope: BenchmarkScope): Promise<{ status: number; body: object } | null> {
+async function benchmarkCaller(event: APIGatewayProxyEvent, scope: BenchmarkScope): Promise<{ target: BenchmarkTarget } | { status: number; body: object }> {
   const auth = await authenticateBenchmarkKey(apiKeyHeader(event.headers), scope, {
-    keys: benchmarkKeys, tenants: store, installationId: benchmarkInstallationId,
+    keys: benchmarkKeys, tenants: store,
     logError: (err) => console.error(JSON.stringify({ benchmarkKey: 'last used not recorded', message: safeMessage(err) })),
   });
-  return auth.ok ? null : { status: auth.status, body: auth.body };
+  return auth.ok
+    ? { target: { installationId: auth.installationId, repositoryId: auth.benchmark.repositoryId } }
+    : { status: auth.status, body: auth.body };
 }
 
 const handleWebhook = createWebhookHandler({
@@ -429,7 +394,6 @@ const handleWebhook = createWebhookHandler({
   // Declared below, with the retry it resumes through; called only once a delivery arrives.
   mentions: (event) => mentionHandler(event),
   ...(dispatcher ? { queueEvents: dispatcher } : {}),
-  ...(benchmarkInstallationConfigured ? { benchmarkInstallationId } : {}),
   routines: createRoutineDispatcher({
     store, rules: createDynamoRoutineRuleStore(env.TABLE_NAME ?? ''), killSwitch,
     readToken: async (name) => (await secrets.send(new GetSecretValueCommand({ SecretId: name }))).SecretString ?? null,
@@ -621,43 +585,46 @@ export async function handler(
     return retryJob ? retryJob(event) : { ok: false, status: 503, code: 'jobs_off', message: 'Jobs are not configured' };
   }
   const body = event.isBase64Encoded && event.body ? Buffer.from(event.body, 'base64').toString('utf8') : (event.body ?? '');
-  if (event.resource === '/api/benchmark/catalog' && event.httpMethod === 'GET') {
+  if (event.resource?.startsWith('/api/benchmark/')) {
     const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-    if (!benchmarkCatalog) return reply(404, { disposition: 'benchmark_unavailable' });
-    const refused = await benchmarkCaller(event, 'benchmark:read');
-    if (refused) return reply(refused.status, refused.body);
-    const result = await benchmarkCatalog();
-    return reply(result.status, result);
-  }
-  if (event.resource === '/api/benchmark/jobs' && event.httpMethod === 'POST') {
-    const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-    if (!dispatchBenchmark) return reply(404, { disposition: 'benchmark_unavailable' });
-    const refused = await benchmarkCaller(event, 'benchmark:dispatch');
-    if (refused) return reply(refused.status, refused.body);
-    if (Buffer.byteLength(body) > 8192) return reply(400, { disposition: 'invalid_benchmark' });
-    let request: unknown;
-    try { request = JSON.parse(body); } catch { return reply(400, { disposition: 'invalid_benchmark' }); }
-    const result = await dispatchBenchmark(request);
-    return reply(result.status, result);
-  }
-  if (event.resource === '/api/benchmark/validations' && event.httpMethod === 'POST') {
-    const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-    if (!benchmarkValidation) return reply(404, { disposition: 'benchmark_unavailable' });
-    const refused = await benchmarkCaller(event, 'benchmark:validate');
-    if (refused) return reply(refused.status, refused.body);
-    if (Buffer.byteLength(body) > 8192) return reply(400, { disposition: 'invalid_validation' });
-    let request: unknown;
-    try { request = JSON.parse(body); } catch { return reply(400, { disposition: 'invalid_validation' }); }
-    const result = await benchmarkValidation.request(request);
-    return reply(result.status, result);
-  }
-  if (event.resource === '/api/benchmark/validations/{validationId}' && event.httpMethod === 'GET') {
-    const reply = (statusCode: number, data: object) => ({ statusCode, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) });
-    if (!benchmarkValidation) return reply(404, { disposition: 'benchmark_unavailable' });
-    const refused = await benchmarkCaller(event, 'benchmark:validate');
-    if (refused) return reply(refused.status, refused.body);
-    const result = await benchmarkValidation.view(String(event.pathParameters?.validationId ?? ''));
-    return reply(result.status, result);
+    const json = (invalid: string): { ok: true; value: unknown } | { ok: false; refusal: ReturnType<typeof reply> } => {
+      if (Buffer.byteLength(body) > 8192) return { ok: false, refusal: reply(400, { disposition: invalid }) };
+      try { return { ok: true, value: JSON.parse(body) }; } catch { return { ok: false, refusal: reply(400, { disposition: invalid }) }; }
+    };
+    if (event.resource === '/api/benchmark/catalog' && event.httpMethod === 'GET') {
+      const caller = await benchmarkCaller(event, 'benchmark:read');
+      if (!('target' in caller)) return reply(caller.status, caller.body);
+      const result = await benchmarkCatalog(caller.target)();
+      return reply(result.status, result);
+    }
+    if (event.resource === '/api/benchmark/jobs' && event.httpMethod === 'POST') {
+      const caller = await benchmarkCaller(event, 'benchmark:dispatch');
+      if (!('target' in caller)) return reply(caller.status, caller.body);
+      const dispatch = dispatchBenchmark(caller.target);
+      if (!dispatch) return reply(404, { disposition: 'benchmark_unavailable' });
+      const request = json('invalid_benchmark');
+      if (!request.ok) return request.refusal;
+      const result = await dispatch(request.value);
+      return reply(result.status, result);
+    }
+    if (event.resource === '/api/benchmark/validations' && event.httpMethod === 'POST') {
+      const caller = await benchmarkCaller(event, 'benchmark:validate');
+      if (!('target' in caller)) return reply(caller.status, caller.body);
+      const validation = benchmarkValidation(caller.target);
+      if (!validation) return reply(404, { disposition: 'benchmark_unavailable' });
+      const request = json('invalid_validation');
+      if (!request.ok) return request.refusal;
+      const result = await validation.request(request.value);
+      return reply(result.status, result);
+    }
+    if (event.resource === '/api/benchmark/validations/{validationId}' && event.httpMethod === 'GET') {
+      const caller = await benchmarkCaller(event, 'benchmark:validate');
+      if (!('target' in caller)) return reply(caller.status, caller.body);
+      const validation = benchmarkValidation(caller.target);
+      if (!validation) return reply(404, { disposition: 'benchmark_unavailable' });
+      const result = await validation.view(String(event.pathParameters?.validationId ?? ''));
+      return reply(result.status, result);
+    }
   }
   const res = await handleWebhook({ body, headers: event.headers ?? {} });
   return { statusCode: res.status, headers: { 'content-type': 'application/json' }, body: JSON.stringify(res.body) };

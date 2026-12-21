@@ -1,43 +1,75 @@
 import type { Caller } from '../caller.js';
 import { FlowError, type GitHubFlows } from '../flows/github.js';
+import type { Store, TenantBenchmark } from '../store/store.js';
 import { BENCHMARK_SCOPES, MAX_BENCHMARK_KEYS, mintBenchmarkKey, publicBenchmarkKey, type BenchmarkKey, type BenchmarkKeyStore, type BenchmarkScope, type PublicBenchmarkKey } from './api-keys.js';
 
 export interface BenchmarkKeysView {
   keys: PublicBenchmarkKey[];
-  /** This installation is the stack's benchmark installation: only its keys are accepted. */
+  /** Benchmarks are on: the installation has a benchmark repository, and its keys are accepted. */
   enabled: boolean;
+  /** The benchmark repository, reserved for benchmark jobs; absent while benchmarks are off. */
+  benchmark?: TenantBenchmark;
   max: number;
   scopes: readonly BenchmarkScope[];
 }
 
 /**
- * An installation's benchmark API keys in the console (#241), for its members only. The plaintext
- * is in the answer to `create` and nowhere else; the rest is the key's name, scopes, prefix, who
- * created it and when, and when it was last used.
+ * An installation's benchmarks in the console (#241), for its members only: turning them on with a
+ * benchmark repository (or off), and the benchmark API keys. The plaintext of a key is in the
+ * answer to `create` and nowhere else; the rest is the key's name, scopes, prefix, who created it
+ * and when, and when it was last used.
  */
-export function createBenchmarkKeyService({ keys, github, benchmarkInstallationId, now = Date.now }: {
+export function createBenchmarkKeyService({ keys, github, store, now = Date.now }: {
   keys: BenchmarkKeyStore;
-  /** Only the local membership check: creating and revoking (a compromised key) never wait on GitHub. */
-  github: Pick<GitHubFlows, 'member'>;
-  /** The stack's benchmark installation; absent when benchmarks are off. */
-  benchmarkInstallationId?: number;
+  /** The local membership check (creating and revoking a key never wait on GitHub); the installation's repositories to pick from. */
+  github: Pick<GitHubFlows, 'member' | 'repositories'>;
+  store: Pick<Store, 'getTenant' | 'setTenantBenchmark'>;
   now?: () => number;
 }) {
-  const view = async (id: number): Promise<BenchmarkKeysView> => ({
-    keys: (await keys.list(id)).map(publicBenchmarkKey),
-    enabled: id === benchmarkInstallationId,
-    max: MAX_BENCHMARK_KEYS,
-    scopes: BENCHMARK_SCOPES,
-  });
+  const view = async (id: number): Promise<BenchmarkKeysView> => {
+    const benchmark = (await store.getTenant(id, { consistent: true }))?.benchmark;
+    return {
+      keys: (await keys.list(id)).map(publicBenchmarkKey),
+      enabled: benchmark !== undefined,
+      ...(benchmark ? { benchmark } : {}),
+      max: MAX_BENCHMARK_KEYS,
+      scopes: BENCHMARK_SCOPES,
+    };
+  };
   return {
     async list(caller: Caller, installationId: number) {
       await github.member(caller, installationId);
       return view(installationId);
     },
+    /**
+     * Turns benchmarks on with one of the installation's repositories (`{ repositoryId }`), or off
+     * (`{ repositoryId: null }`). That repository is then reserved for benchmark jobs: its ordinary
+     * trigger labels start nothing. Keys are kept when benchmarks go off, and refused until they are on again.
+     */
+    async setRepository(caller: Caller, installationId: number, raw: unknown): Promise<BenchmarkKeysView> {
+      const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      const id = body.repositoryId;
+      if (id !== null && (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)) {
+        throw new FlowError('invalid_benchmark_repository', 400, 'Choose a repository, or none to turn benchmarks off');
+      }
+      let benchmark: TenantBenchmark | null = null;
+      if (id !== null) {
+        const { tenant, repositories } = await github.repositories(caller, installationId);
+        if (tenant.status !== 'active') throw new FlowError('tenant_disabled', 409, 'The installation is not active');
+        const repo = repositories.find((r) => r.id === id);
+        if (!repo) throw new FlowError('invalid_benchmark_repository', 400, 'That repository is not one the Updraft App can reach on this installation');
+        const ctx = await github.member(caller, installationId);
+        benchmark = { repositoryId: repo.id, repository: repo.fullName, enabledAt: new Date(now()).toISOString(), enabledBy: ctx.githubLogin ?? caller.email ?? caller.sub };
+      } else {
+        await github.member(caller, installationId);
+      }
+      if ((await store.setTenantBenchmark(installationId, benchmark)) === 'no_tenant') throw new FlowError('tenant_disabled', 409, 'The installation has been uninstalled');
+      return view(installationId);
+    },
     async create(caller: Caller, installationId: number, raw: unknown): Promise<BenchmarkKeysView & { key: PublicBenchmarkKey; plaintext: string }> {
       const ctx = await github.member(caller, installationId);
       if (ctx.tenant.disabledReason === 'uninstalled') throw new FlowError('tenant_disabled', 409, 'The installation has been uninstalled');
-      if (installationId !== benchmarkInstallationId) throw new FlowError('benchmark_unavailable', 409, 'Benchmarks are not enabled for this installation');
+      if (!ctx.tenant.benchmark) throw new FlowError('benchmark_unavailable', 409, 'Turn benchmarks on for this installation first: choose its benchmark repository');
       const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
       const name = typeof body.name === 'string' ? body.name.trim() : '';
       if (name.length < 1 || name.length > 64 || Array.from(name).some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127))

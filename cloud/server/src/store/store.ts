@@ -115,6 +115,19 @@ export interface Tenant {
   /** When its first job started (the broker's first committed start), kept for good: setup is done. */
   firstJobAt?: string;
   publishJobFinishedEvents?: boolean;
+  /**
+   * The installation's benchmark repository (docs/benchmark-dispatch.md), set by a member in the
+   * console. Absent: benchmarks are off for it. That one repository is reserved for benchmark jobs:
+   * its ordinary trigger labels start nothing; every other repository works as usual.
+   */
+  benchmark?: TenantBenchmark;
+}
+
+export interface TenantBenchmark {
+  repositoryId: number;
+  repository: string;
+  enabledAt: string;
+  enabledBy: string;
 }
 
 /** Per-tenant quotas an admin may override. Each one absent: the stack's default. */
@@ -662,6 +675,8 @@ export interface Store {
   /** An admin's quota overrides; null removes them (the stack's defaults again). */
   setTenantLimits(installationId: number, limits: TenantLimits | null): Promise<'updated' | 'no_tenant'>;
   setJobFinishedEvents(installationId: number, enabled: boolean): Promise<'updated' | 'no_tenant'>;
+  /** Turns benchmarks on with this repository, or off (null). */
+  setTenantBenchmark(installationId: number, benchmark: TenantBenchmark | null): Promise<'updated' | 'no_tenant'>;
   /**
    * An admin disables the tenant (jobs stop at once: the launcher and the broker read its status)
    * or enables it again. Enabling makes it active only if GitHub has it active too.
@@ -1145,6 +1160,15 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const tenant = tenants.get(id);
       if (!tenant || tenant.disabledReason === 'uninstalled') return 'no_tenant';
       tenants.set(id, { ...tenant, publishJobFinishedEvents: enabled });
+      return 'updated';
+    },
+    async setTenantBenchmark(id, benchmark) {
+      const tenant = tenants.get(id);
+      if (!tenant || tenant.disabledReason === 'uninstalled') return 'no_tenant';
+      const next = { ...tenant };
+      if (benchmark) next.benchmark = { ...benchmark };
+      else delete next.benchmark;
+      tenants.set(id, next);
       return 'updated';
     },
     async setSuspended(id, suspended) {

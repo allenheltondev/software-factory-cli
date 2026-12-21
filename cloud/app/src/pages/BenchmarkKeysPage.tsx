@@ -1,10 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router';
 import { Alert, Button, Card, CardBody, CardHeader, CardTitle, Input, Skeleton } from '@readysetcloud/ui';
-import { api as defaultApi, type ApiClient, type BenchmarkKeysView, type BenchmarkScope } from '../api/client';
+import { api as defaultApi, type ApiClient, type BenchmarkKeysView, type BenchmarkScope, type Repository } from '../api/client';
 import { relativeTime } from '../lib/time';
 
-type Api = Pick<ApiClient, 'benchmarkKeys' | 'createBenchmarkKey' | 'revokeBenchmarkKey'>;
+type Api = Pick<ApiClient, 'benchmarkKeys' | 'createBenchmarkKey' | 'revokeBenchmarkKey' | 'setBenchmarkRepository' | 'repositories'>;
 type Load = { state: 'loading' } | { state: 'ok'; view: BenchmarkKeysView } | { state: 'error'; message: string };
 
 const SCOPE_HELP: Record<BenchmarkScope, string> = {
@@ -13,7 +13,10 @@ const SCOPE_HELP: Record<BenchmarkScope, string> = {
   'benchmark:validate': 'POST /api/benchmark/validations and GET /api/benchmark/validations/{id}',
 };
 
-/** Benchmark API keys (#241): what a benchmark harness sends as `x-api-key`. The key is shown once. */
+/**
+ * Benchmarks for an installation (docs/benchmark-dispatch.md): turning them on with a benchmark
+ * repository, and the API keys a benchmark harness sends as `x-api-key` (#241), each shown once.
+ */
 export function BenchmarkKeysPage({ api = defaultApi }: { api?: Api }) {
   const { id } = useParams();
   const installationId = Number(id);
@@ -25,6 +28,8 @@ export function BenchmarkKeysPage({ api = defaultApi }: { api?: Api }) {
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [repos, setRepos] = useState<Repository[] | null>(null);
+  const [choice, setChoice] = useState('');
 
   useEffect(() => {
     if (!valid) return;
@@ -35,6 +40,28 @@ export function BenchmarkKeysPage({ api = defaultApi }: { api?: Api }) {
     );
     return () => { live = false; };
   }, [api, installationId, valid]);
+
+  const off = load.state === 'ok' && !load.view.enabled;
+  useEffect(() => {
+    if (!valid || !off || repos) return;
+    let live = true;
+    void api.repositories(installationId).then(
+      (r) => live && setRepos(r.repositories),
+      () => live && setRepos([]),
+    );
+    return () => { live = false; };
+  }, [api, installationId, valid, off, repos]);
+
+  async function setRepository(repositoryId: number | null) {
+    if (load.state !== 'ok' || busy) return;
+    setBusy(true); setError(null);
+    try {
+      setLoad({ state: 'ok', view: await api.setBenchmarkRepository(installationId, repositoryId) });
+      setChoice('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change benchmarks');
+    } finally { setBusy(false); }
+  }
 
   async function create(event: FormEvent) {
     event.preventDefault();
@@ -73,21 +100,48 @@ export function BenchmarkKeysPage({ api = defaultApi }: { api?: Api }) {
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
       <Link to={`/installations/${id}`} className="auth-link">← Installation</Link>
-      <h1 className="text-2xl font-semibold">Benchmark API keys</h1>
+      <h1 className="text-2xl font-semibold">Benchmarks</h1>
       <p>
-        A benchmark harness calls <code>https://updraft.&lt;domain&gt;/api/benchmark/…</code> with one of these keys in
-        the <code>x-api-key</code> header. A key works only for this installation's benchmark repository, and only for the
-        routes its scopes allow.
+        A benchmark harness (such as Nimbus) calls <code>{window.location.origin}/api/benchmark/…</code> with one of
+        these keys in the <code>x-api-key</code> header. A key works only for this installation's benchmark repository,
+        and only for the routes its scopes allow.
       </p>
       {load.state === 'loading' && <Skeleton className="h-32" />}
       {load.state === 'error' && <Alert variant="error">{load.message}</Alert>}
       {load.state === 'ok' && (
         <>
-          {!load.view.enabled && (
-            <Alert variant="info" data-testid="benchmark-keys-off">
-              Benchmarks are not enabled for this installation, so it cannot have benchmark API keys.
-            </Alert>
-          )}
+          <Card data-testid="benchmark-repository">
+            <CardHeader><CardTitle>Benchmark repository</CardTitle></CardHeader>
+            <CardBody>
+              {load.view.benchmark ? (
+                <div className="flex flex-col gap-3 text-sm">
+                  <p>
+                    Benchmarks are on, in <strong>{load.view.benchmark.repository}</strong> (turned on {relativeTime(load.view.benchmark.enabledAt)} by {load.view.benchmark.enabledBy}).
+                    That repository is reserved for benchmark jobs: its ordinary trigger labels start nothing. The
+                    installation's other repositories work as usual.
+                  </p>
+                  <div><Button variant="secondary" disabled={busy} onClick={() => void setRepository(null)}>Turn benchmarks off</Button></div>
+                </div>
+              ) : (
+                <form className="flex flex-col gap-3 text-sm" onSubmit={(e) => { e.preventDefault(); if (choice) void setRepository(Number(choice)); }}>
+                  <p data-testid="benchmark-keys-off">
+                    Benchmarks are off for this installation. Choose a sandbox repository to run them in. It is reserved for
+                    benchmark jobs, so pick one you do not ship from. Hidden tests need it to be private.
+                  </p>
+                  <label className="flex flex-col gap-1">
+                    <span>Repository</span>
+                    <select aria-label="Benchmark repository" className="rounded border border-border bg-background p-2" value={choice}
+                      onChange={(e) => setChoice(e.target.value)} disabled={repos === null}>
+                      <option value="">{repos === null ? 'Loading repositories…' : 'Choose a repository'}</option>
+                      {(repos ?? []).map((r) => <option key={r.id} value={r.id}>{r.fullName}{r.private ? '' : ' (public)'}</option>)}
+                    </select>
+                  </label>
+                  {error && <Alert variant="error">{error}</Alert>}
+                  <div><Button type="submit" loading={busy} disabled={!choice}>Turn on benchmarks</Button></div>
+                </form>
+              )}
+            </CardBody>
+          </Card>
           {created && (
             <Alert variant="success" data-testid="benchmark-key-created">
               <div className="flex flex-col gap-2">
@@ -148,7 +202,6 @@ export function BenchmarkKeysPage({ api = defaultApi }: { api?: Api }) {
               </CardBody>
             </Card>
           )}
-          {!load.view.enabled && error && <Alert variant="error">{error}</Alert>}
         </>
       )}
     </div>

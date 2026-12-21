@@ -251,7 +251,6 @@ export function waitingComment(link: string, reason?: NativeReadiness, retiremen
 
 export interface LaunchDeps {
   stopJob?: (job: Job, returnedMicrovmId?: string) => Promise<unknown>;
-  benchmarkInstallationId?: number;
   native?: NativeLaunch;
   resolveNative?(installationId: number): Promise<NativeLaunch | undefined>;
   /** The installation's Codex session (ChatGPT plan, #125). Absent: no Codex subscription routing. */
@@ -436,9 +435,8 @@ export function createLauncher(deps: LaunchDeps) {
     if (benchmark && !benchmark.validation && !/^[a-f0-9]{40}$/.test(benchmark.baseSha ?? '')) {
       return { status: 400, disposition: 'invalid_base_sha' };
     }
-    if (benchmark ? (!isIssue || req.installationId !== deps.benchmarkInstallationId ||
-      req.payload.label?.name !== BENCHMARK_LABEL || !req.jobId)
-      : req.installationId === deps.benchmarkInstallationId || isBenchmarkLabel(req.payload.label?.name)) return skip('not_dispatched');
+    if (benchmark ? (!isIssue || req.payload.label?.name !== BENCHMARK_LABEL || !req.jobId)
+      : isBenchmarkLabel(req.payload.label?.name)) return skip('not_dispatched');
     if (isIssue ? !Number.isInteger(req.payload.issue?.number) : !Object.hasOwn(PULL_REQUEST_ACTIONS, eventName)) return skip('ignored');
     // A trigger label the App applied at a member's request from the console counts as theirs:
     // GitHub records the App's bot as its actor, and the console start says who asked.
@@ -453,6 +451,12 @@ export function createLauncher(deps: LaunchDeps) {
     // A pull request action that leads to no work (opened, labeled, ...): before any more reads.
     if (!isIssue && (typeof req.payload.action !== 'string' || !PULL_REQUEST_ACTIONS[eventName]!.includes(req.payload.action))) return skip('ignored');
     if (tenant.status !== 'active') return skip('tenant_inactive');
+    // The installation's benchmark repository is reserved: a benchmark job runs only there, and
+    // nothing else starts there (docs/benchmark-dispatch.md).
+    const onBenchmarkRepository = tenant.benchmark !== undefined && req.payload.repository?.id === tenant.benchmark.repositoryId;
+    if (benchmark ? !onBenchmarkRepository : onBenchmarkRepository) {
+      return skip('not_dispatched', benchmark ? { reason: 'not_benchmark_repository' } : { reason: 'benchmark_repository', message: 'This repository is the installation\'s benchmark repository: only benchmark jobs run here' });
+    }
     const configVersion = benchmark?.configVersion ?? tenant.activeConfigVersion;
     if (configVersion === undefined) return skip('no_config');
     const config = await deps.store.getConfigVersion(req.installationId, configVersion, { consistent: true });

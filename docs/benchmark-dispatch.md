@@ -5,15 +5,29 @@ The benchmark harness calls Updraft's well-known URL, `https://updraft.<domain>/
 ([#241](https://github.com/allenheltondev/software-factory-cli/issues/241)). No AWS credentials, no
 SigV4 and no execute-api URL: the harness can run in any account.
 
+## Turning benchmarks on
+
+Benchmarks are a per-installation setting. A member opens **Installation settings → Benchmarks**
+(`/installations/<id>/benchmark-keys`) and chooses one of the installation's repositories as its
+benchmark repository (`PUT /api/v1/installations/:id/benchmark-repository` with `{ repositoryId }`;
+`{ repositoryId: null }` turns them off). It is kept on the tenant (`benchmark`: the repository's id
+and name, when and by whom).
+
+That one repository is reserved for benchmark jobs: an ordinary trigger label there starts nothing
+(the launcher skips it as `not_dispatched`, reason `benchmark_repository`) and no routine runs there.
+Every other repository of the installation works as usual. A benchmark job runs only in the
+installation's benchmark repository. Choose a sandbox repository you do not ship from; hidden tests
+need it to be private.
+
 ## Benchmark API keys
 
-A member of the benchmark installation (the stack's `BenchmarkInstallationId`) creates a key in the
-console under **Benchmark API keys** (`/installations/<id>/benchmark-keys`), with a name and one or
+Once benchmarks are on, a member creates a key on the same page, with a name and one or
 more scopes. The key (`updraft_bk_<installationId>_<keyId>_<secret>`) is shown once; Updraft keeps
 only a SHA-256 of its secret. The page lists each key's name, scopes, prefix
 (`updraft_bk_<installationId>_<keyId>`), creator, creation time and last use (recorded at most once a
-minute), and **Revoke** refuses it at once. Up to 10 keys per installation. Another installation
-cannot create keys (`409 benchmark_unavailable`).
+minute), and **Revoke** refuses it at once. Up to 10 keys per installation. While benchmarks are off
+the installation cannot create keys (`409 benchmark_unavailable`), and the keys it has are refused
+(they work again if benchmarks are turned back on).
 
 | Route | Scope |
 | --- | --- |
@@ -32,14 +46,13 @@ content-type: application/json
 Refusals, before anything is read or started:
 - `401 {"disposition":"unauthorized"}`: no key, a malformed, unknown or revoked key, a wrong secret,
   or a key whose installation was uninstalled;
-- `403 {"disposition":"installation_not_enabled"}`: a valid key of an installation that is not the
-  benchmark installation;
+- `403 {"disposition":"installation_not_enabled"}`: a valid key of an installation with benchmarks
+  off;
 - `403 {"disposition":"scope_missing","scope":"benchmark:dispatch"}`: the key lacks the route's scope
   (`scope` names the one it needs).
 
-A key reaches only its installation: the benchmark installation and its one benchmark repository
-(`BenchmarkRepositoryId`), which is all any benchmark route can read or start. With benchmarks off,
-every route answers `404 benchmark_unavailable`. The key is never logged; the API's redaction removes
+A key reaches only its installation and that installation's benchmark repository, which is all any
+benchmark route can read or start. The key is never logged; the API's redaction removes
 anything shaped like one (`server/src/tenants/redact.ts`). Keys are managed only through the console's
 API (`GET`/`POST /api/v1/installations/:id/benchmark-keys`, `DELETE .../benchmark-keys/:keyId`),
 members only, with a Ready, Set, Cloud sign-in.
@@ -111,13 +124,11 @@ With Job Finished events turned on, a finished validation is also published as a
 a Job Finished event. Refusals: `400 invalid_validation`, `404 benchmark_workflow_not_found`,
 `404 commit_not_found`, `400 base_is_reference`, `409 hidden_tests_need_private_repo`.
 
-1. Onboard a dedicated benchmark GitHub App installation and publish the sandbox
-   repository's workflow with an explicit ID, an `issue.labeled` trigger on
+1. Turn benchmarks on for the installation with its sandbox repository (see above), and
+   publish that repository's workflow with an explicit ID, an `issue.labeled` trigger on
    `updraft:benchmark`, and the allowed GitHub actors. Give each candidate builder
-   profile an explicit model and configure its provider API key in the sandbox tenant.
-2. Deploy a benchmark-capable microVM image and set `BenchmarkInstallationId` and
-   `BenchmarkRepositoryId` on the Cloud stack. Both default to zero, which
-   disables dispatch. Set the two IDs together. Turn on Job Finished events for the benchmark tenant if
+   profile an explicit model and configure its provider API key on the installation.
+2. Deploy a benchmark-capable microVM image. Turn on Job Finished events for the installation if
    the harness consumes results from EventBridge.
 3. An allowed GitHub actor applies `updraft:benchmark` to an open sandbox issue.
    Use that actor's login in the request. The runner checks the label's GitHub
@@ -180,7 +191,7 @@ agent review every arm:
   revision is queued for a change request or for suggestions, there is no CI step and no merge.
   The arm is graded as written. A head the judge finds ready is marked ready for review (it is
   no longer a draft), which is all a ready verdict does.
-- The judge's provider key must be set in the sandbox tenant, like each arm's. The job is handed
+- The judge's provider key must be set on the installation, like each arm's. The job is handed
   the arm's key and the judge's, and each agent's sandbox is passed only its own, so neither
   step sees the other's key. A judge on the arm's own provider (another model of it) uses the
   tenant's one key for that provider. Dispatch refuses a judge (`invalid_benchmark_judge`) when
@@ -243,7 +254,7 @@ retried. Quota throttling returns HTTP 429.
 Each arm, and each trial of an arm, gets its own state database, branch, and draft PR. The job keeps the
 published prompt and verification commands, and uses a private configuration
 with one builder and, with a judge, one reviewer. Revision, dependency waits, and auto-merge are disabled.
-The benchmark installation has its own tenant quota counters, while all jobs
+Benchmark jobs count against their installation's quotas like its other jobs, and all jobs
 share the platform concurrency limit. Benchmark state stays out of ordinary
 tenant Insights. The saved job summary and Job Finished event both carry
 `benchmark.runId`, `benchmark.caseId`, and `benchmark.arm`, and `benchmark.trial`

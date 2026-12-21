@@ -387,6 +387,11 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     if (typeof item.activeConfigVersion === 'number') t.activeConfigVersion = item.activeConfigVersion;
     if (typeof item.firstJobAt === 'string') t.firstJobAt = item.firstJobAt;
     if (typeof item.publishJobFinishedEvents === 'boolean') t.publishJobFinishedEvents = item.publishJobFinishedEvents;
+    const bench = item.benchmark as Record<string, unknown> | undefined;
+    if (bench && typeof bench === 'object' && Number.isSafeInteger(Number(bench.repositoryId)) && Number(bench.repositoryId) > 0 &&
+        typeof bench.repository === 'string' && typeof bench.enabledAt === 'string' && typeof bench.enabledBy === 'string') {
+      t.benchmark = { repositoryId: Number(bench.repositoryId), repository: bench.repository, enabledAt: bench.enabledAt, enabledBy: bench.enabledBy };
+    }
     if (typeof item.adminDisabledAt === 'string') {
       t.adminDisabled = {
         at: item.adminDisabledAt,
@@ -1062,6 +1067,20 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
           UpdateExpression: 'SET publishJobFinishedEvents = :enabled',
           ConditionExpression: 'attribute_exists(pk) AND (attribute_not_exists(disabledReason) OR disabledReason <> :uninstalled)',
           ExpressionAttributeValues: { ':enabled': enabled, ':uninstalled': 'uninstalled' },
+        }));
+        return 'updated';
+      } catch (error) {
+        if (!(error instanceof ConditionalCheckFailedException)) throw error;
+        return 'no_tenant';
+      }
+    },
+    async setTenantBenchmark(id, benchmark) {
+      try {
+        await client.send(new UpdateCommand({
+          TableName: T, Key: tenantKey(id),
+          UpdateExpression: benchmark ? 'SET benchmark = :benchmark' : 'REMOVE benchmark',
+          ConditionExpression: 'attribute_exists(pk) AND (attribute_not_exists(disabledReason) OR disabledReason <> :uninstalled)',
+          ExpressionAttributeValues: { ':uninstalled': 'uninstalled', ...(benchmark ? { ':benchmark': { ...benchmark } } : {}) },
         }));
         return 'updated';
       } catch (error) {
