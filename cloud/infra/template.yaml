@@ -381,20 +381,6 @@ Resources:
             Condition:
               StringEquals:
                 iam:PassedToService: lambda.amazonaws.com
-          # Attaching the MCP endpoint's Lambda@Edge function (McpAuthHeaderEdgeFunction) to the
-          # distribution needs the deploying identity to enable its replication. These ride in this
-          # policy, which the role can already put on itself, so no new IAM permission is needed.
-          # The function names this policy, so it is in place before the function and the
-          # distribution. A deploy by hand without the role's name needs these itself (README).
-          - Effect: Allow
-            Action: [lambda:GetFunction, lambda:EnableReplication*, lambda:DisableReplication*]
-            Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-McpAuthHeaderEdgeFunction-*
-          - Effect: Allow
-            Action: iam:CreateServiceLinkedRole
-            Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/replicator.lambda.amazonaws.com/AWSServiceRoleForLambdaReplicator
-            Condition:
-              StringLike:
-                iam:AWSServiceName: replicator.lambda.amazonaws.com
 
   ManagedClaudeControlSecret:
     Type: AWS::SecretsManager::Secret
@@ -631,10 +617,6 @@ Resources:
           # Browser origins allowed to call /api/mcp, comma-separated. AI assistants send no Origin,
           # so the default refuses browsers only (server/src/mcp/endpoint.ts).
           MCP_ALLOWED_ORIGINS: ''
-          # Where OAuth codes may be sent, comma-separated, beside loopback addresses (native clients
-          # such as Claude Code). Empty: Claude's callbacks (server/src/mcp/oauth/clients.ts).
-          # OAuth is on only with a public console origin (UPDRAFT_CONSOLE_ORIGIN above).
-          MCP_OAUTH_REDIRECT_URIS: ''
       Policies:
         - Statement:
             - Effect: Allow
@@ -754,25 +736,6 @@ Resources:
             RestApiId: !Ref UpdraftApi
             Path: /api/mcp
             Method: ANY
-            Auth:
-              Authorizer: NONE
-        # OAuth for the MCP endpoint (server/src/mcp/oauth/service.ts): client registration, the
-        # authorize redirect, the token and revocation endpoints, and discovery at the root. No
-        # authorizer: an MCP client has no Cognito session. The consent itself is /api/v1 (Cognito).
-        McpOAuth:
-          Type: Api
-          Properties:
-            RestApiId: !Ref UpdraftApi
-            Path: /api/oauth/{proxy+}
-            Method: ANY
-            Auth:
-              Authorizer: NONE
-        McpOAuthDiscovery:
-          Type: Api
-          Properties:
-            RestApiId: !Ref UpdraftApi
-            Path: /.well-known/{proxy+}
-            Method: GET
             Auth:
               Authorizer: NONE
 
@@ -1471,71 +1434,6 @@ Resources:
           return request;
         }
 
-  # API Gateway (REST, Lambda proxy) renames a WWW-Authenticate header from the function to
-  # x-amzn-Remapped-WWW-Authenticate, so an MCP client's 401 lost its pointer to the OAuth
-  # metadata (RFC 9728 resource_metadata), which is how clients such as the Claude app and Muse
-  # discover how to sign in. Restored on the MCP endpoint's responses by Lambda@Edge on origin
-  # response: CloudFront skips viewer-response functions (CloudFront Functions included) when the
-  # origin answers 400 or higher, and the 401 is the response that needs it. scripts/smoke.mjs
-  # checks the header through CloudFront after every deploy.
-  #
-  # Lambda@Edge takes no environment, tracing or arm64, so this is a plain function outside the
-  # Globals above, x86_64, in us-east-1 like the rest of this stack (CloudFront's certificate
-  # already requires it).
-  McpAuthHeaderEdgeRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: [lambda.amazonaws.com, edgelambda.amazonaws.com]
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-
-  McpAuthHeaderEdgeFunction:
-    Type: AWS::Lambda::Function
-    Properties:
-      # Names ClaudeImageDeploymentPolicy, when there is one, so the deploy role may replicate this
-      # function before CloudFormation attaches it to the distribution. (A conditional resource
-      # cannot be a DependsOn target.)
-      Description: !If
-        - ClaudeImageDeployment
-        - !Sub Restore WWW-Authenticate that API Gateway renames on the MCP endpoint (replication allowed by ${ClaudeImageDeploymentPolicy})
-        - Restore WWW-Authenticate that API Gateway renames on the MCP endpoint
-      Runtime: nodejs22.x
-      Architectures: [x86_64]
-      Handler: index.handler
-      MemorySize: 128
-      Timeout: 5
-      Role: !GetAtt McpAuthHeaderEdgeRole.Arn
-      Code:
-        ZipFile: |
-          'use strict';
-          exports.handler = async (event) => {
-            const response = event.Records[0].cf.response;
-            const headers = response.headers;
-            const remapped = headers['x-amzn-remapped-www-authenticate'];
-            if (remapped && remapped.length > 0 && !headers['www-authenticate']) {
-              headers['www-authenticate'] = [{ key: 'WWW-Authenticate', value: remapped[0].value }];
-              delete headers['x-amzn-remapped-www-authenticate'];
-            }
-            return response;
-          };
-
-  # CloudFront runs a published version, and CloudFormation publishes a new one only when this
-  # resource is replaced: change the Description whenever the code above changes. Old versions
-  # are retained, since CloudFront's replicas of one can only be deleted hours after it is unused.
-  McpAuthHeaderEdgeVersion:
-    Type: AWS::Lambda::Version
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      FunctionName: !Ref McpAuthHeaderEdgeFunction
-      Description: v1 restore WWW-Authenticate on origin response
-
   # The custom domain (Production). CloudFormation writes the DNS validation record itself and
   # waits for the certificate before the distribution uses it.
   AppCertificate:
@@ -1620,20 +1518,6 @@ Resources:
             - EventType: viewer-request
               FunctionARN: !GetAtt SpaRouterFunction.FunctionARN
         CacheBehaviors:
-          # The MCP endpoint: /api/* plus the Lambda@Edge function that restores its WWW-Authenticate header.
-          # Listed first, since CloudFront takes the first pattern that matches.
-          - PathPattern: /api/mcp
-            TargetOriginId: api
-            ViewerProtocolPolicy: https-only
-            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
-            CachedMethods: [GET, HEAD]
-            Compress: true
-            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
-            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
-            ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
-            LambdaFunctionAssociations:
-              - EventType: origin-response
-                LambdaFunctionARN: !Ref McpAuthHeaderEdgeVersion
           - PathPattern: /api/*
             TargetOriginId: api
             ViewerProtocolPolicy: https-only
@@ -1645,16 +1529,6 @@ Resources:
             # Managed AllViewerExceptHostHeader: forwards every viewer header (Authorization,
             # X-Hub-Signature-256), cookie and query string, but lets CloudFront set Host to the
             # execute-api domain, which API Gateway requires.
-            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
-            ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
-          # OAuth discovery for the MCP endpoint (RFC 9728, RFC 8414) lives at the origin's root.
-          - PathPattern: /.well-known/*
-            TargetOriginId: api
-            ViewerProtocolPolicy: https-only
-            AllowedMethods: [GET, HEAD, OPTIONS]
-            CachedMethods: [GET, HEAD]
-            Compress: true
-            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
             OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
             ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03
         # No CustomErrorResponses on purpose -- see SpaRouterFunction above.

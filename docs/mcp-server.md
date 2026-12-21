@@ -12,28 +12,24 @@ workflows, repositories and who may start work.
 - **Transport:** Streamable HTTP, served statelessly by the official TypeScript SDK with plain
   JSON answers. Every request builds a fresh server for its caller, and a client may skip
   `initialize`.
-- **Auth:** `Authorization: Bearer …`: a [personal key](#keys) (`updraft_mcp_…`), or an access
-  token from [connecting with OAuth](#connecting-with-oauth) (`updraft_mcp_at_…`), which is how the
-  Claude app connects. The route has no API Gateway authorizer; the function checks the token
-  itself.
+- **Auth:** `Authorization: Bearer …` with a [personal key](#keys) (`updraft_mcp_…`), and
+  nothing else: there is no OAuth sign-in, so a client must be able to send that header. The
+  route has no API Gateway authorizer; the function checks the key itself.
 - **Code:** `cloud/server/src/mcp/`: `endpoint.ts` (the key, person and origin checks, the SDK),
   `server.ts` (assembly, scopes, instructions), `tools.ts` (every tool), `backend.ts` (how tools
   reach the API), `keys.ts` and `key-service.ts` (keys), `directory.ts` (the user pool),
-  `grant.ts` (what a caller may do), `oauth/` (the OAuth server). The console pages are
-  `cloud/app/src/pages/AssistantKeysPage.tsx` and `ConnectPage.tsx` (OAuth consent).
+  `grant.ts` (what a caller may do). The console page is
+  `cloud/app/src/pages/AssistantKeysPage.tsx`.
 
 ## Connecting a client
 
-The console's **Account → AI assistant keys** page has these steps for each kind of client, with
-the server URL and the command to copy. It offers the Claude app only when OAuth is on and one of
-Claude's callbacks is on the redirect allow list (a custom `MCP_OAUTH_REDIRECT_URIS` replaces the
-defaults), and otherwise says why it cannot connect. Claude Code's sign-in without a key uses a
-loopback callback, so it is offered whenever OAuth is on.
+The console's **Account → AI assistant keys** page has these steps, with the server URL and the
+command to copy. Every client sends a key. Apps that can only connect by signing in (custom
+connectors in the Claude app, Muse) cannot connect: OAuth was tried and removed as more moving
+parts than it was worth (an OAuth server, a consent page, and a Lambda@Edge function to undo API
+Gateway renaming `WWW-Authenticate`).
 
-**The Claude app** (claude.ai, desktop or mobile): add a custom connector with the endpoint URL
-and nothing else. It signs in through Updraft; see [connecting with OAuth](#connecting-with-oauth).
-
-**Claude Code and other clients** can use OAuth too, or a key. Make a key first: in the console, **Account → AI assistant keys**. The page shows the key once,
+Make a key first: in the console, **Account → AI assistant keys**. The page shows the key once,
 with the command below.
 
 **Claude Code in this repository** picks the server up from the checked-in
@@ -70,58 +66,6 @@ example: *"What's running?"*, *"Why did the last job on acme/app fail?"*, *"Show
 job_abc123's run.log"*, *"Start work on acme/app#42 with the ready label"*, *"Is acme/app ready
 to run jobs?"*, *"Make a review team of just the Codex agent and use it on every workflow"*,
 *"Add acme/api with npm test as its verify command"*.
-
-## Connecting with OAuth
-
-Clients that cannot hold a key, such as the Claude app's custom connectors, connect with OAuth
-2.1 instead: Updraft is its own authorization server for the MCP endpoint, and the person signs
-in with their Ready, Set, Cloud account. No key is copied anywhere.
-
-1. **Discovery.** Without a token, `/api/mcp` answers 401 with
-   `WWW-Authenticate: Bearer resource_metadata="https://<domain>/.well-known/oauth-protected-resource/api/mcp"`.
-   That document (RFC 9728) names the resource and this origin as its authorization server, whose
-   metadata is at `/.well-known/oauth-authorization-server` (RFC 8414). CloudFront sends
-   `/.well-known/*` to the API. API Gateway renames a function's `WWW-Authenticate` header to
-   `x-amzn-Remapped-WWW-Authenticate`, so a Lambda@Edge function on `/api/mcp`'s origin
-   response (`McpAuthHeaderEdgeFunction`) puts it back. It is Lambda@Edge because CloudFront
-   skips viewer-response functions when the origin answers 400 or higher. The deploy's smoke test
-   (`cloud/scripts/smoke.mjs`) checks the challenge through CloudFront.
-2. **Registration, either way.**
-   - **Dynamic client registration** (RFC 7591): `POST /api/oauth/register`. Every client is
-     public (`token_endpoint_auth_method: none`), whatever it asked for, and gets an
-     `updraft_client_…` id that lapses after 90 days unused.
-   - **Client ID Metadata Documents:** the client's id is an `https://` URL serving its metadata,
-     which Updraft fetches on authorize: public addresses only (checked after DNS), no redirects,
-     5 seconds, 64 KiB, and the document's `client_id` must be its own URL. Cached 5 minutes.
-
-   Either way, every redirect URI must be on the allow list (`MCP_OAUTH_REDIRECT_URIS`, by default
-   Claude's callbacks, `https://claude.ai/api/mcp/auth_callback` and
-   `https://claude.com/api/mcp/auth_callback`, and Muse's,
-   `https://agent.meta.ai/api/hatch/oauth/callback`) or loopback (`http://localhost`, `127.0.0.1` or
-   `[::1]`, any port, per RFC 8252). A client can only send a code to a place on that list, so a
-   stranger's app cannot receive one.
-3. **Consent.** `GET /api/oauth/authorize` needs PKCE (`S256`) and, if `resource` is given, it
-   must be the endpoint (RFC 8707). It redirects to the console's `/connect` page, where the
-   signed-in person sees the app's name (for a registered client, marked as unchecked; for a
-   metadata client, the host that publishes it), where it returns to, and chooses scopes
-   (what the app asked for, else `all:read`) and how many days it lasts. Any signed-in session
-   may approve: unlike creating a key, approving shows no secret, and the code goes only to an
-   allowed redirect the page names. Errors before a trusted redirect is known are shown
-   on that page, never sent to an unchecked redirect.
-4. **Tokens.** Approving makes a one-time code good for 60 seconds. `POST /api/oauth/token`
-   exchanges it (with the PKCE verifier) for an access token (`updraft_mcp_at_…`, 1 hour) and a
-   refresh token (`updraft_mcp_rt_…`). Each refresh rotates the refresh token; presenting a used
-   one again ends the whole connection, since it means a copy leaked. A refresh may narrow
-   scopes, never widen them. `POST /api/oauth/revoke` (RFC 7009) with a refresh token ends the
-   connection.
-5. **The connection** is a row like a key (`kind: 'oauth'`): it counts toward the 5, appears on
-   the **AI assistant keys** page as a connected app with a **Disconnect** button, which ends it
-   and every token at once, and cannot itself be used as a key. Tokens are stored only as hashes,
-   with their own expiry as the table's TTL. On the endpoint an access token becomes the same
-   grant a key does, so scopes, the user-pool check and every tool are unchanged.
-
-OAuth needs `UPDRAFT_CONSOLE_ORIGIN` (the console's `https://` origin, which is also the issuer
-and the resource's origin). Without it the OAuth routes are absent and keys still work.
 
 ## Keys
 
@@ -254,8 +198,6 @@ no groups) and lets it reach only `GET /v1/github` and `/v1/installations/:id/�
 | Setting | Default | |
 |---|---|---|
 | `MCP_ALLOWED_ORIGINS` | empty | Browser origins allowed to call the endpoint, comma-separated. Assistants send no `Origin`, so the default refuses browsers only. |
-| `UPDRAFT_CONSOLE_ORIGIN` | the custom domain, if any | The public origin: OAuth's issuer and the endpoint's. Empty turns OAuth off. |
-| `MCP_OAUTH_REDIRECT_URIS` | Claude's and Muse's callbacks | Where OAuth clients may send people back to, comma-separated, besides loopback. |
 | `USER_POOL_ID` | the stack's | What a key's person is checked against. Without it the endpoint refuses every request (503). |
 
 The API function's role may read a user in the pool (`cognito-idp:AdminGetUser` on

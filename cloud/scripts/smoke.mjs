@@ -56,30 +56,6 @@ const checks = [
     const r = await get('/api/v1/me', { authorization: 'Bearer not-a-real-token' });
     return r.status === 401 && !r.text.includes('id="root"');
   }],
-  // The MCP endpoint's challenge must arrive as a standard WWW-Authenticate header: API Gateway
-  // renames it, and Lambda@Edge (template.yaml, McpAuthHeaderEdgeFunction) puts it back. A renamed
-  // header alone fails. With OAuth on, it must point at the protected resource metadata.
-  ['/api/mcp refuses an anonymous call with a standard WWW-Authenticate Bearer challenge', async () => {
-    const res = await fetch(`${base}/api/mcp`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-    });
-    await res.text();
-    const challenge = res.headers.get('www-authenticate') ?? '';
-    if (res.status !== 401 || !/^Bearer\b/.test(challenge) || res.headers.has('x-amzn-remapped-www-authenticate')) {
-      console.error(`  /api/mcp: ${res.status}, www-authenticate ${JSON.stringify(challenge)}, remapped ${JSON.stringify(res.headers.get('x-amzn-remapped-www-authenticate'))}`);
-      return false;
-    }
-    const prm = await get('/.well-known/oauth-protected-resource/api/mcp');
-    if (prm.status === 404) return true; // OAuth off on this deployment: a bare Bearer challenge.
-    const resource = json(prm.text)?.resource;
-    if (prm.status !== 200 || typeof resource !== 'string') return false;
-    const expected = `${new URL(resource).origin}/.well-known/oauth-protected-resource/api/mcp`;
-    const ok = challenge.includes(`resource_metadata="${expected}"`);
-    if (!ok) console.error(`  /api/mcp: challenge ${JSON.stringify(challenge)} does not name ${expected}`);
-    return ok;
-  }],
   ['the GitHub webhook refuses an unsigned delivery (401, or 503 before the App exists)', async () => {
     const res = await fetch(`${base}/api/webhooks/github`, {
       method: 'POST',

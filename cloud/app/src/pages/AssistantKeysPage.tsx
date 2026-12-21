@@ -88,7 +88,7 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
         {' '}<em>"What's running?"</em>, <em>"Why did job_… fail?"</em> or <em>"Start work on acme/app#42"</em>.
       </p>
       <p className="text-sm text-muted-foreground">
-        A key or connected app acts as you, on every installation you belong to, through the same API this console uses, and
+        A key acts as you, on every installation you belong to, through the same API this console uses, and
         only within its scopes. When an assistant starts work on an issue, the comment the Updraft App leaves says it was
         through an AI assistant, at your request. No assistant can create, list or revoke keys.
       </p>
@@ -96,7 +96,7 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
       {load.state === 'error' && <Alert variant="error">{load.message}</Alert>}
       {load.state === 'ok' && (
         <>
-          <ConnectCard oauth={load.view.oauth} claudeApp={load.view.claudeConnectorAvailable} addCommand={addCommand} copied={copied} onCopy={(what, value) => void copy(what, value)} />
+          <ConnectCard addCommand={addCommand} copied={copied} onCopy={(what, value) => void copy(what, value)} />
           {created && (
             <Alert variant="success" data-testid="assistant-key-created">
               <div className="flex flex-col gap-2">
@@ -114,7 +114,7 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
             </Alert>
           )}
           <Card>
-            <CardHeader><CardTitle>Your keys and connected apps ({load.view.keys.length} of {load.view.max})</CardTitle></CardHeader>
+            <CardHeader><CardTitle>Your keys ({load.view.keys.length} of {load.view.max})</CardTitle></CardHeader>
             <CardBody>
               {load.view.keys.length === 0 ? <p>No assistant keys yet.</p> : (
                 <ul className="flex flex-col gap-3">
@@ -125,14 +125,14 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
                         <div className="min-w-0">
                           <div className="font-medium">{k.label}</div>
                           {k.kind === 'oauth'
-                            ? <div className="text-xs text-muted-foreground">Connected app · returns to {k.returnsTo === 'localhost' ? 'an app on your computer' : k.returnsTo}</div>
+                            ? <div className="text-xs text-muted-foreground">Old app connection (sign-in for apps was removed): revoke it</div>
                             : <div className="break-all text-xs text-muted-foreground"><code>{k.prefix}.…</code></div>}
                           <div className="text-xs text-muted-foreground">{k.scopes.join(', ')}</div>
                           <div className="text-xs text-muted-foreground">
                             Created {relativeTime(k.createdAt)} · {expired ? 'Expired' : `Expires ${new Date(k.expiresAt).toLocaleDateString()}`} · {k.lastUsedAt ? `Last used ${relativeTime(k.lastUsedAt)}` : 'Never used'}
                           </div>
                         </div>
-                        <Button variant="secondary" disabled={busy} onClick={() => void revoke(k.keyId)}>{k.kind === 'oauth' ? 'Disconnect' : 'Revoke'}</Button>
+                        <Button variant="secondary" disabled={busy} onClick={() => void revoke(k.keyId)}>Revoke</Button>
                       </li>
                     );
                   })}
@@ -172,12 +172,8 @@ export function AssistantKeysPage({ api = defaultApi }: { api?: Api }) {
   );
 }
 
-/**
- * How to connect each kind of client, always on the page: the Claude app signs in with OAuth (when this
- * deployment offers it and allows Claude's callback), Claude Code and other clients send a key, or Claude
- * Code signs in through its own loopback callback whenever OAuth is on.
- */
-function ConnectCard({ oauth, claudeApp, addCommand, copied, onCopy }: { oauth: boolean; claudeApp: boolean; addCommand: string; copied: string | null; onCopy: (what: string, value: string) => void }) {
+/** How to connect, always on the page: every client sends a key as a bearer header. */
+function ConnectCard({ addCommand, copied, onCopy }: { addCommand: string; copied: string | null; onCopy: (what: string, value: string) => void }) {
   return (
     <Card data-testid="assistant-connect">
       <CardHeader><CardTitle>Connect an assistant</CardTitle></CardHeader>
@@ -190,25 +186,6 @@ function ConnectCard({ oauth, claudeApp, addCommand, copied, onCopy }: { oauth: 
               <Button variant="secondary" onClick={() => onCopy('url', endpoint())}>{copied === 'url' ? 'Copied' : 'Copy URL'}</Button>
             </div>
           </div>
-
-          <section className="flex flex-col gap-1" data-testid="connect-claude-app">
-            <h2 className="font-medium">Claude app (web, desktop and mobile)</h2>
-            {claudeApp ? (
-              <ol className="list-decimal pl-5">
-                <li>In Claude, open <strong>Settings → Connectors</strong> and choose <strong>Add custom connector</strong>.</li>
-                <li>Name it <em>Updraft</em> and paste the server URL above. Leave the OAuth fields empty.</li>
-                <li>Choose <strong>Connect</strong>. Claude sends you to Updraft, where you see what it asks for, choose its scopes and approve.</li>
-                <li>It then appears below as a connected app. Disconnect it there at any time.</li>
-              </ol>
-            ) : (
-              <p className="text-muted-foreground">
-                {oauth
-                  ? "This deployment's sign-in does not allow Claude's callback address (MCP_OAUTH_REDIRECT_URIS), so the Claude app cannot connect yet."
-                  : 'This deployment does not offer sign-in for custom connectors (it has no public console address set), so the Claude app cannot connect yet.'}
-                {' '}Claude Code and other clients can, with a key.
-              </p>
-            )}
-          </section>
 
           <section className="flex flex-col gap-1" data-testid="connect-claude-code">
             <h2 className="font-medium">Claude Code</h2>
@@ -223,12 +200,6 @@ function ConnectCard({ oauth, claudeApp, addCommand, copied, onCopy }: { oauth: 
               Keep the single quotes: Claude Code reads the key from your environment each time it connects, so it is never saved
               in its settings. Then ask <em>"whoami"</em> to check.
             </p>
-            {oauth && (
-              <p className="text-muted-foreground" data-testid="connect-claude-code-oauth">
-                Or skip the key: run the command without the <code>--header</code> part, then run <code>/mcp</code> in Claude Code,
-                choose Updraft and authenticate. You approve it in Updraft like the Claude app.
-              </p>
-            )}
           </section>
 
           <section className="flex flex-col gap-1" data-testid="connect-other">
@@ -236,7 +207,8 @@ function ConnectCard({ oauth, claudeApp, addCommand, copied, onCopy }: { oauth: 
             <p>
               Use the Streamable HTTP transport with the server URL above and the header
               {' '}<code>Authorization: Bearer &lt;your key&gt;</code>. Keep the key in an environment variable or secret store
-              rather than in a file you share.
+              rather than in a file you share. Apps that can only connect by signing in (custom connectors in the Claude
+              app, Muse) cannot connect: Updraft takes keys only.
             </p>
           </section>
         </div>

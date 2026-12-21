@@ -207,25 +207,8 @@ export interface McpKey {
   createdAt: string;
   expiresAt: string;
   lastUsedAt?: string;
-  /** 'oauth': an app connected through the consent page (docs/mcp-server.md#connecting-with-oauth), not a key. */
+  /** 'oauth': a connection from when the endpoint took OAuth (since removed); revoke it like a key. */
   kind?: 'key' | 'oauth';
-  clientId?: string;
-  /** The host the connection's app sends people back to, or `localhost`. */
-  returnsTo?: string;
-}
-/** A pending OAuth connection request, as the consent page shows it. */
-export interface OAuthConsent {
-  requestId: string;
-  /** What the app calls itself. Only a `metadata` client's name is backed by its host. */
-  clientName: string;
-  clientKind: 'registered' | 'metadata';
-  clientHost?: string;
-  returnsTo: string;
-  requestedScopes: string[];
-  scopes: string[];
-  defaultDays: number;
-  maxDays: number;
-  expiresAt: string;
 }
 export interface McpKeysView {
   keys: McpKey[];
@@ -233,10 +216,6 @@ export interface McpKeysView {
   scopes: string[];
   defaultDays: number;
   maxDays: number;
-  /** Whether apps can connect with OAuth at all: Claude Code's sign-in without a key needs only this. */
-  oauth: boolean;
-  /** Whether the Claude app's custom connectors can: OAuth is on and Claude's callback is allowed. */
-  claudeConnectorAvailable: boolean;
 }
 
 export interface AgentKeysView {
@@ -1099,10 +1078,6 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
     mcpKeys: () => request<McpKeysView>('/mcp-keys'),
     createMcpKey: (input: { label: string; scopes: string[]; days?: number }) =>
       request<McpKeysView & { key: McpKey; plaintext: string }>('/mcp-keys', { method: 'POST', body: JSON.stringify(input) }),
-    oauthRequest: (requestId: string) => request<OAuthConsent>(`/oauth/requests/${encodeURIComponent(requestId)}`),
-    approveOAuthRequest: (requestId: string, input: { scopes: string[]; days?: number }) =>
-      request<{ redirect: string }>(`/oauth/requests/${encodeURIComponent(requestId)}/approve`, { method: 'POST', body: JSON.stringify(input) }),
-    denyOAuthRequest: (requestId: string) => request<{ redirect: string }>(`/oauth/requests/${encodeURIComponent(requestId)}/deny`, { method: 'POST' }),
     revokeMcpKey: (keyId: string) => request<McpKeysView>(`/mcp-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
     revokeBenchmarkKey: (installationId: number, keyId: string) =>
       request<BenchmarkKeysView>(`/installations/${installationId}/benchmark-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),

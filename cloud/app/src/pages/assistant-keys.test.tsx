@@ -10,7 +10,7 @@ const PLAINTEXT = `updraft_mcp_0123456789abcdef.${'a'.repeat(64)}`;
 const KEY: McpKey = { keyId: '0123456789abcdef', label: 'Laptop', scopes: ['all:read'], prefix: 'updraft_mcp_0123456789abcdef',
   createdAt: '2026-12-18T00:00:00.000Z', expiresAt: '2099-03-18T00:00:00.000Z' };
 const view = (over: Partial<McpKeysView> = {}): McpKeysView => ({
-  keys: [], max: 5, scopes: ['jobs:read', 'jobs:write', 'config:read', 'insights:read', 'all:read', 'all:write'], defaultDays: 90, maxDays: 366, oauth: true, claudeConnectorAvailable: true, ...over,
+  keys: [], max: 5, scopes: ['jobs:read', 'jobs:write', 'config:read', 'insights:read', 'all:read', 'all:write'], defaultDays: 90, maxDays: 366, ...over,
 });
 const show = (api: ReturnType<typeof fakeApi>) => render(<MemoryRouter><AssistantKeysPage api={api} /></MemoryRouter>);
 
@@ -53,47 +53,28 @@ describe('AssistantKeysPage', () => {
   });
 });
 
-describe('AssistantKeysPage connected apps', () => {
-  it('lists an OAuth connection as a connected app, without a key prefix, and disconnects it', async () => {
-    const conn: McpKey = { ...KEY, keyId: 'fedcba9876543210', label: 'Claude', prefix: 'updraft_mcp_fedcba9876543210', kind: 'oauth', returnsTo: 'claude.ai' };
+describe('AssistantKeysPage old app connections', () => {
+  it('lists a connection left from when apps could sign in, without a key prefix, and revokes it', async () => {
+    const conn: McpKey = { ...KEY, keyId: 'fedcba9876543210', label: 'Claude', prefix: 'updraft_mcp_fedcba9876543210', kind: 'oauth' };
     const revokeMcpKey = vi.fn().mockResolvedValue(view());
     show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view({ keys: [conn] })), revokeMcpKey }));
     const row = await screen.findByTestId(`assistant-key-${conn.keyId}`);
-    expect(row).toHaveTextContent('Connected app · returns to claude.ai');
+    expect(row).toHaveTextContent('Old app connection');
     expect(row).not.toHaveTextContent('updraft_mcp_');
-    await userEvent.setup().click(within(row).getByRole('button', { name: 'Disconnect' }));
+    await userEvent.setup().click(within(row).getByRole('button', { name: 'Revoke' }));
     expect(revokeMcpKey).toHaveBeenCalledWith(conn.keyId);
   });
 });
 
 describe('AssistantKeysPage connection instructions', () => {
-  it('always shows how to connect the Claude app, Claude Code and other clients, before any key exists', async () => {
+  it('always shows how to connect Claude Code and other clients with a key, before any key exists', async () => {
     show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view()) }));
     const card = await screen.findByTestId('assistant-connect');
     expect(within(card).getByTestId('assistant-endpoint')).toHaveTextContent(`${window.location.origin}/api/mcp`);
-    expect(within(card).getByTestId('connect-claude-app')).toHaveTextContent('Add custom connector');
     expect(within(card).getByTestId('assistant-add-command')).toHaveTextContent(
       `claude mcp add --transport http --scope user updraft ${window.location.origin}/api/mcp --header 'Authorization: Bearer \${UPDRAFT_MCP_KEY}'`);
-    expect(within(card).getByTestId('connect-claude-code-oauth')).toHaveTextContent('/mcp');
     expect(within(card).getByTestId('connect-other')).toHaveTextContent('Authorization: Bearer <your key>');
-  });
-
-  it('says the Claude app cannot connect when this deployment has no OAuth sign-in', async () => {
-    show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view({ oauth: false, claudeConnectorAvailable: false })) }));
-    const app = await screen.findByTestId('connect-claude-app');
-    expect(app).toHaveTextContent('cannot connect yet');
-    expect(app).not.toHaveTextContent('Add custom connector');
-    expect(screen.queryByTestId('connect-claude-code-oauth')).not.toBeInTheDocument();
-    expect(screen.getByTestId('assistant-add-command')).toBeInTheDocument();
-  });
-});
-
-describe('AssistantKeysPage with OAuth on but Claude\'s callback not allowed', () => {
-  it('does not offer the Claude app, and still offers Claude Code\'s sign-in without a key', async () => {
-    show(fakeApi({ mcpKeys: vi.fn().mockResolvedValue(view({ oauth: true, claudeConnectorAvailable: false })) }));
-    const app = await screen.findByTestId('connect-claude-app');
-    expect(app).toHaveTextContent("does not allow Claude's callback address");
-    expect(app).not.toHaveTextContent('Add custom connector');
-    expect(screen.getByTestId('connect-claude-code-oauth')).toHaveTextContent('/mcp');
+    expect(within(card).getByTestId('connect-other')).toHaveTextContent('Updraft takes keys only');
+    expect(within(card).queryByTestId('connect-claude-app')).not.toBeInTheDocument();
   });
 });
