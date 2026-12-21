@@ -46,6 +46,7 @@ import type { McpKeyService } from './mcp/key-service.js';
  *
  * A tenant's agent keys (tenants/agent-key-service.ts), members only. Values are write-only: no route returns one.
  *   GET    /api/v1/installations/:id/agent-keys          per key: configured, last rotated, last used OK/failed; recent refusals
+ *   GET    /api/v1/installations/:id/agent-models        per provider whose CLI lists models (kiro): the ids its key may use, as the last job saw them
  *   PUT    /api/v1/installations/:id/agent-keys/:name    { value }: checked with the provider, then saved as a new value that replaces the old (409 when the key changed meanwhile)
  *   DELETE /api/v1/installations/:id/agent-keys/:name    removes it (?updatedAt=<last rotated seen>: kept, 409, if rotated since)
  *
@@ -372,6 +373,10 @@ export function createApp({ resolveCaller, github, admin, config, agentKeys, rou
     app.get('/v1/installations/:id/agent-keys', async (c) => {
       const id = positive(c.req.param('id'));
       return id ? c.json(await agentKeys.list(c.get('caller'), id)) : c.json({ error: 'not_found' }, 404);
+    });
+    app.get('/v1/installations/:id/agent-models', async (c) => {
+      const id = positive(c.req.param('id'));
+      return id ? c.json(await agentKeys.models(c.get('caller'), id)) : c.json({ error: 'not_found' }, 404);
     });
     app.put('/v1/installations/:id/agent-keys/:name', async (c) => {
       const id = positive(c.req.param('id'));

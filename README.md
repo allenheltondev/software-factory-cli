@@ -68,6 +68,7 @@ the per-user default.
 | `updraft status [--json]` | Worker state, watched repos and checkpoints, agents, queue counts, active runs, recent jobs and errors. Works offline |
 | `updraft doctor [--json]` | Check Node, config, state, Git, `gh`, GitHub access (with `github.app`: the App's key, its installation on each repository and the permissions it grants), labels and each enabled agent in the current environment, the way a live run starts it (its `command` and `env`) |
 | `updraft agents [--json] [--deep]` | List Claude Code, Codex and Kiro on this machine: path, version, sign-in status and platform support. `--deep` sends one short prompt to each usable agent (uses tokens) |
+| `updraft models kiro [--json]` | List the models the installed, signed-in Kiro CLI offers this account (`kiro-cli chat --list-models`; sends no prompt). `updraft configure` offers them in a picker and saves the choice as `agents.<name>.model` |
 | `updraft retry JOB_ID` | Requeue a failed, interrupted or canceled job |
 | `updraft publish RUN_ID` | Push the branch of a succeeded live run and open its PR, or finish a publication that failed part-way. Never opens a second PR or comment. See [docs/publication.md](docs/publication.md) |
 | `updraft reviews [--json] [--limit N]` | For each PR Updraft published (newest first, default 20), show its head SHA and the current result from an outside reviewer: blockers yes/no, reviewer and link, or "no review for this head" / "not reviewed". Read-only: it changes neither the state database nor GitHub. See [docs/review-result.md](docs/review-result.md) |
@@ -132,6 +133,7 @@ repositories:
 | `agents.<name>.enabled` | `true` | Disabled agents are never chosen |
 | `agents.<name>.maxConcurrent` | `1` | Per-agent cap across all pools and repos, 1-32 |
 | `agents.<name>.command` | found by discovery | Live mode: the agent CLI to run. An absolute path, a path relative to the config file's directory, or a name looked up on `PATH`. Windows npm `.cmd` shims are resolved to the real executable or Node entry point. With `container`, a name or path inside the image, used as written |
+| `agents.<name>.model` | the CLI's default | Live mode: the model the agent CLI runs, passed as its own model option (`--model`); see [model profiles](docs/agents/profiles.md). For Kiro, `updraft configure` lists the models your account can use |
 | `agents.<name>.args` | none | Live mode: extra arguments for the agent CLI; the adapter places them where its CLI takes options |
 | `agents.<name>.env` | none | Live mode: environment variables for the agent process, on top of the worker's. Not for secrets such as `KIRO_API_KEY`; see [Agent credentials](docs/background-operation.md#agent-credentials). With `container`, set inside the container |
 | `agents.<name>.container.image` | none | Live mode: run this agent, and the action's `verify` commands, in a container from this image instead of on the host (see [Isolating agents](docs/isolation.md)). The image must contain the agent CLI, `git` and the repository's toolchain, and must already be present locally; a run never pulls. Not supported on native Windows (use WSL2) |

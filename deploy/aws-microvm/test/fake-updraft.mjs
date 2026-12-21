@@ -28,6 +28,19 @@ const home = process.env.UPDRAFT_HOME ?? '';
 /** The schema version this "CLI" supports; a database with a higher one is refused. */
 const SCHEMA_VERSION = 3;
 
+// models: `updraft models <adapter> --json` prints FAKE_UPDRAFT_MODELS (from the job's agent
+// keys); without it, an Updraft that has no such command. FAKE_UPDRAFT_MODELS_RECORD receives
+// { args, hasKiroKey }.
+if (args[0] === 'models') {
+  if (process.env.FAKE_UPDRAFT_MODELS_RECORD) fs.writeFileSync(process.env.FAKE_UPDRAFT_MODELS_RECORD, JSON.stringify({ args, hasKiroKey: Boolean(process.env.KIRO_API_KEY) }));
+  if (process.env.FAKE_UPDRAFT_MODELS === undefined) {
+    console.error("error: unknown command 'models'");
+    process.exit(1);
+  }
+  console.log(process.env.FAKE_UPDRAFT_MODELS);
+  process.exit(0);
+}
+
 if (args[0] === 'validate') {
   let report;
   try {

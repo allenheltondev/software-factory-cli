@@ -1,6 +1,7 @@
 import type { Caller } from '../caller.js';
 import { FlowError, type GitHubFlows } from '../flows/github.js';
-import type { DispatchRefusal, Store } from '../store/store.js';
+import type { AgentModels, DispatchRefusal, Store } from '../store/store.js';
+import { SUPPORTED_AGENT_KEY_ENV } from './agents.js';
 import { AGENT_KEY_NAMES, removeAgentKey, setAgentKey, type SecretsPort } from './agent-keys.js';
 import type { KeyChecker } from './key-check.js';
 import { keysOfRules, type BundleKeys } from './key-needs.js';
@@ -26,6 +27,51 @@ export interface AgentKeysView {
   keys: AgentKeyView[];
   /** Launches refused recently, and why (a key not set is one reason). */
   refusals: DispatchRefusal[];
+}
+
+/** Providers whose CLI lists the models a key may use; jobs report the list (agentModelsOf in broker.ts). */
+export const MODEL_LISTING_PROVIDERS = ['kiro'] as const;
+
+export interface AgentModelsView {
+  provider: string;
+  /** Whether the installation has this provider's key set: jobs list models only with it. */
+  keyConfigured: boolean;
+  /** Model ids, in the CLI's order; empty until a job has listed them. */
+  models: string[];
+  /** The one the CLI marked as its default: what runs when an agent sets no model. */
+  defaultModel?: string;
+  cliVersion?: string;
+  /** When the job that listed them finished. */
+  seenAt?: string;
+  jobId?: string;
+  /** Whether the list was made with the key set now; false: an earlier or removed key's. */
+  listedWithCurrentKey?: boolean;
+  /** What to know before relying on the list. */
+  note: string;
+}
+
+/** One provider's model listing as a member sees it. Pure. */
+export function agentModelsView(provider: string, listed: AgentModels | undefined, key: { updatedAt: string } | undefined): AgentModelsView {
+  const out: AgentModelsView = { provider, keyConfigured: key !== undefined, models: listed?.models ?? [], note: '' };
+  if (listed) {
+    if (listed.defaultModel) out.defaultModel = listed.defaultModel;
+    if (listed.cliVersion) out.cliVersion = listed.cliVersion;
+    out.seenAt = listed.seenAt;
+    out.jobId = listed.jobId;
+  }
+  const env = SUPPORTED_AGENT_KEY_ENV[provider as keyof typeof SUPPORTED_AGENT_KEY_ENV] ?? provider;
+  if (!listed) {
+    out.note = `No job has listed ${provider} models yet. The list is recorded after a job finishes with ${env} set${key ? '' : ' (it is not set)'}; until then, type the model id.`;
+    return out;
+  }
+  // The key version the list was made with: a row from before versions were kept has only seenAt.
+  out.listedWithCurrentKey = key !== undefined && key.updatedAt <= (listed.keyUpdatedAt || listed.seenAt);
+  out.note = !key
+    ? `Listed with a ${env} that has since been removed. Set the key; the next job refreshes the list.`
+    : !out.listedWithCurrentKey
+      ? `Listed with an earlier ${env}: the current key may allow other models. The next job refreshes the list.`
+      : `As the ${provider} CLI listed them for this installation's current key after its last job. Any id it accepts can be set; an agent without a model uses the CLI's default.`;
+  return out;
 }
 
 export interface AgentKeyServiceDeps {
@@ -76,6 +122,16 @@ export function createAgentKeyService({ store, github, secrets, check, bundleKey
   const member = (caller: Caller, installationId: number) => github.configContext(caller, installationId);
 
   return {
+    /** The models each listing provider's key may use, as the last job saw them. Members only. */
+    async models(caller: Caller, installationId: number): Promise<{ models: AgentModelsView[] }> {
+      await github.member(caller, installationId);
+      const [listed, metas] = await Promise.all([store.listAgentModels(installationId), store.listAgentKeyMeta(installationId)]);
+      return {
+        models: MODEL_LISTING_PROVIDERS.map((provider) =>
+          agentModelsView(provider, listed.find((m) => m.adapter === provider), metas.find((m) => m.name === SUPPORTED_AGENT_KEY_ENV[provider])),
+        ),
+      };
+    },
     async list(caller: Caller, installationId: number): Promise<AgentKeysView> {
       // The cheap membership check: nothing here needs GitHub.
       await github.member(caller, installationId);

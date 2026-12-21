@@ -218,3 +218,166 @@ describe('buildAgentChoices / suggestedPools', () => {
     expect(suggestedPools(pools, new Set())).toEqual({ pools: ['a', 'b'], hidden: [] });
   });
 });
+
+describe('configure: Kiro model picker', () => {
+  const KIRO_MODELS = {
+    models: [
+      { id: 'claude-sonnet-4.5', label: 'Claude Sonnet 4.5', isDefault: true },
+      { id: 'claude-haiku-4.5', label: 'Claude Haiku 4.5' },
+    ],
+  };
+
+  function existingConfig(mutate: (c: ReturnType<typeof seedConfig>) => void = () => undefined) {
+    const base = upsertRepoWorkflow(seedConfig('allen'), { id: 1, fullName: 'o/a' }, buildWorkflow({ label: 'go', action: 'implement-issue', pool: 'general' })).config;
+    mutate(base);
+    const ctx0 = fakeContext();
+    writeFileSync(ctx0.paths.configFile, stringify(base));
+    return ctx0.paths.configDir;
+  }
+
+  it('offers the models Kiro lists and saves the choice as agents.kiro.model', async () => {
+    const home = existingConfig();
+    let modelPrompt: { options: Array<{ value: string; label: string; hint?: string }>; initialValue: string } | undefined;
+    const { p, shown, remaining } = scripted([
+      { method: 'multiselect', value: ['claude', 'kiro'] },
+      {
+        method: 'searchSelect',
+        expect: /Model for kiro/,
+        value: (o: typeof modelPrompt) => {
+          modelPrompt = o;
+          return 'claude-haiku-4.5';
+        },
+      },
+      { method: 'searchMultiselect', value: [1] },
+      { method: 'select', value: 'keep' },
+      { method: 'confirm', expect: /Save to/, value: true },
+    ]);
+    const asked: string[] = [];
+    const ctx = fakeContext({
+      home,
+      isTTY: true,
+      api: fakeApi({ repos: [fakeRepo('o/a', 1)] }),
+      prompter: p,
+      listModels: async (adapter) => (asked.push(adapter), KIRO_MODELS),
+    });
+    expect(await configureCommand(ctx)).toBe(EXIT.OK);
+    expect(remaining).toEqual([]);
+    expect(asked).toEqual(['kiro']);
+    expect(modelPrompt!.options.map((o) => o.label)).toEqual(['CLI default', 'claude-sonnet-4.5', 'claude-haiku-4.5', 'Type a model id…']);
+    expect(modelPrompt!.options[0]!.hint).toMatch(/defaults to claude-sonnet-4.5/);
+    expect(modelPrompt!.initialValue).toBe('\u0000cli-default');
+    const cfg = parse(readFileSync(ctx.paths.configFile, 'utf8'));
+    expect(cfg.agents.kiro.model).toBe('claude-haiku-4.5');
+    expect(shown.find((s) => s.startsWith('note Changes'))).toContain('agent kiro changed');
+  });
+
+  it('starts from the configured model, and "CLI default" removes it', async () => {
+    const home = existingConfig((c) => (c.agents.kiro!.model = 'retired-model'));
+    let modelPrompt: { options: Array<{ value: string; hint?: string }>; initialValue: string } | undefined;
+    const { p } = scripted([
+      { method: 'multiselect', value: ['claude', 'kiro'] },
+      { method: 'searchSelect', expect: /Model for kiro/, value: (o: typeof modelPrompt) => ((modelPrompt = o), '\u0000cli-default') },
+      { method: 'searchMultiselect', value: [1] },
+      { method: 'select', value: 'keep' },
+      { method: 'confirm', expect: /Save to/, value: true },
+    ]);
+    const ctx = fakeContext({ home, isTTY: true, api: fakeApi({ repos: [fakeRepo('o/a', 1)] }), prompter: p, listModels: async () => KIRO_MODELS });
+    expect(await configureCommand(ctx)).toBe(EXIT.OK);
+    expect(modelPrompt!.initialValue).toBe('retired-model');
+    expect(modelPrompt!.options.find((o) => o.value === 'retired-model')?.hint).toMatch(/not in the CLI's list/);
+    expect(parse(readFileSync(ctx.paths.configFile, 'utf8')).agents.kiro.model).toBeUndefined();
+  });
+
+  it('lets the person type an id when the listing fails', async () => {
+    const home = existingConfig();
+    const { p, shown } = scripted([
+      { method: 'multiselect', value: ['claude', 'kiro'] },
+      { method: 'searchSelect', expect: /Model for kiro/, value: '\u0000custom' },
+      {
+        method: 'text',
+        expect: /Model id for kiro/,
+        value: (o: { validate: (v: string) => string | undefined }) => (expect(o.validate('--bad')).toMatch(/must not start/), ' my-model '),
+      },
+      { method: 'searchMultiselect', value: [1] },
+      { method: 'select', value: 'keep' },
+      { method: 'confirm', expect: /Save to/, value: true },
+    ]);
+    const ctx = fakeContext({
+      home,
+      isTTY: true,
+      api: fakeApi({ repos: [fakeRepo('o/a', 1)] }),
+      prompter: p,
+      listModels: async () => ({ models: [], error: 'could not list models (it exited with code 1)' }),
+    });
+    expect(await configureCommand(ctx)).toBe(EXIT.OK);
+    expect(shown).toContain('warn: kiro: could not list models (it exited with code 1). You can still type a model id.');
+    expect(parse(readFileSync(ctx.paths.configFile, 'utf8')).agents.kiro.model).toBe('my-model');
+  });
+
+  it('uses the configured command: a Kiro agent missing from default discovery but working at agents.kiro.command gets the picker', async () => {
+    const home = existingConfig((c) => (c.agents.kiro!.command = './bin/kiro-cli'));
+    const custom = { file: '/cfg/bin/kiro-cli', args: [] };
+    const { p, remaining } = scripted([
+      { method: 'multiselect', expect: /Enabled agents/, value: ['claude', 'kiro'] },
+      { method: 'searchSelect', expect: /Model for kiro/, value: 'claude-haiku-4.5' },
+      { method: 'searchMultiselect', value: [1] },
+      { method: 'select', value: 'keep' },
+      { method: 'confirm', expect: /Save to/, value: true },
+    ]);
+    const launches: unknown[] = [];
+    const ctx = fakeContext({ home, isTTY: true, api: fakeApi({ repos: [fakeRepo('o/a', 1)] }), prompter: p, listModels: async (_a, launch) => (launches.push(launch), KIRO_MODELS) });
+    const discovered: unknown[] = [];
+    ctx.discoverAgents = async (opts) => {
+      discovered.push(opts ?? {});
+      if (opts?.command) return [fakeAgentReport('kiro', { launch: custom, configuredCommand: true })];
+      return [fakeAgentReport('claude'), missingAgentReport('kiro'), fakeAgentReport('codex')];
+    };
+    expect(await configureCommand(ctx)).toBe(EXIT.OK);
+    expect(remaining).toEqual([]);
+    expect(discovered).toContainEqual({ adapters: ['kiro'], command: './bin/kiro-cli', baseDir: ctx.paths.configDir });
+    expect(launches).toEqual([custom]);
+    expect(parse(readFileSync(ctx.paths.configFile, 'utf8')).agents.kiro).toMatchObject({ command: './bin/kiro-cli', model: 'claude-haiku-4.5' });
+  });
+
+  it('skips the picker when the configured command does not work, even if default discovery finds Kiro', async () => {
+    const home = existingConfig((c) => (c.agents.kiro!.command = './bin/missing-kiro'));
+    const { p, remaining } = scripted([
+      { method: 'multiselect', value: ['claude', 'kiro'] },
+      { method: 'searchMultiselect', value: [1] },
+      { method: 'select', value: 'keep' },
+      { method: 'confirm', expect: /Save to/, value: false },
+    ]);
+    const listed: unknown[] = [];
+    const ctx = fakeContext({ home, isTTY: true, api: fakeApi({ repos: [fakeRepo('o/a', 1)] }), prompter: p, listModels: async (a) => (listed.push(a), KIRO_MODELS) });
+    ctx.discoverAgents = async (opts) => (opts?.command ? [missingAgentReport('kiro')] : [fakeAgentReport('claude'), fakeAgentReport('kiro'), fakeAgentReport('codex')]);
+    expect(await configureCommand(ctx)).toBe(EXIT.OK);
+    expect(remaining).toEqual([]);
+    expect(listed).toEqual([]);
+  });
+
+  it('leaves a model set in args alone and skips disabled or unusable Kiro agents', async () => {
+    const home = existingConfig((c) => (c.agents.kiro!.args = ['--model', 'pinned']));
+    const { p, shown, remaining } = scripted([
+      { method: 'multiselect', value: ['claude', 'kiro'] },
+      { method: 'searchMultiselect', value: [1] },
+      { method: 'select', value: 'keep' },
+      { method: 'confirm', expect: /Save to/, value: true },
+    ]);
+    const ctx = fakeContext({ home, isTTY: true, api: fakeApi({ repos: [fakeRepo('o/a', 1)] }), prompter: p, listModels: async () => KIRO_MODELS });
+    expect(await configureCommand(ctx)).toBe(EXIT.OK);
+    expect(remaining).toEqual([]);
+    expect(shown.some((s) => /kiro: model "pinned" is set in agents.kiro.args/.test(s))).toBe(true);
+
+    const { p: p2, remaining: r2 } = scripted([
+      { method: 'multiselect', value: ['claude'] },
+      { method: 'searchMultiselect', value: [1] },
+      { method: 'select', value: 'keep' },
+      { method: 'confirm', expect: /Save to/, value: false },
+    ]);
+    const listed: string[] = [];
+    const ctx2 = fakeContext({ home: existingConfig(), isTTY: true, api: fakeApi({ repos: [fakeRepo('o/a', 1)] }), prompter: p2, listModels: async (a) => (listed.push(a), KIRO_MODELS) });
+    expect(await configureCommand(ctx2)).toBe(EXIT.OK);
+    expect(r2).toEqual([]);
+    expect(listed).toEqual([]);
+  });
+});

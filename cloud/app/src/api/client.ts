@@ -220,6 +220,19 @@ export interface McpKeysView {
   maxDays: number;
 }
 
+/** One provider's model list (GET /installations/:id/agent-models): the ids its key may use, as the last job listed them. */
+export interface AgentModelsView {
+  provider: string;
+  keyConfigured: boolean;
+  models: string[];
+  defaultModel?: string;
+  cliVersion?: string;
+  seenAt?: string;
+  jobId?: string;
+  listedWithCurrentKey?: boolean;
+  note: string;
+}
+
 export interface AgentKeysView {
   keys: AgentKeyView[];
   refusals: { at: string; deliveryId: string; repository: string; issue: number; reason: string }[];
@@ -1114,6 +1127,7 @@ export function createApiClient({ getToken, onUnauthorized, fetch: fetchImpl = (
     setPackageRegistries: (installationId: number, hosts: string[], version: number) =>
       request<PackageRegistriesView>(`/installations/${installationId}/package-registries`, { method: 'PUT', body: JSON.stringify({ hosts, version }) }),
     agentKeys: (installationId: number) => request<AgentKeysView>(`/installations/${installationId}/agent-keys`),
+    agentModels: (installationId: number) => request<{ models: AgentModelsView[] }>(`/installations/${installationId}/agent-models`),
     /** The key is sent once and never comes back. */
     setAgentKey: (installationId: number, name: string, value: string) =>
       request<AgentKeysView>(`/installations/${installationId}/agent-keys/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify({ value }) }),

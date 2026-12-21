@@ -133,6 +133,11 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
     description: "Which agent API keys are set, when each was last rotated and last used OK or refused. Never a key's value; keys are set only in the console.",
     run: async ({ installation_id }) => get(`${await base(installation_id)}/agent-keys`),
   });
+  r.register('config', 'get_agent_models', {
+    title: 'Models agents can use', annotations: READ, input: { installation_id: installationId },
+    description: "The model ids each provider's key may use, for an agent's model in set_agent. Kiro: as kiro-cli listed them for this installation's KIRO_API_KEY after its last job (seenAt), with the CLI's default; empty until a Kiro job has run with the key. Read the note before relying on it.",
+    run: async ({ installation_id }) => get(`${await base(installation_id)}/agent-models`),
+  });
   r.register('config', 'get_telemetry', {
     title: 'Telemetry settings', annotations: READ, input: { installation_id: installationId },
     description: "Where agents' traces go, whether a key is set, whether prompt content is captured, and the last export.",
@@ -156,7 +161,7 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
     input: {
       installation_id: installationId, name: name('agent'),
       provider: provider.optional().describe('Required to create one. Changing it clears the model and effort'),
-      model: z.string().max(100).optional().describe("Passed to the agent's CLI as its model; an empty string: the CLI's default"),
+      model: z.string().max(100).optional().describe("Passed to the agent's CLI as its model; an empty string: the CLI's default. For Kiro, get_agent_models lists the ids this installation's key may use"),
       effort: z.string().max(100).optional().describe('Reasoning effort, such as low, medium or high; an empty string: the default'),
       enabled: z.boolean().optional().describe('false: never chosen, and its API key is not needed'),
       ...confirmShape,

@@ -8,7 +8,7 @@ import { OFF_SWITCH, type KillSwitch } from '../jobs/kill-switch.js';
 import { workflowIsPaused } from '../jobs/stop.js';
 import { dayOf, isTerminated, unusedTime, type ThrottleNotice } from '../jobs/quotas.js';
 import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf, type JobTelemetryDescriptor, type JobTelemetrySnapshot } from '../jobs/lifecycle.js';
-import { isFailure, type Job, type JobFinishDetail, type Store, type TelemetrySettings } from '../store/store.js';
+import { isFailure, type AgentModels, type Job, type JobFinishDetail, type Store, type TelemetrySettings } from '../store/store.js';
 import { AGENT_KEY_NAMES, UNCHECKED_AGENT_KEYS, agentKeyMetaSecretName, agentKeySecretName, agentKeySecretPrefix } from '../tenants/agent-keys.js';
 import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 // Not from publish.ts, which pulls in the CLI's validator.
@@ -389,6 +389,29 @@ export function createBroker(deps: BrokerDeps) {
           log({ jobId: job.jobId, warning: `could not record the key use: ${(err as Error)?.name}` }),
         );
       }
+      // The models the job's agent keys may use, as their CLIs listed them after the job: kept per
+      // installation for its console and MCP server. Only for a key the job was handed, only for a
+      // tenant still installed, and only while the key is the value the job ran with: a key rotated
+      // after the job started is a newer value its listing says nothing about (as for the key's
+      // use). Each listing is kept with that key version. Best effort, like the key's use.
+      const listed = agentModelsOf(detail, job.agentKeys ?? []);
+      const startedAt = job.startedAt;
+      if (listed.length && startedAt !== undefined) {
+        const tenant = await deps.store.getTenant(job.installationId).catch(() => null);
+        if (tenant && tenant.disabledReason !== 'uninstalled') {
+          const seenAt = new Date(now()).toISOString();
+          await Promise.all(listed.map(async (m) => {
+            const key = await deps.store.getAgentKeyMeta(job.installationId, SUPPORTED_AGENT_KEY_ENV[m.adapter as keyof typeof SUPPORTED_AGENT_KEY_ENV]);
+            if (!key || !(Date.parse(key.updatedAt) <= startedAt)) {
+              log({ jobId: job.jobId, warning: `not recording the ${m.adapter} models: the key was removed or rotated after the job started` });
+              return;
+            }
+            await deps.store.recordAgentModels(job.installationId, { ...m, seenAt, jobId: job.jobId, keyUpdatedAt: key.updatedAt });
+          })).catch((err: unknown) =>
+            log({ jobId: job.jobId, warning: `could not record the agent models: ${(err as Error)?.name}` }),
+          );
+        }
+      }
       return { ok: true, finished: true };
     }
 
@@ -533,6 +556,37 @@ function telemetrySnapshotNow(t: TelemetrySettings | null, installationId: numbe
   };
   const links = linkDestinationOf(t);
   return { descriptor, ...(links ? { links } : {}) };
+}
+
+/** Adapters whose CLI lists models for a job's key (the runner's `updraft models`). */
+const LISTED_ADAPTERS = new Set(['kiro']);
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@/+-]{0,127}$/;
+const MAX_MODELS = 200;
+
+/**
+ * The model listings a runner reported (`detail.agentModels`: `{ kiro: { models, defaultModel?,
+ * version? } }`), each checked: an adapter that lists models and whose key the job was handed
+ * (`agentKeys`), at most MAX_MODELS ids of model-id shape. Nothing else of the runner's is kept.
+ */
+export function agentModelsOf(raw: unknown, agentKeys: readonly string[]): Omit<AgentModels, 'seenAt' | 'jobId' | 'keyUpdatedAt'>[] {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return [];
+  const all = (raw as Record<string, unknown>).agentModels;
+  if (typeof all !== 'object' || all === null || Array.isArray(all)) return [];
+  const out: Omit<AgentModels, 'seenAt' | 'jobId' | 'keyUpdatedAt'>[] = [];
+  for (const [adapter, value] of Object.entries(all)) {
+    if (!LISTED_ADAPTERS.has(adapter) || !Object.hasOwn(SUPPORTED_AGENT_KEY_ENV, adapter)) continue;
+    if (!agentKeys.includes(SUPPORTED_AGENT_KEY_ENV[adapter as keyof typeof SUPPORTED_AGENT_KEY_ENV])) continue;
+    if (typeof value !== 'object' || value === null) continue;
+    const v = value as Record<string, unknown>;
+    if (!Array.isArray(v.models)) continue;
+    const models = [...new Set(v.models.filter((m): m is string => typeof m === 'string' && MODEL_ID.test(m)))].slice(0, MAX_MODELS);
+    if (!models.length) continue;
+    const entry: Omit<AgentModels, 'seenAt' | 'jobId' | 'keyUpdatedAt'> = { adapter, models };
+    if (typeof v.defaultModel === 'string' && models.includes(v.defaultModel)) entry.defaultModel = v.defaultModel;
+    if (typeof v.version === 'string' && /^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$/.test(v.version)) entry.cliVersion = v.version;
+    out.push(entry);
+  }
+  return out;
 }
 
 export function finishDetail(job: Pick<Job, 'repository' | 'benchmarkHiddenTests' | 'benchmarkValidation'>, raw: unknown): JobFinishDetail | undefined {

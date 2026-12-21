@@ -400,6 +400,29 @@ export interface RegistryPolicy {
   version?: number;
 }
 
+/**
+ * The models an agent CLI listed for an installation's key, as a job's runner saw them after the
+ * job (`updraft models <adapter> --json`): the last list seen per adapter. Kiro only, for now: the
+ * other providers' keys reach their own model APIs.
+ */
+export interface AgentModels {
+  adapter: string;
+  /** Model ids, in the CLI's order. */
+  models: string[];
+  /** The one the CLI marked as its default. */
+  defaultModel?: string;
+  /** The CLI's version, when it said. */
+  cliVersion?: string;
+  /** When the job that listed them finished (ISO). */
+  seenAt: string;
+  jobId: string;
+  /**
+   * The version of the key they were listed with: the key's `updatedAt` ("last rotated") when the
+   * job used it. A listing made with an older key never replaces one made with a newer key.
+   */
+  keyUpdatedAt: string;
+}
+
 export interface TelemetryExport {
   at: string;
   jobId: string;
@@ -761,6 +784,13 @@ export interface Store {
   putRegistryPolicy(installationId: number, policy: RegistryPolicy, expected: number): Promise<'stored' | 'conflict' | 'uninstalled'>;
   /** How a job's export went; nothing when telemetry was never set up. */
   recordTelemetryExport(installationId: number, result: TelemetryExport): Promise<void>;
+  /**
+   * Keeps a job's model listing for an adapter, unless the one kept was made with a newer key
+   * (keyUpdatedAt), or with the same key by a job that finished later (seenAt).
+   */
+  recordAgentModels(installationId: number, models: AgentModels): Promise<void>;
+  /** The last model listing of each adapter, by adapter name. */
+  listAgentModels(installationId: number): Promise<AgentModels[]>;
   recordRefusal(installationId: number, refusal: DispatchRefusal): Promise<void>;
   /** Newest first. */
   listRefusals(installationId: number, limit: number): Promise<DispatchRefusal[]>;
@@ -1001,6 +1031,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
   const keys = new Map<string, AgentKeyMeta>();
   const telemetry = new Map<number, TelemetrySettings>();
   const registries = new Map<number, RegistryPolicy>();
+  const agentModels = new Map<string, AgentModels>();
   const refusals: { id: number; r: DispatchRefusal }[] = [];
   const deliveries2: { id: number; d: DeliveryRecord }[] = [];
   const casePins = new Map<string, string>();
@@ -1592,6 +1623,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       for (const k of [...keys.keys()]) if (k.startsWith(`${id}/`)) keys.delete(k);
       telemetry.delete(id);
       registries.delete(id);
+      for (const k of [...agentModels.keys()]) if (k.startsWith(`${id}/`)) agentModels.delete(k);
       for (let i = refusals.length - 1; i >= 0; i--) if (refusals[i]!.id === id) refusals.splice(i, 1);
       for (let i = deliveries2.length - 1; i >= 0; i--) if (deliveries2[i]!.id === id) deliveries2.splice(i, 1);
       for (const m of [slots, days, months]) for (const k of [...m.keys()]) if (k.startsWith(`${id}/`)) m.delete(k);
@@ -1631,6 +1663,16 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     async recordTelemetryExport(id, result) {
       const t = telemetry.get(id);
       if (t) telemetry.set(id, { ...t, lastExport: { ...result } });
+    },
+    async recordAgentModels(id, m) {
+      const k = `${id}/${m.adapter}`;
+      const kept = agentModels.get(k);
+      if (!tenants.has(id)) return;
+      if (kept && (kept.keyUpdatedAt > m.keyUpdatedAt || (kept.keyUpdatedAt === m.keyUpdatedAt && kept.seenAt > m.seenAt))) return;
+      agentModels.set(k, structuredClone(m));
+    },
+    async listAgentModels(id) {
+      return [...agentModels.entries()].filter(([k]) => k.startsWith(`${id}/`)).map(([, v]) => structuredClone(v)).sort((a, b) => a.adapter.localeCompare(b.adapter));
     },
     async listRefusals(id, limit) {
       return refusals.filter((x) => x.id === id).map((x) => ({ ...x.r })).sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);

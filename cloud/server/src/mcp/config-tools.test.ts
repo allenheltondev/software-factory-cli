@@ -240,3 +240,39 @@ describe('config tools', () => {
     expect(data(await client.callTool({ name: 'set_allowed_actors', arguments: { add: ['pat'] } }))).toMatchObject({ changed: false });
   });
 });
+
+describe('get_agent_models', () => {
+  it('returns the Kiro models the last job listed for the installation, through the console route, to config:read', async () => {
+    const { createMemoryStore } = await import('../store/store.js');
+    const { createAgentKeyService } = await import('../tenants/agent-key-service.js');
+    const store = createMemoryStore();
+    await store.putTenantWithMember({ installationId: 7, accountId: 1, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '', createdBy: 's' },
+      { installationId: 7, sub: 'user-1', role: 'owner', githubUserId: 1, githubLogin: 'pat', addedAt: '' });
+    await store.putAgentKeyMeta(7, { name: 'KIRO_API_KEY', updatedAt: '2026-12-01T00:00:00.000Z', updatedBy: 'pat' });
+    const member = vi.fn(async () => ({ tenant: { status: 'active' }, summary: { role: 'owner' }, githubLogin: 'pat' }));
+    const agentKeys = createAgentKeyService({ store, github: { member, configContext: member } as never, secrets: { put: async () => undefined, remove: async () => undefined }, check: async () => 'unchecked' });
+    const github = { status: async () => ({ configured: true, linked: null, tenants: [{ installationId: 7, accountLogin: 'acme', accountType: 'Organization', status: 'active', role: 'owner' }] }) } as unknown as GitHubFlows;
+    const keys = createMemoryMcpKeyStore();
+    const app = createApp({ resolveCaller: () => null, github, agentKeys, mcp: { keys, allowedOrigins: [], directory: { mayUse: async () => true }, now: () => NOW, log: () => undefined } });
+    const m = mintMcpKey();
+    await keys.put({ keyId: m.keyId, label: 'laptop', scopes: ['config:read'], prefix: m.prefix, hash: m.hash, userSub: 'user-1', username: 'pat',
+      createdAt: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 86_400_000).toISOString() }, MAX_MCP_KEYS);
+    const client = new Client({ name: 'test', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL('http://updraft.test/api/mcp'), {
+      requestInit: { headers: { authorization: `Bearer ${m.plaintext}` } },
+      fetch: async (input, init) => app.fetch(new Request(input as string | URL, init)),
+    }));
+
+    const before = data(await client.callTool({ name: 'get_agent_models', arguments: {} })) as { models: Array<Record<string, unknown>> };
+    expect(before.models).toEqual([expect.objectContaining({ provider: 'kiro', keyConfigured: true, models: [], note: expect.stringMatching(/No job has listed kiro models yet/) })]);
+
+    await store.recordAgentModels(7, { adapter: 'kiro', models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: '2026-12-10T00:00:00.000Z', jobId: 'job_k1', keyUpdatedAt: '2026-12-01T00:00:00.000Z' });
+    const after = data(await client.callTool({ name: 'get_agent_models', arguments: {} })) as { models: Array<Record<string, unknown>> };
+    expect(after.models).toEqual([{ provider: 'kiro', keyConfigured: true, models: ['auto', 'claude-sonnet-4.5'], defaultModel: 'auto', cliVersion: '3.5.0', seenAt: '2026-12-10T00:00:00.000Z', jobId: 'job_k1', listedWithCurrentKey: true, note: expect.stringMatching(/as the kiro CLI listed them/i) }]);
+
+    // A key rotated after the listing: the note says the list may be out of date.
+    await store.putAgentKeyMeta(7, { name: 'KIRO_API_KEY', updatedAt: '2026-12-15T00:00:00.000Z', updatedBy: 'pat' });
+    const rotated = data(await client.callTool({ name: 'get_agent_models', arguments: {} })) as { models: Array<{ note: string; listedWithCurrentKey: boolean }> };
+    expect(rotated.models[0]).toMatchObject({ listedWithCurrentKey: false, note: expect.stringMatching(/with an earlier KIRO_API_KEY/) });
+  });
+});

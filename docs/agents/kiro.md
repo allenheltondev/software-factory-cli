@@ -92,8 +92,6 @@ agents:
   kiro:
     args:
       - --trust-tools=read_file,grep_search   # comma-separated tool ids; others are denied
-      - --model
-      - <model id>                            # see: kiro-cli chat --list-models
 ```
 
 A headless run can't ask for approval, so a tool that isn't trusted is denied, sub-agents'
@@ -105,6 +103,40 @@ than run commands without Kiro's
 [local command sandbox](https://kiro.dev/docs/sandbox/).
 Other flags from the [CLI reference](https://kiro.dev/docs/reference/cli-commands/), such as
 `--model`, `--agent` and `--effort`, pass through unchanged after the adapter's own.
+
+## Model
+
+Kiro uses its own default model unless the agent entry sets one. To pin one, set `model`; the
+worker passes it as `--model <id>` on every run (implementation, review and triage):
+
+```yaml
+agents:
+  kiro:
+    model: claude-sonnet-4.5   # any id from: kiro-cli chat --list-models
+```
+
+`updraft configure` has a picker for this. For each enabled Kiro agent that is installed and
+signed in here, it runs `kiro-cli chat --list-models` (JSON first, then the plain listing), which
+lists the models your account can use and sends no prompt. Pick one, keep **CLI default** to leave
+`model` unset, or type an id when the listing fails or the model you want is not in it. A model
+already set with `--model` in `agents.<name>.args` is left alone; edit the args to change it.
+
+`updraft models kiro` prints the same list (`--json` for one JSON object with the ids, the
+CLI's default and version); it exits 1 with the reason when nothing could be listed.
+
+**Updraft Cloud:** set an agent's model in the console or with the MCP server's `set_agent`. After
+each job that has `KIRO_API_KEY`, the job runner runs `updraft models kiro --json` as the job
+user and reports the ids to the broker, which keeps the last list per installation. The console
+route `GET /v1/installations/:id/agent-models` and the MCP tool `get_agent_models` return it with
+when it was seen, so an assistant can offer the models the installation's key may use. The
+console's Model field for a Kiro agent suggests the same ids (its hint says when they were
+listed); any other id can still be typed. The list
+is empty until a Kiro job has run with the key, and its note says when the key was rotated since.
+A failed listing never fails the job (see [mcp-server.md](../mcp-server.md)).
+
+Kiro does not document the listing's output format, so Updraft reads it leniently. If the picker
+shows no models although `kiro-cli chat --list-models` works in your terminal, type the id and
+report the output format.
 
 Kiro may load project configuration checked into the repository (for example agents, hooks
 and MCP servers under `.kiro/`). Point live mode only at repositories whose
