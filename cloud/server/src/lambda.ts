@@ -137,6 +137,7 @@ const claudeBinding = async (id: number) => {
 };
 /** Codex on a ChatGPT plan (#196): the binding dispatch resolves (resolveCodex), read the same way. */
 const codexBinding = native?.resolveCodex ? async (id: number) => nativeBindingOf(await native.resolveCodex!(id), 'codex') : undefined;
+const subscriptions = { claude: claudeBinding, ...(codexBinding ? { codex: codexBinding } : {}) };
 
 const agentKeyService =
   store && github
@@ -145,6 +146,7 @@ const agentKeyService =
         github,
         secrets: createSecretsManagerPort(),
         check: checkAgentKeyWithProvider(),
+        subscriptions,
         ...(bucket
           ? {
               bundleKeys: createBundleKeys(async (key) => {
@@ -229,7 +231,7 @@ const app = createApp({
         }),
         // A key a subscription stands in for (on every trigger that needs it) is not required.
         ...(bucket ? { config: createConfigService({ store, github, objects, quotas: quotasFromEnv(process.env),
-          subscriptions: { claude: claudeBinding, ...(codexBinding ? { codex: codexBinding } : {}) } }) } : {}),
+          subscriptions }) } : {}),
         readiness: createReadinessService({
           store,
           github,

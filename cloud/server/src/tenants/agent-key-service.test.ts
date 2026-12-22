@@ -8,6 +8,7 @@ import { createAgentKeyService } from './agent-key-service.js';
 import { createBundleKeys } from './key-needs.js';
 import { configPrefix } from './paths.js';
 import type { KeyCheck } from './key-check.js';
+import type { NativeBinding } from './readiness-service.js';
 import { redact, REDACTED, safeMessage } from './redact.js';
 
 const ANTHROPIC = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123';
@@ -97,6 +98,29 @@ describe('agent keys in the console (#70)', () => {
       ['KIRO_API_KEY', false],
       ['MISTRAL_API_KEY', false],
     ]);
+  });
+
+  it('does not require a key a subscription stands in for, connected or not; does when a trigger is kept on it', async () => {
+    const { store } = await setup();
+    const v = await store.createConfigVersion(55, { sha256: 'x', files: ['config.yaml'], publishedBy: 's', publishedAt: '',
+      dispatch: { repositories: { 'acme/web': { id: 9, actors: ['pat'], triggers: [{ label: 'updraft', keys: ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'] }] } } } });
+    await store.markConfigReady(55, v as number);
+    await store.activateConfig(55, v as number);
+    const readiness = vi.fn(async () => 'environment-retiring' as const);
+    const required = async (claude: () => Promise<NativeBinding | undefined>) => {
+      const service = createAgentKeyService({ store, github: { configContext: async () => ({ githubLogin: 'pat' }) as never, member: async () => ({}) as never },
+        secrets: { put: async () => {}, remove: async () => {} }, check: async () => 'valid', subscriptions: { claude } });
+      return (await service.list(caller, 55)).keys.filter((k) => k.required).map((k) => k.name);
+    };
+    const all: NativeBinding = { enabled: true, triggers: [], explicitTriggers: true, all: true, excluded: [], readiness };
+    expect(await required(async () => all)).toEqual(['KIRO_API_KEY']);
+    // Whether the worker is connected is another question, never asked here.
+    expect(readiness).not.toHaveBeenCalled();
+    const both = ['ANTHROPIC_API_KEY', 'KIRO_API_KEY'];
+    expect(await required(async () => ({ ...all, excluded: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }] }))).toEqual(both);
+    expect(await required(async () => ({ ...all, enabled: false }))).toEqual(both);
+    expect(await required(async () => undefined)).toEqual(both);
+    expect(await required(async () => { throw new Error('throttled'); })).toEqual(both);
   });
 
   it('reads what a version from before key needs were recorded requires from its bundle, and shows every key required when it cannot tell', async () => {

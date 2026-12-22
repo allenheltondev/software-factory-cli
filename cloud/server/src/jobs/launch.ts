@@ -14,7 +14,7 @@ import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 import type { BundleKeys } from '../tenants/key-needs.js';
 import { safeMessage } from '../tenants/redact.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
-import { agentLimits, dayOf, launchQuotas, monthOf, pullRequestAgents, workerLimit, type ThrottleNotice } from './quotas.js';
+import { agentLimits, dayOf, installationPage, launchQuotas, monthOf, pullRequestAgents, workerLimit, type ThrottleNotice } from './quotas.js';
 import { TEAM_RUN_LABEL, isTeamRunLabel, type TeamRunIdentity } from '../team-runs/config.js';
 
 export type { ThrottleNotice } from './quotas.js';
@@ -308,6 +308,8 @@ export interface LaunchRequest {
     triggerLabel: string;
     /** Every key the pinned workflow can need (its team's and its reviewer's). */
     agentKeys: string[];
+    /** The keys among them that only its reviewer needs, never the team: a refusal says whose they are. */
+    reviewerKeys?: string[];
     /** Every agent that workflow can run, as coder or reviewer: whose concurrency limits the job counts against. */
     agents: string[] };
   installationId: number;
@@ -366,6 +368,8 @@ export interface LaunchResult {
   /** capacity_wait: the named limits the job counts against now, and the version they were read from. */
   holds?: string[];
   configVersion?: number;
+  /** A team run's job refused for a subscription sign-in: the console page where an owner reconnects it. */
+  fixUrl?: string;
   /** launch_failed: the error's class. */
   errorClass?: string;
   /** coalesced: the job of the same pull request this event was folded into. */
@@ -468,7 +472,13 @@ export function createLauncher(deps: LaunchDeps) {
     // jobAgentKeys). `unchecked`: a close, which runs no agent of its own, is never refused for a
     // key; it is still handed its workflow's keys, as run-event may find review work to do in it.
     let decision: { repository: string; repositoryId: number; keys: string[] | null; agents: string[]; unscoped?: true; unchecked?: true; label?: string; issue?: number; pullRequest?: number };
-    const binding = teamRun ? undefined : deps.native?.route.installationId === req.installationId ? deps.native : await deps.resolveNative?.(req.installationId);
+    // A team run's job runs on API keys (docs/team-runs.md), except Claude's when no ANTHROPIC_API_KEY
+    // is set: then its workflow's own Claude routing decides, as it does for the workflow's label.
+    // Read only for a job that needs it, so Claude's subscription never holds up another provider's.
+    const claudeKey = providerKeys('claude').apiKey;
+    const mayUseClaude = !teamRun || (teamRun.agentKeys.includes(claudeKey) &&
+      !(await deps.store.listAgentKeyMeta(req.installationId)).some((k) => k.name === claudeKey));
+    const binding = !mayUseClaude ? undefined : deps.native?.route.installationId === req.installationId ? deps.native : await deps.resolveNative?.(req.installationId);
     const mode = await binding?.mode?.();
     const triggers = binding ? (mode?.triggers ?? legacyNativeTriggers(binding.route)) : [];
     // Codex on a ChatGPT plan (#125): its own session and its own explicit triggers, never legacy ones.
@@ -697,7 +707,7 @@ export function createLauncher(deps: LaunchDeps) {
     // A redelivery of a delivery already parked on a sign-in wait answers with that wait. Claude's
     // wait (every shared session's wait too) is looked up exactly as before; Codex's, from a
     // Codex-only session, where Codex is deployed. A shared wait of a Codex-only job is Codex's.
-    if (!req.resumeClaude && !req.retry) {
+    if (!req.resumeClaude && !req.retry && !teamRun) {
       const sharedWait: NativeProvider = logins.length && !logins.includes('claude') ? 'codex' : 'claude';
       for (const [parkedOn, lookup] of [[binding, 'claude'], [codexBinding, 'codex']] as const) {
         if (!parkedOn || !isManagedWorkerId(parkedOn.route.workerId)) continue;
@@ -733,6 +743,23 @@ export function createLauncher(deps: LaunchDeps) {
       log({ delivery: req.deliveryId, installationId: req.installationId, nativeDispatch: readiness === 'ready' ? 'reuse' : 'wait',
         ...(provider === 'codex' ? { provider } : {}), ...(logins.length > 1 || logins[0] === 'codex' ? { logins } : {}), readiness, ownerAction: readinessAction(readiness), generation: native.route.generation, microvmId: native.route.microvmId, imageVersion: native.route.imageVersion,
         ...(retirement ? { retirementReason: retirement } : {}) });
+    }
+    /** Whose credential a team run's refusal is about: its reviewer is the workflow's, whatever the team runs. */
+    const neededBy = (keys: string[]) => (teamRun && keys.every((k) => teamRun.reviewerKeys?.includes(k)) ? "this team's reviewer" : 'this team');
+    if (teamRun && native && readiness && readiness !== 'ready') {
+      // Never parked: a team run's job is started only by sending the request again.
+      const action = readinessAction(readiness);
+      const who = `${neededBy([claudeKey]).replace('this', 'This')} runs on the ${named} subscription`;
+      if (action === 'wait') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, which is not ready yet (${readiness}): send the request again shortly` });
+      const page = installationPage(s.consoleOrigin, req.installationId);
+      const fixUrl = page && `${page}/${providerKeys(provider).consolePage}`;
+      const why = action === 'reconnect' ? `whose session ended because ${endedWords(readiness, retirement, provider)}`
+        : readiness === 'not-connected' ? 'which is not connected' : 'which is signed out';
+      const message = `${who}, ${why}. Reconnect ${named} ${fixUrl ? `at ${fixUrl}` : 'on the Subscriptions page'}, then send the request again`;
+      await deps.store
+        .recordRefusal(req.installationId, { at: new Date(now()).toISOString(), deliveryId: req.deliveryId, repository: decision.repository, issue: number, reason: message })
+        .catch((err: unknown) => log({ delivery: req.deliveryId, warning: `could not record the refusal: ${(err as Error)?.name}` }));
+      return { ...skip('not_dispatched', { reason: action === 'reconnect' ? 'reconnect_required' : 'sign_in_required', message }), ...(fixUrl ? { fixUrl } : {}) };
     }
     if (native && readiness && readiness !== 'ready') {
       if (isManagedWorkerId(native.route.workerId) && decision.issue !== undefined && !req.resumeClaude && !req.retry && deps.waitForClaude) {
@@ -795,7 +822,7 @@ export function createLauncher(deps: LaunchDeps) {
       const set = new Set((await deps.store.listAgentKeyMeta(req.installationId)).map((k) => k.name));
       const missing = needed.filter((k) => !set.has(k));
       if (missing.length > 0) {
-        return refuse(`${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not set: add ${missing.length > 1 ? 'them' : 'it'} under Agent keys`, { missing });
+        return refuse(`${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not set: add ${missing.length > 1 ? 'them' : 'it'} under Agent keys${teamRun ? ` (${neededBy(missing)} needs ${missing.length > 1 ? 'them' : 'it'})` : ''}`, { missing });
       }
     }
 

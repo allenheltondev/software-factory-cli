@@ -76,7 +76,8 @@ export async function readSubscriptions(lookups: SubscriptionLookups | undefined
   return out;
 }
 
-export async function subscriptionCoverage(read: SubscriptionsRead, rules: DispatchRules): Promise<SubscriptionCoverage> {
+/** `workers: false`: only which keys are covered, without asking any worker whether it is connected (no such warnings). */
+export async function subscriptionCoverage(read: SubscriptionsRead, rules: DispatchRules, { workers = true } = {}): Promise<SubscriptionCoverage> {
   const { bindings, unreadable } = read;
   const out: SubscriptionCoverage = { covered: new Set(), notes: new Map(), warnings: [] };
   for (const provider of PROVIDERS) {
@@ -107,6 +108,7 @@ export async function subscriptionCoverage(read: SubscriptionsRead, rules: Dispa
       continue;
     }
     out.covered.add(apiKey);
+    if (!workers) continue;
     if (binding.unavailable) {
       out.warnings.push({ path: `subscriptions.${provider}`, message: `${binding.unavailable}. Jobs routed to the ${name} subscription wait until it can run them; they are never run on ${apiKey}.` });
       continue;
