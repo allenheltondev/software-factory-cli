@@ -5,6 +5,7 @@ import { SUPPORTED_AGENT_KEY_ENV } from './agents.js';
 import { AGENT_KEY_NAMES, removeAgentKey, setAgentKey, type SecretsPort } from './agent-keys.js';
 import type { KeyChecker } from './key-check.js';
 import { keysOfRules, type BundleKeys } from './key-needs.js';
+import { readSubscriptions, subscriptionCoverage, type SubscriptionLookups } from './subscription-keys.js';
 
 /**
  * A tenant's agent keys in the console (#70), for its members only. Values are write-only:
@@ -15,7 +16,11 @@ import { keysOfRules, type BundleKeys } from './key-needs.js';
 export interface AgentKeyView {
   name: string;
   configured: boolean;
-  /** The active config runs an agent that needs this key: without it no job starts. */
+  /**
+   * The active config runs an agent that needs this key: without it that agent's jobs do not start.
+   * False when a subscription takes every trigger that needs it, connected right now or not: what
+   * those jobs then wait for is a sign-in, never this key.
+   */
   required: boolean;
   lastRotatedAt?: string;
   lastRotatedBy?: string;
@@ -81,16 +86,22 @@ export interface AgentKeyServiceDeps {
   check: KeyChecker;
   /** Reads key needs from the bundle of a version published before they were recorded. */
   bundleKeys?: BundleKeys;
+  /** Each provider's subscription routing, as dispatch reads it. Absent: none deployed. */
+  subscriptions?: SubscriptionLookups;
   now?: () => number;
 }
 
-export function createAgentKeyService({ store, github, secrets, check, bundleKeys, now }: AgentKeyServiceDeps) {
+export function createAgentKeyService({ store, github, secrets, check, bundleKeys, subscriptions, now }: AgentKeyServiceDeps) {
   /** What the active version's enabled repositories need; a version from before #70 from its bundle. */
   async function requiredKeys(installationId: number, active: number | undefined): Promise<string[]> {
     if (active === undefined) return [];
     const version = await store.getConfigVersion(installationId, active, { consistent: true });
     const fromRules = keysOfRules(version?.dispatch);
-    if (fromRules) return fromRules;
+    if (fromRules) {
+      if (!fromRules.length || !subscriptions || !version?.dispatch) return fromRules;
+      const { covered } = await subscriptionCoverage(await readSubscriptions(subscriptions, installationId), version.dispatch, { workers: false });
+      return fromRules.filter((k) => !covered.has(k));
+    }
     const paused = new Set(Object.entries(version!.dispatch!.repositories).filter(([, r]) => r.paused).map(([name]) => name));
     // Unknown (no bundle reader, or a bundle that cannot tell): every key is shown as required,
     // which is what the launcher assumes too (it refuses such a version).

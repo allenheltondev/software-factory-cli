@@ -135,3 +135,32 @@ export async function recordCodexCapability(db: DynamoDBDocumentClient, table: s
   if (!/^[\w.-]{1,64}$/.test(imageVersion) || !/^\d+\.\d+\.\d+$/.test(codexVersion)) throw new Error('Invalid image capability');
   await db.send(new PutCommand({ TableName: table, Item: { ...imageCapabilityKey(imageVersion), imageVersion, codex: true, codexVersion, codexLoginPort: 8082, recordedAt: at.toISOString() } }));
 }
+
+/**
+ * The team run handshake an image version's runner speaks (`teamRunProtocol`, broker.ts `start`), in a
+ * record of its own beside its policy and capabilities (`NATIVE_IMAGE#<version>` / `TEAM_RUNS`). The
+ * image build records it for a version built from a checkout whose runner sends it. A version without
+ * the record (every image built before) is taken not to: the broker refuses a team run's job there,
+ * though the image stays approved for ordinary jobs, which a session retained on it goes on running.
+ * Versions here are the managed image's: never look up another image's (an operator-pinned worker's).
+ */
+export const TEAM_RUN_PROTOCOL = 1;
+export const imageTeamRunKey = (imageVersion: string) => ({ pk: `NATIVE_IMAGE#${imageVersion}`, sk: 'TEAM_RUNS' });
+
+export function createImageTeamRuns(table: string, db = DynamoDBDocumentClient.from(new DynamoDBClient({}))) {
+  // Never taken back, so only a yes is kept.
+  const known = new Set<string>();
+  return async (imageVersion: string): Promise<boolean> => {
+    if (known.has(imageVersion)) return true;
+    const { Item } = await db.send(new GetCommand({ TableName: table, Key: imageTeamRunKey(imageVersion), ConsistentRead: true }));
+    const runs = Item?.imageVersion === imageVersion && Item.protocol === TEAM_RUN_PROTOCOL;
+    if (runs) known.add(imageVersion);
+    return runs;
+  };
+}
+
+/** Records that a verified image version's runner runs team run jobs. Idempotent. */
+export async function recordTeamRunSupport(db: DynamoDBDocumentClient, table: string, imageVersion: string, at = new Date()) {
+  if (!/^[\w.-]{1,64}$/.test(imageVersion)) throw new Error('Invalid image capability');
+  await db.send(new PutCommand({ TableName: table, Item: { ...imageTeamRunKey(imageVersion), imageVersion, protocol: TEAM_RUN_PROTOCOL, recordedAt: at.toISOString() } }));
+}

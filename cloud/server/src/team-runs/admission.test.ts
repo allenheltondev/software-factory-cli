@@ -1,0 +1,176 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { stringify } from 'yaml';
+import { createLauncher, type LaunchDeps, type NativeLaunch, type NativeReadiness } from '../jobs/launch.js';
+import type { NativeMode } from '../native/store.js';
+import { createMemoryStore } from '../store/store.js';
+import { dispatchRules } from '../tenants/dispatch.js';
+import { createTeamRunDispatch, type TeamRunResult } from './team-runs.js';
+
+/**
+ * Which credentials admit each cell of a mixed-provider team run: its own team's and its reviewer's,
+ * and for Claude the subscription when the workflow is routed to it and no ANTHROPIC_API_KEY is set.
+ */
+const TEAMS = ['arm-mistral', 'arm-claude', 'arm-kiro'];
+const PAGE = 'https://updraft.example/installations/55/subscriptions';
+const LABEL = { repositoryId: 9, repository: 'acme/web', label: 'updraft:build' };
+
+describe('team run admission, ANTHROPIC_API_KEY unset', () => {
+  let store: ReturnType<typeof createMemoryStore>;
+  let started: string[];
+  let resolveNative: ReturnType<typeof vi.fn<NonNullable<LaunchDeps['resolveNative']>>>;
+
+  const subscription = (readiness: NativeReadiness, mode: Partial<NativeMode> = { all: true, excluded: [] }): NativeLaunch => ({
+    route: { installationId: 55, workerId: 'managed-55', microvmId: 'mvm-shared', imageVersion: '7', generation: 'gen', controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root' },
+    secret: async () => 'shared-scoped-worker-secret-0123456789',
+    mode: async () => ({ enabled: true, revision: 1, routingVersion: 4, ...mode }),
+    readiness: async () => readiness,
+    retirement: async () => 'idle',
+    teamRuns: async () => 'supported',
+  });
+
+  const run = async (reviewer: 'vibe' | 'claude' = 'vibe', runKey = 'bench:1'): Promise<TeamRunResult[]> => {
+    const published = {
+      version: 1, dispatch: { allowedActors: ['pat'] },
+      agents: { flash: { adapter: 'vibe' }, sonnet: { adapter: 'claude' }, ergo: { adapter: 'kiro' }, critic: { adapter: reviewer, model: 'critic' } },
+      pools: { 'arm-mistral': { agents: ['flash'] }, 'arm-claude': { agents: ['sonnet'] }, 'arm-kiro': { agents: ['ergo'] }, reviewers: { agents: ['critic'] } },
+      actions: { build: { prompt: 'prompts/build.md', reviewPrompt: 'prompts/review.md', revisePrompt: 'prompts/revise.md' } },
+      repositories: { 'acme/web': { id: 9, review: { pool: 'reviewers' },
+        workflows: [{ id: 'build', action: 'build', pool: 'arm-claude', trigger: { event: 'issue.labeled', label: LABEL.label } }] } },
+    };
+    const version = await store.createConfigVersion(55, { sha256: reviewer, files: ['config.yaml'], publishedAt: '', publishedBy: 's',
+      dispatch: dispatchRules(published, { keysFor: () => ['ANTHROPIC_API_KEY'] }) });
+    await store.markConfigReady(55, version as number);
+    await store.activateConfig(55, version as number);
+    const launch = createLauncher({
+      store, resolveNative, log: () => {}, retryDelayMs: 1, imageVersion: async () => '3', putEvent: async () => {},
+      quotas: { concurrentJobs: 20, jobsPerDay: 1000, microvmMinutesPerMonth: 100_000, platformConcurrentJobs: 20 },
+      settings: { region: 'us-east-1', bucket: 'b', imageArn: 'arn:image', executionRoleArn: 'arn:role', ingressConnectorArn: 'arn:in', egressConnectorArn: 'arn:out',
+        logGroup: 'logs', brokerFunctionName: 'broker', consoleOrigin: 'https://updraft.example', maximumDurationSeconds: 10800, watchdogReserveSeconds: 600 },
+      runMicrovm: async (input) => { started.push(input.clientToken); return { microvmId: `mvm-${started.length}` }; },
+    });
+    const out = await createTeamRunDispatch({ installationId: 55, store, launch, readConfig: async () => stringify(published),
+      resolveCommit: async () => 'a'.repeat(40), commitAvailable: async () => true, issueOpenWithMarker: async () => true,
+    })({ repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: TEAMS, runKey });
+    if (!('runs' in out)) throw new Error(JSON.stringify(out));
+    return out.runs;
+  };
+  const dispositions = (runs: TeamRunResult[]) => runs.map((r) => r.disposition);
+
+  beforeEach(async () => {
+    store = createMemoryStore();
+    started = [];
+    resolveNative = vi.fn(async () => undefined);
+    await store.putTenantWithMember(
+      { installationId: 55, accountId: 1, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '', createdBy: 's' },
+      { installationId: 55, sub: 's', role: 'owner', githubUserId: 1, githubLogin: 'pat', addedAt: '' },
+    );
+    for (const name of ['CODEX_API_KEY', 'KIRO_API_KEY', 'MISTRAL_API_KEY']) await store.putAgentKeyMeta(55, { name, updatedAt: 't', updatedBy: 'pat' });
+  });
+
+  const claudeSubscription = (...args: Parameters<typeof subscription>) => resolveNative.mockResolvedValue(subscription(...args));
+
+  it('starts the Mistral and Kiro cells and refuses only the Claude one, to reconnect, while its environment is retired', async () => {
+    claudeSubscription('environment-retiring');
+    const runs = await run();
+    expect(dispositions(runs)).toEqual(['launched', 'not_dispatched', 'launched']);
+    expect(runs[1]).toMatchObject({ team: 'arm-claude', status: 409, reason: 'reconnect_required', fixUrl: PAGE });
+    expect(runs[1]!.message).toBe(`This team runs on the Claude subscription, whose session ended because it was idle for its whole idle limit. Reconnect Claude at ${PAGE}, then send the request again`);
+    expect(await store.listRefusals(55, 10)).toEqual([expect.objectContaining({ reason: runs[1]!.message })]);
+    // Nothing was kept: once reconnected, the same request starts what was refused.
+    claudeSubscription('ready');
+    expect(dispositions(await run())).toEqual(['duplicate', 'launched', 'duplicate']);
+  });
+
+  it('says to reconnect once the retired session is gone, and to send again while a worker is only starting', async () => {
+    claudeSubscription('not-connected');
+    expect((await run())[1]).toMatchObject({ status: 409, reason: 'sign_in_required', fixUrl: PAGE, message: expect.stringMatching(/which is not connected\. Reconnect Claude at/) });
+    claudeSubscription('worker-starting');
+    const starting = (await run())[1]!;
+    expect(starting).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/not ready yet/) });
+    expect(starting).not.toHaveProperty('fixUrl');
+  });
+
+  it('starts every cell with the subscription connected: the Claude one on it, without the key', async () => {
+    claudeSubscription('ready');
+    const runs = await run();
+    expect(dispositions(runs)).toEqual(['launched', 'launched', 'launched']);
+    const [mistral, claude, kiro] = await Promise.all(runs.map((r) => store.getJob(r.jobId!)));
+    expect(claude).toMatchObject({ native: { workerId: 'managed-55' }, agentKeys: ['MISTRAL_API_KEY'], pinnedBaseSha: 'a'.repeat(40), teamRun: { team: 'arm-claude' } });
+    expect(mistral!.native).toBeUndefined();
+    expect(kiro!.native).toBeUndefined();
+    expect(started).toEqual([runs[0]!.jobId, runs[2]!.jobId]);
+  });
+
+  it('refuses the Claude cell for the key when its workflow is kept on the API key', async () => {
+    claudeSubscription('ready', { all: true, excluded: [LABEL] });
+    const runs = await run();
+    expect(dispositions(runs)).toEqual(['launched', 'missing_key', 'launched']);
+    expect(runs[1]).toMatchObject({ status: 409, message: 'ANTHROPIC_API_KEY is not set: add it under Agent keys (this team needs it)' });
+  });
+
+  it('refuses the Claude cell for the key with subscription routing off, or none', async () => {
+    expect(dispositions(await run())).toEqual(['launched', 'missing_key', 'launched']);
+    claudeSubscription('ready', { enabled: false, all: true });
+    expect(dispositions(await run('vibe', 'bench:2'))).toEqual(['launched', 'missing_key', 'launched']);
+  });
+
+  it('holds every cell when the workflow\'s reviewer is Claude, and says it is the reviewer', async () => {
+    const missing = await run('claude');
+    expect(dispositions(missing)).toEqual(['missing_key', 'missing_key', 'missing_key']);
+    expect(missing.map((r) => /\((.*) needs it\)/.exec(r.message!)![1])).toEqual(["this team's reviewer", 'this team', "this team's reviewer"]);
+    claudeSubscription('environment-retiring');
+    const retired = await run('claude', 'bench:2');
+    expect(retired.map((r) => r.reason)).toEqual(Array(3).fill('reconnect_required'));
+    expect(retired[0]!.message).toMatch(/^This team's reviewer runs on the Claude subscription/);
+    claudeSubscription('ready');
+    const runs = await run('claude', 'bench:3');
+    expect(dispositions(runs)).toEqual(['launched', 'launched', 'launched']);
+    // The coder's own key still goes with the job; Claude's never does.
+    expect((await store.getJob(runs[0]!.jobId!))!).toMatchObject({ native: { workerId: 'managed-55' }, agentKeys: ['MISTRAL_API_KEY'] });
+  });
+
+  it('runs on the API key when one is set, and never reads the subscription', async () => {
+    await store.putAgentKeyMeta(55, { name: 'ANTHROPIC_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+    claudeSubscription('environment-retiring');
+    expect(dispositions(await run())).toEqual(['launched', 'launched', 'launched']);
+    expect(started).toHaveLength(3);
+    expect(resolveNative).not.toHaveBeenCalled();
+  });
+
+  it('refuses the Claude cell on a connected session whose older image cannot run team runs, claiming nothing, and starts it once reconnected', async () => {
+    resolveNative.mockResolvedValue({ ...subscription('ready'), teamRuns: async () => 'reconnect' });
+    const runs = await run();
+    expect(dispositions(runs)).toEqual(['launched', 'not_dispatched', 'launched']);
+    expect(runs[1]).toMatchObject({ status: 409, reason: 'reconnect_required', fixUrl: PAGE,
+      message: `This team runs on the Claude subscription, whose session is on an older worker image (7) that does not support team runs. Reconnect Claude at ${PAGE}, then send the request again` });
+    expect(runs[1]).not.toHaveProperty('jobId');
+    claudeSubscription('ready');
+    expect(dispositions(await run())).toEqual(['duplicate', 'launched', 'duplicate']);
+  });
+
+  it('does not ask for a reconnect that would not help: the deployed image cannot run team runs either', async () => {
+    const { teamRuns: _unknown, ...unrecorded } = subscription('ready');
+    for (const [i, binding] of [{ ...unrecorded, teamRuns: async () => 'unsupported' as const }, unrecorded].entries()) {
+      resolveNative.mockResolvedValue(binding);
+      const claude = (await run('vibe', `bench:${i + 1}`))[1]!;
+      expect(claude).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/reconnecting would not change that: an operator has to provide one that is, or add ANTHROPIC_API_KEY/) });
+      expect(claude).not.toHaveProperty('fixUrl');
+    }
+  });
+
+  it('keeps a failed read of the subscription to the Claude cell, whichever read it is', async () => {
+    const fails = async () => { throw Object.assign(new Error('slow down'), { name: 'ThrottlingException' }); };
+    resolveNative.mockImplementation(fails);
+    const broken = [undefined, ...(['mode', 'readiness', 'teamRuns', 'secret'] as const).map((read) => ({ ...subscription('ready'), [read]: fails }))];
+    for (const [i, binding] of broken.entries()) {
+      if (binding) resolveNative.mockResolvedValue(binding);
+      const runs = await run('vibe', `bench:${i + 1}`);
+      expect(dispositions(runs)).toEqual(['launched', 'not_dispatched', 'launched']);
+      expect(runs[1]).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/could not be read just now/) });
+      expect(runs[1]).not.toHaveProperty('jobId');
+    }
+    // Nothing was claimed for it: the same run starts it once the read works.
+    claudeSubscription('ready');
+    expect(dispositions(await run('vibe', `bench:${broken.length}`))).toEqual(['duplicate', 'launched', 'duplicate']);
+  });
+});

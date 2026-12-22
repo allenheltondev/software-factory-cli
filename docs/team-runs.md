@@ -99,13 +99,35 @@ Three things are turned off, because they would reach past the job:
 - **Dependency waits.**
 
 Each job gets its own state, branch and pull request, and the keys of its team and its reviewer.
-It runs on API keys, never on a subscription worker. It is not retried from the console: start
+It runs on API keys, with one exception: when the job needs Claude and no `ANTHROPIC_API_KEY` is
+set, it runs on the installation's Claude subscription if the workflow's trigger is routed to it, and
+otherwise is refused with `missing_key`. Subscription jobs share one worker, which runs them one at a
+time. ChatGPT-plan routing does not apply to team runs: Codex always needs `CODEX_API_KEY`. A job is not retried from the console: start
 the run again under a new run key.
 
 The answer is `200 { "disposition": "dispatched", "baseSha", "runs": [...] }`, with one entry per
 team in the order asked: `{ team, status, disposition, jobId }`. Each entry is `launched` (202),
 `duplicate` (200, the job already exists), or what the launcher refused, such as `throttled`
 (429) or `missing_key` (409).
+
+Each team is admitted on its own: only the keys of its agents and of its **reviewer** count. A
+workflow reviewed by Claude therefore needs Claude for every team, whatever the team itself runs;
+the refusal's `message` says whether the team or its reviewer needs it. A job on the Claude
+subscription that cannot start answers `409 not_dispatched`, with a `message` and one of these as
+`reason`:
+- `reconnect_required` or `sign_in_required`: an owner reconnects Claude at `fixUrl`, the console's
+  Subscriptions page (`/installations/<id>/subscriptions`; absent when the deployment has no console
+  origin).
+- `native_worker_unavailable`: the worker is starting, or the subscription could not be read just now;
+  or the worker's image is not verified to run team runs, and a reconnect would not change that. The
+  `message` says which. An operator-pinned worker (`NATIVE_WORKER_ROUTE`) is never verified, since only
+  the managed image's build records support: set `ANTHROPIC_API_KEY` to run team runs there.
+
+A connected session keeps the worker image it started on. One from before team runs still runs
+ordinary jobs, but answers a team run `reconnect_required`: the image build records which versions
+support team runs (`NATIVE_IMAGE#<version>` / `TEAM_RUNS`), and an unrecorded one is taken not to.
+
+Nothing is kept waiting for it: send the request again.
 
 Team runs share the installation's concurrency with its other jobs: its quota, `maxConcurrent` and
 each agent's own ([Concurrency](../cloud/README.md#concurrency)), across all pools. A team over one

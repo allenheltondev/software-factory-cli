@@ -45,7 +45,7 @@ import { GetParameterCommand, ParameterNotFound, PutParameterCommand } from '@aw
 import { createAdminClients } from './admin-clients.js';
 import { checkImageVersionIsolation } from './job-image-check.js';
 import { buildContext, IMAGE_DIR, NATIVE_BUILD_ENV, NATIVE_CODEX_VERSION, repoRoot } from './job-image-context.js';
-import { createImageCapabilities, recordCodexCapability, recordLoginsCapability } from '../src/native/image-policy.js';
+import { createImageCapabilities, recordCodexCapability, recordLoginsCapability, recordTeamRunSupport } from '../src/native/image-policy.js';
 import { pruneImageVersions, pruneNativeImageVersions } from './job-image-prune.js';
 import { describeInputs, fingerprintOf, IMAGE_INPUTS, imageInputFiles, imageInputFingerprint, inputsFromDescription } from './job-image-inputs.js';
 import { checkNativeClaudeImage } from './native-claude-image-check.js';
@@ -115,7 +115,23 @@ async function main() {
   async function verifyNative(version: string) {
     await checkNativeClaudeImage(microvms, smokeImage(version), 'claude', { logs });
     console.log(`==> Claude worker version ${version} passed the AWS sign-in smoke test`);
+    await recordTeamRuns(version);
     await ensureCodex(version);
+  }
+
+  /**
+   * Team runs may use the Claude subscription only on a version recorded as speaking their handshake:
+   * this checkout's runner does (image/runner/broker.mjs), and the version was built from it. A
+   * failure never fails the job: the version still goes out, without team runs on it.
+   */
+  async function recordTeamRuns(version: string) {
+    try {
+      if (!outputs.TableName) throw new Error('the stack has no TableName output');
+      await recordTeamRunSupport(clients.dynamo, outputs.TableName, version);
+      console.log(`==> team runs recorded for worker version ${version}`);
+    } catch (error) {
+      console.log(`::warning title=Team runs not enabled on image ${version}::${error instanceof Error ? error.message : 'unknown error'}. Team runs that need the Claude subscription are refused on it.`);
+    }
   }
 
   /**
@@ -185,8 +201,11 @@ reason=${reason}
         });
       if (built?.state !== 'SUCCESSFUL' || inputsFromDescription(built.description) !== fingerprint) continue;
       if (candidate !== active) await verifyNative(candidate);
-      // Built from this checkout's inputs, so it runs Codex: record that once, after its smoke.
-      else await ensureCodex(candidate);
+      else {
+        // Built from this checkout's inputs, so it runs team runs, and Codex: that once, after its smoke.
+        await recordTeamRuns(candidate);
+        await ensureCodex(candidate);
+      }
       reportVersion(candidate);
       return;
     }
