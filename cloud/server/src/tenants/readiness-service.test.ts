@@ -336,6 +336,24 @@ describe('repository readiness (#137)', () => {
       expect(get(r, 'job-image')).toBeUndefined();
     });
 
+    it('says so for a workflow that runs no Claude itself, whose team runs can bring a Claude team (#262 review)', async () => {
+      const rules: DispatchRules = { loop: true, repositories: { 'acme/web': rule({ keys: ['MISTRAL_API_KEY'] }) } };
+      const keys: AgentKeyView[] = [{ name: 'MISTRAL_API_KEY', configured: true, required: true }];
+      const native: Partial<NativeBinding> = { explicitTriggers: true, all: true, excluded: [], triggers: [], teamRuns: async () => 'unsupported' };
+      const of = async (over: Partial<NativeBinding>) => (await setup(world({ rules, keys, native: { ...native, ...over } })).service.readiness(caller, 55)).repositories[0]!;
+      const team = (r: { checks: ReadinessCheck[] }) => r.checks.find((c) => c.id === 'subscription-team-runs');
+      const r = await of({});
+      expect(team(r)).toMatchObject({ state: 'failing', required: false, problem: 'provider' });
+      // Its own jobs do not run on the subscription, and stay as ready as they were.
+      expect(r.checks.some((c) => c.id === 'subscription')).toBe(false);
+      expect(r.status).toBe('ready');
+      expect((await of({ readiness: async () => 'expired' })).status).toBe('ready');
+      expect(team(await of({ all: false, triggers: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }] }))).toMatchObject({ state: 'failing' });
+      // Where a Claude team would not be routed to the subscription, there is nothing to say.
+      expect(team(await of({ excluded: [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }] }))).toBeUndefined();
+      expect(team(await of({ enabled: false }))).toBeUndefined();
+    });
+
     it('says when a connected Claude session cannot take team runs, without holding up other jobs', async () => {
       const of = async (native: Partial<NativeBinding>, keys: AgentKeyView[] = []) => {
         const r = (await setup(world({ keys, native: { explicitTriggers: false, ...native } })).service.readiness(caller, 55)).repositories[0]!;

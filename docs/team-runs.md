@@ -130,7 +130,8 @@ A connected session keeps the worker image it started on. One from before team r
 ordinary jobs, but answers a team run `reconnect_required`: the image build records which versions
 support team runs (`NATIVE_IMAGE#<version>` / `TEAM_RUNS`), and an unrecorded one is taken not to.
 Repository readiness says the same as `subscription-team-runs`, an optional check beside `subscription`:
-it never changes a repository's status, since other jobs run there.
+it never changes a repository's status, since other jobs run there. It is given wherever a Claude team
+would be routed to the subscription, even if the published workflow itself runs no Claude.
 
 Nothing is kept waiting for it: send the request again.
 

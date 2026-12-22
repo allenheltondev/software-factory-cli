@@ -430,6 +430,16 @@ export function subscriptionsTaking(bindings: SubscriptionBindings, name: string
   ];
 }
 
+/**
+ * Whether a team run of some workflow here would run on Claude's subscription if its team, or its
+ * reviewer, needs Claude. A run's team replaces the workflow's own, so the published workflow's keys
+ * do not say: only its trigger's routing does.
+ */
+export function teamRunsMayUseClaude(claude: NativeBinding | undefined, name: string, rule: Rule): boolean {
+  return !!claude?.enabled && rule.triggers.some((t) => claudeTakes(claude.all ? claude : claude.explicitTriggers ? { triggers: claude.triggers } : undefined, claude.triggers,
+    { repositoryId: rule.id, repository: name, label: t.label }, ['ANTHROPIC_API_KEY']));
+}
+
 /** The first subscription a trigger runs on (Claude's before Codex's), or undefined: the API-key route. */
 export function routedToSubscription(bindings: SubscriptionBindings, name: string, rule: Rule, t: Rule['triggers'][number]): NativeProvider | undefined {
   return subscriptionsTaking(bindings, name, rule, t)[0];
@@ -509,9 +519,9 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
     if (f.nativeReadiness?.ok) {
       const c = subscriptionCheck(f.nativeReadiness.value);
       out.push({ ...c, summary: `${c.summary} ${labels}` });
-      if (f.teamRuns) out.push(teamRunCheck(f.teamRuns));
     } else out.push(unverifiedCheck('subscription', 'subscription', `The Claude subscription worker could not be read just now. ${labels}`));
   }
+  if (f.teamRuns && teamRunsMayUseClaude(bindings.claude, name, rule)) out.push(teamRunCheck(f.teamRuns));
   // Codex on a ChatGPT plan: only where some trigger is (or, unread, may be) routed to it.
   const codexId = PROVIDER.codex.id;
   if (codexMaybe.length) {
@@ -677,16 +687,19 @@ export function createReadinessService(d: ReadinessServiceDeps) {
       const on = subscriptionsTaking(bindings, name, rule, t);
       return { route: on[0], on, codexKey: !!keysOf(rule, t)?.includes('CODEX_API_KEY') };
     }));
-    // Each worker's readiness is read once, and only when some trigger runs on its subscription
+    // Each worker's readiness is read once, and only when some trigger, or a team run, runs on its subscription
     // (never for a Codex route on an image that cannot run Codex: dispatch does not ask it either).
     const claudeBinding = bindings.claude;
+    // A team run uses a set ANTHROPIC_API_KEY instead. Without one it may use the subscription even
+    // where no published workflow does.
+    const claudeTeamRuns = !!claudeBinding?.teamRuns && !(keys.ok && keys.value.some((k) => k.name === 'ANTHROPIC_API_KEY' && k.configured)) &&
+      names.some(([name, rule]) => teamRunsMayUseClaude(claudeBinding, name, rule));
     const codexBinding = bindings.codex;
     const [nativeReadiness, codexReadiness] = await Promise.all([
-      claudeBinding && routes.some((r) => r.on.includes('claude')) ? read(() => claudeBinding.readiness()) : Promise.resolve(null),
+      claudeBinding && (claudeTeamRuns || routes.some((r) => r.on.includes('claude'))) ? read(() => claudeBinding.readiness()) : Promise.resolve(null),
       codexBinding && !codexBinding.unavailable && routes.some((r) => r.on.includes('codex')) ? read(() => codexBinding.readiness()) : Promise.resolve(null),
     ]);
-    const teamRuns = claudeBinding?.teamRuns && nativeReadiness?.ok && nativeReadiness.value === 'ready' &&
-      !(keys.ok && keys.value.some((k) => k.name === 'ANTHROPIC_API_KEY' && k.configured)) ? await read(() => claudeBinding.teamRuns!()) : null;
+    const teamRuns = claudeTeamRuns && nativeReadiness?.ok && nativeReadiness.value === 'ready' ? await read(() => claudeBinding!.teamRuns!()) : null;
     const allRouted = names.length > 0 && routes.every((r) => r.route !== undefined);
     // Codex's routing unread: a trigger that may be Codex's is not known to need the job image.
     const codexUncertain = codex !== null && !codex.ok && routes.some((r) => r.route === undefined && r.codexKey)
