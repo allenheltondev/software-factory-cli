@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GetCommand, type TransactWriteCommand, type DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
-import { codexLoginPort, createImageCapabilities, createImagePolicies, imageCapabilityKey, imageDecision, recordCodexCapability, recordLoginsCapability, WORKER_PROTOCOL, type ImagePolicy } from './image-policy.js';
+import { codexLoginPort, createImageCapabilities, createImagePolicies, createImageTeamRuns, imageCapabilityKey, imageDecision, recordCodexCapability, recordLoginsCapability, recordTeamRunSupport, WORKER_PROTOCOL, type ImagePolicy } from './image-policy.js';
 import { classifyReadiness } from './readiness.js';
 import { createNativeStore, type Worker } from './store.js';
 import type { Job } from '../store/store.js';
@@ -134,5 +134,27 @@ describe('image capabilities (#125)', () => {
     expect(none).toHaveBeenCalledTimes(1);
     const other = vi.fn(async () => ({ Item: { imageVersion: '9.0', codex: true } }));
     await expect(recordLoginsCapability(dbWith(other), 'table', '10.0')).rejects.toThrow('Codex is not recorded');
+  });
+});
+
+describe('team run support of an image', () => {
+  it('is only what the build recorded for that exact version, apart from its other records', async () => {
+    const rows = new Map<string, Record<string, unknown>>();
+    const send = vi.fn(async (command: { input: { Key?: { pk: string; sk: string }; Item?: Record<string, unknown> } }) => {
+      if (command.input.Item) { rows.set(`${command.input.Item.pk}|${command.input.Item.sk}`, command.input.Item); return {}; }
+      return { Item: rows.get(`${command.input.Key!.pk}|${command.input.Key!.sk}`) };
+    });
+    const supports = createImageTeamRuns('table', dbWith(send));
+    expect(await supports('10.0')).toBe(false);
+    await recordTeamRunSupport(dbWith(send), 'table', '10.0', new Date(0));
+    expect([...rows.keys()]).toEqual(['NATIVE_IMAGE#10.0|TEAM_RUNS']);
+    // A no is asked again, a yes is kept.
+    expect(await supports('10.0')).toBe(true);
+    send.mockClear();
+    expect(await supports('10.0')).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+    expect(await supports('9.0')).toBe(false);
+    rows.set('NATIVE_IMAGE#11.0|TEAM_RUNS', { imageVersion: '11.0', protocol: 2 });
+    expect(await supports('11.0')).toBe(false);
   });
 });

@@ -7,7 +7,7 @@ import { nativeRoute, type NativeRoute } from './route.js';
 import type { NativeLaunch, NativeReadiness } from '../jobs/launch.js';
 import { createNativeModeStore, createNativeStore } from './store.js';
 import { classifyReadiness, needsVmState, sessionPhase } from './readiness.js';
-import { createImagePolicies } from './image-policy.js';
+import { createImagePolicies, createImageTeamRuns } from './image-policy.js';
 import { STARTUP_MS } from './admission.js';
 import { CODEX_IMAGE_UNSUPPORTED, managedWorkerId, parseManagedWorkerId, type NativeProvider } from './provider.js';
 
@@ -29,6 +29,7 @@ export function nativeAws(store: Store, disabled?: () => Promise<boolean>) {
     return parsed ? { ...parsed, managed: managedOf(parsed.provider) } : undefined;
   };
   const imagePolicy = createImagePolicies(e.TABLE_NAME ?? '', e.NATIVE_MANAGED_IMAGE_VERSION ?? '');
+  const runsTeamRuns = createImageTeamRuns(e.TABLE_NAME ?? '');
   const mode = createNativeModeStore(e.TABLE_NAME ?? '');
   const workers = createNativeStore(e.TABLE_NAME ?? '');
   const secrets = new SecretsManagerClient({});
@@ -67,6 +68,11 @@ export function nativeAws(store: Store, disabled?: () => Promise<boolean>) {
       workerMode: () => mode.snapshot(route.installationId, route.workerId),
       async ready() { return (await readiness()) === 'ready'; },
       readiness,
+      // The image this session's VM runs, which a rollout does not change; a reconnect starts on the latest.
+      async teamRuns() {
+        if (await runsTeamRuns(route.imageVersion)) return 'supported' as const;
+        return latestImageVersion !== undefined && latestImageVersion !== route.imageVersion && await runsTeamRuns(latestImageVersion) ? 'reconnect' as const : 'unsupported' as const;
+      },
       ...(managedFor(route.workerId)?.managed ? {
         provider: login ?? managedFor(route.workerId)!.provider,
         async retirement() {

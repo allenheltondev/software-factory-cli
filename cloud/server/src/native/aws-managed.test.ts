@@ -10,8 +10,9 @@ vi.mock('./image-policy.js', async (original) => ({
   ...(await original<typeof import('./image-policy.js')>()),
   createImagePolicies: () => async (imageVersion: string) => ({ imageVersion, revision: 1, state: 'approved', protocol: 'tenant-browser-1', reason: 'test approval' }),
   createImageCapabilities: () => mocks.capability,
+  createImageTeamRuns: () => mocks.teamRuns,
 }));
-const mocks = vi.hoisted(() => ({ vm: vi.fn(), session: vi.fn(), worker: vi.fn(), capability: vi.fn() }));
+const mocks = vi.hoisted(() => ({ vm: vi.fn(), session: vi.fn(), worker: vi.fn(), capability: vi.fn(), teamRuns: vi.fn() }));
 vi.mock('@aws-sdk/client-lambda-microvms', async (original) => ({
   ...(await original<typeof import('@aws-sdk/client-lambda-microvms')>()),
   LambdaMicrovmsClient: class { send = mocks.vm; },
@@ -93,6 +94,16 @@ describe('managed route to dispatch readiness', () => {
     expect(launch.route).toMatchObject({ imageVersion: '9', generation: 'gen-a', microvmId: 'mvm-a' });
     expect(await launch.readiness!()).toBe('ready');
     expect(vmReads()).toEqual([]);
+  });
+  it('judges team runs on the retained session\'s own image, still approved, not the deployed one (#261 review)', async () => {
+    mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000, imageVersion: '9' }));
+    mocks.worker.mockResolvedValue(worker({ imageVersion: '9' }));
+    const launch = async () => (await nativeAws({} as never).resolveNative!(55))!;
+    for (const [images, expected] of [[['10'], 'reconnect'], [[], 'unsupported'], [['9', '10'], 'supported']] as const) {
+      mocks.teamRuns.mockImplementation(async (v: string) => (images as readonly string[]).includes(v));
+      expect(await (await launch()).readiness!()).toBe('ready');
+      expect(await (await launch()).teamRuns!()).toBe(expected);
+    }
   });
   it('resolves Codex as a login of the shared session, judged on its own state (docs/shared-subscription-worker.md)', async () => {
     mocks.session.mockResolvedValue(session({ microvmId: 'mvm-a', readyAt: now - 30_000, logins: ['claude', 'codex'] }));

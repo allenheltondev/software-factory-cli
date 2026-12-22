@@ -25,6 +25,7 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     mode: async () => ({ enabled: true, revision: 1, routingVersion: 4, ...mode }),
     readiness: async () => readiness,
     retirement: async () => 'idle',
+    teamRuns: async () => 'supported',
   });
 
   const run = async (reviewer: 'vibe' | 'claude' = 'vibe', runKey = 'bench:1'): Promise<TeamRunResult[]> => {
@@ -134,5 +135,42 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     expect(dispositions(await run())).toEqual(['launched', 'launched', 'launched']);
     expect(started).toHaveLength(3);
     expect(resolveNative).not.toHaveBeenCalled();
+  });
+
+  it('refuses the Claude cell on a connected session whose older image cannot run team runs, claiming nothing, and starts it once reconnected', async () => {
+    resolveNative.mockResolvedValue({ ...subscription('ready'), teamRuns: async () => 'reconnect' });
+    const runs = await run();
+    expect(dispositions(runs)).toEqual(['launched', 'not_dispatched', 'launched']);
+    expect(runs[1]).toMatchObject({ status: 409, reason: 'reconnect_required', fixUrl: PAGE,
+      message: `This team runs on the Claude subscription, whose session is on an older worker image (7) that does not support team runs. Reconnect Claude at ${PAGE}, then send the request again` });
+    expect(runs[1]).not.toHaveProperty('jobId');
+    claudeSubscription('ready');
+    expect(dispositions(await run())).toEqual(['duplicate', 'launched', 'duplicate']);
+  });
+
+  it('does not ask for a reconnect that would not help: the deployed image cannot run team runs either', async () => {
+    const { teamRuns: _unknown, ...unrecorded } = subscription('ready');
+    for (const [i, binding] of [{ ...unrecorded, teamRuns: async () => 'unsupported' as const }, unrecorded].entries()) {
+      resolveNative.mockResolvedValue(binding);
+      const claude = (await run('vibe', `bench:${i + 1}`))[1]!;
+      expect(claude).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/an operator has to publish a newer image/) });
+      expect(claude).not.toHaveProperty('fixUrl');
+    }
+  });
+
+  it('keeps a failed read of the subscription to the Claude cell, whichever read it is', async () => {
+    const fails = async () => { throw Object.assign(new Error('slow down'), { name: 'ThrottlingException' }); };
+    resolveNative.mockImplementation(fails);
+    const broken = [undefined, ...(['mode', 'readiness', 'teamRuns', 'secret'] as const).map((read) => ({ ...subscription('ready'), [read]: fails }))];
+    for (const [i, binding] of broken.entries()) {
+      if (binding) resolveNative.mockResolvedValue(binding);
+      const runs = await run('vibe', `bench:${i + 1}`);
+      expect(dispositions(runs)).toEqual(['launched', 'not_dispatched', 'launched']);
+      expect(runs[1]).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/could not be read just now/) });
+      expect(runs[1]).not.toHaveProperty('jobId');
+    }
+    // Nothing was claimed for it: the same run starts it once the read works.
+    claudeSubscription('ready');
+    expect(dispositions(await run('vibe', `bench:${broken.length}`))).toEqual(['duplicate', 'launched', 'duplicate']);
   });
 });

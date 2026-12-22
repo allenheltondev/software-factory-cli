@@ -118,7 +118,13 @@ subscription that cannot start answers `409 not_dispatched`, with a `message` an
 - `reconnect_required` or `sign_in_required`: an owner reconnects Claude at `fixUrl`, the console's
   Subscriptions page (`/installations/<id>/subscriptions`; absent when the deployment has no console
   origin).
-- `native_worker_unavailable`: the worker is starting or briefly out of reach.
+- `native_worker_unavailable`: the worker is starting, or the subscription could not be read just now;
+  or the deployed worker image does not support team runs, which the `message` says and an operator
+  fixes by publishing a newer one.
+
+A connected session keeps the worker image it started on. One from before team runs still runs
+ordinary jobs, but answers a team run `reconnect_required`: the image build records which versions
+support team runs (`NATIVE_IMAGE#<version>` / `TEAM_RUNS`), and an unrecorded one is taken not to.
 
 Nothing is kept waiting for it: send the request again.
 
