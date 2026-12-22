@@ -120,7 +120,7 @@ function setup(w: World, extra: Partial<ReadinessServiceDeps> = {}) {
       if (n instanceof Error) throw n;
       if (!n) return undefined;
       return { enabled: n.enabled ?? true, explicitTriggers: n.explicitTriggers ?? false, triggers: n.triggers ?? [{ repositoryId: 9, repository: 'acme/web', label: 'updraft' }], readiness,
-        ...(n.all ? { all: true, excluded: n.excluded ?? [] } : {}) };
+        ...(n.all ? { all: true, excluded: n.excluded ?? [] } : {}), ...(n.teamRuns ? { teamRuns: n.teamRuns } : {}) };
     }),
     ...(w.codex !== undefined ? {
       codex: track('codex', async (id: number) => {
@@ -334,6 +334,23 @@ describe('repository readiness (#137)', () => {
       expect(repo(r).status).toBe('action_needed');
       // A job routed to the subscription runs on its own environment: no job image is needed.
       expect(get(r, 'job-image')).toBeUndefined();
+    });
+
+    it('says when a connected Claude session cannot take team runs, without holding up other jobs', async () => {
+      const of = async (native: Partial<NativeBinding>, keys: AgentKeyView[] = []) => {
+        const r = (await setup(world({ keys, native: { explicitTriggers: false, ...native } })).service.readiness(caller, 55)).repositories[0]!;
+        return { status: r.status, subscription: r.checks.find((c) => c.id === 'subscription')?.state, team: r.checks.find((c) => c.id === 'subscription-team-runs') };
+      };
+      const teamRuns = (v: 'supported' | 'reconnect' | 'unsupported') => async () => v;
+      const base = await of({});
+      expect(base.team).toBeUndefined();
+      expect(await of({ teamRuns: teamRuns('supported') })).toMatchObject({ status: base.status, team: { state: 'verified', required: false } });
+      expect(await of({ teamRuns: teamRuns('reconnect') })).toMatchObject({ status: base.status, subscription: 'verified', team: { state: 'failing', required: false, problem: 'reconnect', fix: { target: 'claude' } } });
+      expect(await of({ teamRuns: teamRuns('unsupported') })).toMatchObject({ status: base.status, subscription: 'verified', team: { state: 'failing', required: false, problem: 'provider', fix: { target: 'keys' } } });
+      expect(await of({ teamRuns: async () => { throw new Error('DynamoDB'); } })).toMatchObject({ status: base.status, team: { state: 'unverified', required: false } });
+      // Not asked where it decides nothing: team runs use a set key, and a session not ready says that first.
+      expect((await of({ teamRuns: teamRuns('unsupported') }, [{ name: 'ANTHROPIC_API_KEY', configured: true, required: false }])).team).toBeUndefined();
+      expect((await of({ teamRuns: teamRuns('unsupported'), readiness: async () => 'expired' })).team).toBeUndefined();
     });
 
     it.each([

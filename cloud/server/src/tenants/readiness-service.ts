@@ -98,6 +98,8 @@ export interface ReadinessReport {
 }
 
 /** A subscription (native) binding as dispatch sees it for the installation. */
+export type TeamRunSupport = Awaited<ReturnType<NonNullable<NativeLaunch['teamRuns']>>>;
+
 export interface NativeBinding {
   enabled: boolean;
   triggers: NativeTrigger[];
@@ -107,6 +109,8 @@ export interface NativeBinding {
   all?: boolean;
   excluded?: NativeTrigger[];
   readiness(): Promise<NativeReadiness>;
+  /** Claude only: whether a connected session's worker image runs team runs (NativeLaunch.teamRuns), as dispatch asks it. */
+  teamRuns?(): Promise<TeamRunSupport>;
   /**
    * Codex's route on an image that cannot run Codex (NativeLaunch.unavailable, #196): dispatch
    * still routes its triggers there and refuses them, never asking the worker's readiness.
@@ -134,6 +138,8 @@ export async function nativeBindingOf(launch: NativeLaunch, provider: NativeProv
     ...(provider === 'claude' && mode?.all ? { all: true, excluded: mode.excluded ?? [] } : {}),
     // A worker that reports no reason keeps dispatch's meaning of not ready: sign-in.
     readiness: launch.readiness ? () => launch.readiness!() : async () => (launch.ready ? (await launch.ready()) ? 'ready' : 'auth-required' : 'ready'),
+    // A worker that does not say is refused team runs by dispatch.
+    ...(provider === 'claude' ? { teamRuns: async () => await launch.teamRuns?.() ?? 'unsupported' as const } : {}),
     ...(launch.unavailable ? { unavailable: launch.unavailable, ...(launch.unavailableImage ? { image: launch.unavailableImage } : {}) } : {}),
   };
 }
@@ -250,6 +256,21 @@ export function subscriptionCheck(readiness: NativeReadiness, provider: NativePr
   }
   return { ...base, state: 'failing', problem: 'transient',
     summary: `The ${p.name} environment is not taking jobs right now (${readiness}); a waiting job starts on its own once it is.` };
+}
+
+/**
+ * Whether team runs can use the connected Claude subscription: dispatch refuses them on a worker image
+ * not verified for them, though it runs every other job there, so this never changes a repository's status.
+ */
+export function teamRunCheck(support: Read<TeamRunSupport>): ReadinessCheck {
+  const id = 'subscription-team-runs';
+  if (!support.ok) return unverifiedCheck(id, 'subscription', 'Whether the Claude worker image runs team runs could not be read just now.', 'read_failed', false);
+  const base = { id, stage: 'subscription' as const, required: false };
+  if (support.value === 'supported') return { ...base, state: 'verified', summary: 'The Claude worker image runs team runs.' };
+  const refused = 'Team runs that need Claude, for a team or its reviewer, are refused; other jobs run.';
+  return support.value === 'reconnect'
+    ? { ...base, state: 'failing', problem: 'reconnect', summary: `The Claude session is on an older worker image that does not support team runs. ${refused}`, fix: { text: PROVIDER.claude.reconnect, target: 'claude' } }
+    : { ...base, state: 'failing', problem: 'provider', summary: `The Claude worker image is not verified to run team runs, and reconnecting now would not change that: a deployment has to publish one that is. ${refused}`, fix: { text: 'Add ANTHROPIC_API_KEY to run them now', target: 'keys' } };
 }
 
 /**
@@ -428,6 +449,8 @@ interface RepositoryFacts {
   /** Codex's session (ChatGPT plan); absent or null: none deployed. */
   codex?: Read<NativeBinding | undefined> | null;
   codexReadiness?: Read<NativeReadiness> | null;
+  /** Read only while the Claude session is ready and no ANTHROPIC_API_KEY is set, which team runs would use instead. */
+  teamRuns?: Read<TeamRunSupport> | null;
   /** null: this deployment has no admission queue to read. */
   queue?: Read<QueueRead> | null;
   now?: number;
@@ -486,6 +509,7 @@ export function repositoryChecks(f: RepositoryFacts): ReadinessCheck[] {
     if (f.nativeReadiness?.ok) {
       const c = subscriptionCheck(f.nativeReadiness.value);
       out.push({ ...c, summary: `${c.summary} ${labels}` });
+      if (f.teamRuns) out.push(teamRunCheck(f.teamRuns));
     } else out.push(unverifiedCheck('subscription', 'subscription', `The Claude subscription worker could not be read just now. ${labels}`));
   }
   // Codex on a ChatGPT plan: only where some trigger is (or, unread, may be) routed to it.
@@ -661,6 +685,8 @@ export function createReadinessService(d: ReadinessServiceDeps) {
       claudeBinding && routes.some((r) => r.on.includes('claude')) ? read(() => claudeBinding.readiness()) : Promise.resolve(null),
       codexBinding && !codexBinding.unavailable && routes.some((r) => r.on.includes('codex')) ? read(() => codexBinding.readiness()) : Promise.resolve(null),
     ]);
+    const teamRuns = claudeBinding?.teamRuns && nativeReadiness?.ok && nativeReadiness.value === 'ready' &&
+      !(keys.ok && keys.value.some((k) => k.name === 'ANTHROPIC_API_KEY' && k.configured)) ? await read(() => claudeBinding.teamRuns!()) : null;
     const allRouted = names.length > 0 && routes.every((r) => r.route !== undefined);
     // Codex's routing unread: a trigger that may be Codex's is not known to need the job image.
     const codexUncertain = codex !== null && !codex.ok && routes.some((r) => r.route === undefined && r.codexKey)
@@ -670,7 +696,7 @@ export function createReadinessService(d: ReadinessServiceDeps) {
     const listed = reachable?.ok ? reachable.value : [];
     const live = new Map(listed.map((r) => [r.fullName.toLowerCase(), r]));
     const repositories: RepositoryReadiness[] = names.map(([name, rule]) => {
-      const checks = repositoryChecks({ name, rule, loop: rules?.loop === true, live: live.get(name), reachable, gh, keys, pauses, native, nativeReadiness, codex, codexReadiness, queue, now: at });
+      const checks = repositoryChecks({ name, rule, loop: rules?.loop === true, live: live.get(name), reachable, gh, keys, pauses, native, nativeReadiness, teamRuns, codex, codexReadiness, queue, now: at });
       const last = lastJobOf(jobs, name);
       checks.push(executionCheck(last, tenant.activeConfigVersion, jobs.ok));
       return { repository: live.get(name)?.fullName ?? name, repositoryId: rule.id, status: combineStatus([...installation, ...checks]), checks, ...(last ? { lastJob: last } : {}) };
@@ -681,7 +707,7 @@ export function createReadinessService(d: ReadinessServiceDeps) {
     }
     const order: Record<RepositoryStatus, number> = { action_needed: 0, temporarily_unavailable: 1, unknown: 2, paused: 3, ready: 4, not_configured: 5 };
     repositories.sort((a, b) => order[a.status] - order[b.status] || a.repository.localeCompare(b.repository));
-    const unread = [gh, version, reachable, keys, usage, jobs, pauses, telemetry, killSwitch, imageVersion, native, nativeReadiness, codex, codexReadiness, queue].filter((r) => r && !r.ok).length;
+    const unread = [gh, version, reachable, keys, usage, jobs, pauses, telemetry, killSwitch, imageVersion, native, nativeReadiness, teamRuns, codex, codexReadiness, queue].filter((r) => r && !r.ok).length;
     if (unread) log({ installationId, readiness: 'partial', unread });
     return { checkedAt: new Date(at).toISOString(), configVersion: tenant.activeConfigVersion ?? null, installation, repositories, limitations: LIMITATIONS };
   }
