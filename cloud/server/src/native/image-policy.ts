@@ -142,6 +142,7 @@ export async function recordCodexCapability(db: DynamoDBDocumentClient, table: s
  * image build records it for a version built from a checkout whose runner sends it. A version without
  * the record (every image built before) is taken not to: the broker refuses a team run's job there,
  * though the image stays approved for ordinary jobs, which a session retained on it goes on running.
+ * Versions here are the managed image's: never look up another image's (an operator-pinned worker's).
  */
 export const TEAM_RUN_PROTOCOL = 1;
 export const imageTeamRunKey = (imageVersion: string) => ({ pk: `NATIVE_IMAGE#${imageVersion}`, sk: 'TEAM_RUNS' });

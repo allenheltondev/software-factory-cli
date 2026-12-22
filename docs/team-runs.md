@@ -119,8 +119,9 @@ subscription that cannot start answers `409 not_dispatched`, with a `message` an
   Subscriptions page (`/installations/<id>/subscriptions`; absent when the deployment has no console
   origin).
 - `native_worker_unavailable`: the worker is starting, or the subscription could not be read just now;
-  or the deployed worker image does not support team runs, which the `message` says and an operator
-  fixes by publishing a newer one.
+  or the worker's image is not verified to run team runs, and a reconnect would not change that. The
+  `message` says which. An operator-pinned worker (`NATIVE_WORKER_ROUTE`) is never verified, since only
+  the managed image's build records support: set `ANTHROPIC_API_KEY` to run team runs there.
 
 A connected session keeps the worker image it started on. One from before team runs still runs
 ordinary jobs, but answers a team run `reconnect_required`: the image build records which versions

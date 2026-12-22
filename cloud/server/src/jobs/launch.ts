@@ -780,7 +780,7 @@ export function createLauncher(deps: LaunchDeps) {
       const action = support === 'reconnect' ? 'reconnect' : readinessAction(readiness ?? 'ready');
       const who = `${neededBy([claudeKey]).replace('this', 'This')} runs on the ${named} subscription`;
       if (action === 'wait') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, which is not ready yet (${readiness}): send the request again shortly` });
-      if (support === 'unsupported') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, whose worker image (${native.route.imageVersion}) does not support team runs, and neither would a reconnected one: an operator has to publish a newer image` });
+      if (support === 'unsupported') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, whose worker image (${native.route.imageVersion}) is not verified to run team runs, and reconnecting would not change that: an operator has to provide one that is, or add ${claudeKey} under Agent keys` });
       const page = installationPage(s.consoleOrigin, req.installationId);
       const fixUrl = page && `${page}/${providerKeys(provider).consolePage}`;
       const why = support === 'reconnect' ? `whose session is on an older worker image (${native.route.imageVersion}) that does not support team runs`

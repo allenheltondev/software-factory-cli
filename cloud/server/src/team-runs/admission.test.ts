@@ -153,7 +153,7 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     for (const [i, binding] of [{ ...unrecorded, teamRuns: async () => 'unsupported' as const }, unrecorded].entries()) {
       resolveNative.mockResolvedValue(binding);
       const claude = (await run('vibe', `bench:${i + 1}`))[1]!;
-      expect(claude).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/an operator has to publish a newer image/) });
+      expect(claude).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/reconnecting would not change that: an operator has to provide one that is, or add ANTHROPIC_API_KEY/) });
       expect(claude).not.toHaveProperty('fixUrl');
     }
   });

@@ -70,8 +70,11 @@ export function nativeAws(store: Store, disabled?: () => Promise<boolean>) {
       readiness,
       // The image this session's VM runs, which a rollout does not change; a reconnect starts on the latest.
       async teamRuns() {
+        // An operator-pinned route (no managed image version) may be on another image altogether, where
+        // the same version number names a different build: the managed image's records say nothing of it.
+        if (latestImageVersion === undefined) return 'unsupported' as const;
         if (await runsTeamRuns(route.imageVersion)) return 'supported' as const;
-        return latestImageVersion !== undefined && latestImageVersion !== route.imageVersion && await runsTeamRuns(latestImageVersion) ? 'reconnect' as const : 'unsupported' as const;
+        return latestImageVersion !== route.imageVersion && await runsTeamRuns(latestImageVersion) ? 'reconnect' as const : 'unsupported' as const;
       },
       ...(managedFor(route.workerId)?.managed ? {
         provider: login ?? managedFor(route.workerId)!.provider,
