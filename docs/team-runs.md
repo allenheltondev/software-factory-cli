@@ -100,11 +100,17 @@ Three things are turned off, because they would reach past the job:
 - **Dependency waits.**
 
 Each job gets its own state, branch and pull request, and the keys of its team and its reviewer.
-It runs on API keys, with one exception: when the job needs Claude and no `ANTHROPIC_API_KEY` is
-set, it runs on the installation's Claude subscription if the workflow's trigger is routed to it, and
-otherwise is refused with `missing_key`. Subscription jobs share one worker, which runs them one at a
-time. ChatGPT-plan routing does not apply to team runs: Codex always needs `CODEX_API_KEY`. A job is not retried from the console: start
-the run again under a new run key.
+It runs on API keys, with one exception for Claude and one for Codex:
+- when the job needs Claude and no `ANTHROPIC_API_KEY` is set, Claude runs on the installation's
+  Claude subscription if the workflow's trigger is routed to it;
+- when it needs Codex and no `CODEX_API_KEY` is set, Codex runs on the installation's ChatGPT plan if
+  the workflow's trigger is one chosen for it.
+
+A trigger that is not routed there is refused with `missing_key`. **A set key is always used instead of
+the subscription**, whatever the routing says, so remove it under Agent keys to use the plan. Each is
+decided on its own, and a job never moves from a subscription to a key. Subscription jobs share one
+worker, which runs whole jobs one at a time: a workflow reviewed by Codex on the ChatGPT plan runs
+every team's job there. A job is not retried from the console: start the run again under a new run key.
 
 The answer is `200 { "disposition": "dispatched", "stack", "baseSha", "runs": [...] }`. `stack` is this
 deployment's name, the same as in its Job Finished events: two deployments that are sent the same run
@@ -115,17 +121,18 @@ asked: `{ team, status, disposition, jobId }`. Each entry is `launched` (202),
 
 Each team is admitted on its own: only the keys of its agents and of its **reviewer** count. A
 workflow reviewed by Claude therefore needs Claude for every team, whatever the team itself runs;
-the refusal's `message` says whether the team or its reviewer needs it. A job on the Claude
+the refusal's `message` says whether the team or its reviewer needs it. A job on a Claude or Codex
 subscription that cannot start answers `409 not_dispatched`, with a `message` and one of these as
 `reason`:
-- `reconnect_required` or `sign_in_required`: an owner reconnects Claude at `fixUrl`, the console's
+- `reconnect_required` or `sign_in_required`: an owner reconnects the one `message` names (Claude or Codex) at `fixUrl`, the console's
   Subscriptions page (`/installations/<id>/subscriptions`; absent when the deployment has no console
   origin).
 - `worker_image_unsupported`: the subscription is connected, but neither its session's worker image nor
   the deployed one is verified to run team runs, so a reconnect now would not help. Once a deployment
   has published a verified image, reconnect at `fixUrl`. An operator-pinned worker
   (`NATIVE_WORKER_ROUTE`) is never verified, since only the managed image's build records support:
-  there `fixUrl` is the Agent keys page, to set `ANTHROPIC_API_KEY`.
+  there `fixUrl` is the Agent keys page, to set `ANTHROPIC_API_KEY`. Also, without a `fixUrl`: the
+  deployed image is not verified to run Codex on the ChatGPT plan.
 - `native_worker_unavailable`: the worker is starting, or the subscription could not be read just now.
   Send the request again shortly.
 

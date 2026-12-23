@@ -394,22 +394,24 @@ export const newJobId = () => `job_${randomBytes(12).toString('base64url')}`;
 const neededBy = (teamRun: LaunchRequest['teamRun'], keys: string[]) =>
   teamRun && keys.every((k) => teamRun.reviewerKeys?.includes(k)) ? "this team's reviewer" : 'this team';
 
-/** A team run's read of the Claude subscription that failed: that job's refusal, never its request's failure. */
-class SubscriptionReadError extends Error {}
+/** A team run's read of a subscription that failed: that job's refusal, never its request's failure. */
+class SubscriptionReadError extends Error {
+  constructor(message: string, readonly provider: NativeProvider) { super(message); }
+}
 
 /** A binding whose every read before admission fails as a SubscriptionReadError. */
-function readsGuarded(b: NativeLaunch): NativeLaunch {
-  const guard = <T>(read: (() => Promise<T>) | undefined) => read && (() => guardedRead(read));
+function readsGuarded(b: NativeLaunch, provider: NativeProvider): NativeLaunch {
+  const guard = <T>(read: (() => Promise<T>) | undefined) => read && (() => guardedRead(read, provider));
   const [enabled, mode, workerMode, ready, readiness, teamRuns] = [guard(b.enabled), guard(b.mode), guard(b.workerMode), guard(b.ready), guard(b.readiness), guard(b.teamRuns)];
-  return { ...b, secret: () => guardedRead(b.secret),
+  return { ...b, secret: () => guardedRead(b.secret, provider),
     ...(enabled ? { enabled } : {}), ...(mode ? { mode } : {}), ...(workerMode ? { workerMode } : {}),
     ...(ready ? { ready } : {}), ...(readiness ? { readiness } : {}), ...(teamRuns ? { teamRuns } : {}) };
 }
-async function guardedRead<T>(read: () => Promise<T>): Promise<T> {
+async function guardedRead<T>(read: () => Promise<T>, provider: NativeProvider): Promise<T> {
   try {
     return await read();
   } catch (err) {
-    throw new SubscriptionReadError((err as Error)?.name ?? 'error');
+    throw new SubscriptionReadError((err as Error)?.name ?? 'error', provider);
   }
 }
 
@@ -500,15 +502,16 @@ export function createLauncher(deps: LaunchDeps) {
     // jobAgentKeys). `unchecked`: a close, which runs no agent of its own, is never refused for a
     // key; it is still handed its workflow's keys, as run-event may find review work to do in it.
     let decision: { repository: string; repositoryId: number; keys: string[] | null; agents: string[]; unscoped?: true; unchecked?: true; label?: string; issue?: number; pullRequest?: number };
-    // A team run's job runs on API keys (docs/team-runs.md), except Claude's when no ANTHROPIC_API_KEY
-    // is set: then its workflow's own Claude routing decides, as it does for the workflow's label.
-    // Read only for a job that needs it, so Claude's subscription never holds up another provider's.
-    const claudeKey = providerKeys('claude').apiKey;
-    const mayUseClaude = !teamRun || (teamRun.agentKeys.includes(claudeKey) &&
-      !(await deps.store.listAgentKeyMeta(req.installationId)).some((k) => k.name === claudeKey));
+    // A team run's job runs on API keys (docs/team-runs.md), except Claude's and Codex's when their own
+    // key is not set: then its workflow's own routing to that subscription decides, as it does for the
+    // workflow's label. Read only for a job that needs it, so one never holds up another provider's.
+    const subscriptionKeys = (['claude', 'codex'] as const).map((p) => providerKeys(p).apiKey);
+    const setKeys = teamRun?.agentKeys.some((k) => subscriptionKeys.some((s) => s === k))
+      ? new Set((await deps.store.listAgentKeyMeta(req.installationId)).map((k) => k.name)) : new Set<string>();
+    const mayUse = (p: NativeProvider) => !teamRun || (teamRun.agentKeys.includes(providerKeys(p).apiKey) && !setKeys.has(providerKeys(p).apiKey));
     const resolveClaude = async () => deps.native?.route.installationId === req.installationId ? deps.native : await deps.resolveNative?.(req.installationId);
-    const resolved = !mayUseClaude ? undefined : teamRun ? await guardedRead(resolveClaude) : await resolveClaude();
-    const binding = teamRun && resolved ? readsGuarded(resolved) : resolved;
+    const resolved = !mayUse('claude') ? undefined : teamRun ? await guardedRead(resolveClaude, 'claude') : await resolveClaude();
+    const binding = teamRun && resolved ? readsGuarded(resolved, 'claude') : resolved;
     const mode = await binding?.mode?.();
     const triggers = binding ? (mode?.triggers ?? legacyNativeTriggers(binding.route)) : [];
     // Codex on a ChatGPT plan (#125): its own session and its own explicit triggers, never legacy ones.
@@ -518,9 +521,11 @@ export function createLauncher(deps: LaunchDeps) {
     let codexBinding: NativeLaunch | undefined;
     let codexMode: NativeMode | undefined;
     let codexFailure: unknown;
-    if (!teamRun && deps.resolveCodex) {
+    if (deps.resolveCodex && mayUse('codex')) {
+      const resolveCodex = () => deps.resolveCodex!(req.installationId);
       try {
-        codexBinding = await deps.resolveCodex(req.installationId);
+        const found = teamRun ? await guardedRead(resolveCodex, 'codex') : await resolveCodex();
+        codexBinding = teamRun && found ? readsGuarded(found, 'codex') : found;
         codexMode = await codexBinding?.mode?.();
       } catch (err) {
         codexFailure = err;
@@ -714,6 +719,13 @@ export function createLauncher(deps: LaunchDeps) {
     if (unavailable) {
       const message = unavailable;
       log({ delivery: req.deliveryId, installationId: req.installationId, nativeDispatch: 'refuse', provider: codexNative?.unavailable ? 'codex' : provider, reason: 'image_unsupported' });
+      if (teamRun) {
+        // Its own reason, as a harness retries `native_worker_unavailable`: only a deployment changes this.
+        await deps.store
+          .recordRefusal(req.installationId, { at: new Date(now()).toISOString(), deliveryId: req.deliveryId, repository: decision.repository, issue: number, reason: message })
+          .catch((err: unknown) => log({ delivery: req.deliveryId, warning: `could not record the refusal: ${(err as Error)?.name}` }));
+        return skip('not_dispatched', { reason: 'worker_image_unsupported', message });
+      }
       if (!req.queued && !req.retry && !req.retryRuntime && deps.notifyRefused) {
         await deps.notifyRefused({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, number: (decision.issue ?? decision.pullRequest)!,
           pullRequest: !isIssue, message, missing: [], configVersion, kind: 'codex_unsupported' })
@@ -780,7 +792,9 @@ export function createLauncher(deps: LaunchDeps) {
     if (teamRun && native && ((readiness && readiness !== 'ready') || support !== 'supported')) {
       // Never parked: a team run's job is started only by sending the request again.
       const action = support === 'reconnect' ? 'reconnect' : readinessAction(readiness ?? 'ready');
-      const who = `${neededBy(teamRun, [claudeKey]).replace('this', 'This')} runs on the ${named} subscription`;
+      // Not ready: about the login judged so. An image that cannot run team runs: about every login of the job.
+      const theirs = (readiness && readiness !== 'ready' ? [provider] : logins).map((p) => providerKeys(p).apiKey);
+      const who = `${neededBy(teamRun, theirs).replace('this', 'This')} runs on the ${named} subscription`;
       if (action === 'wait') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, which is not ready yet (${readiness}): send the request again shortly` });
       const page = installationPage(s.consoleOrigin, req.installationId);
       // No image to reconnect onto runs team runs. Said as its own reason: the worker itself is connected.
@@ -793,8 +807,8 @@ export function createLauncher(deps: LaunchDeps) {
         : readiness === 'not-connected' ? 'which is not connected' : 'which is signed out';
       const message = !unsupported ? `${who}, ${why}. Reconnect ${named} ${at('Subscriptions')}, then send the request again`
         : `${who}, which is connected, but its worker image (${native.route.imageVersion}) is not verified to run team runs. ` + (managed
-          ? `Neither is the deployed image, so reconnecting now would not help: once a deployment has published a verified one, reconnect ${named} ${at('Subscriptions')} and send the request again. Or add ${claudeKey} under Agent keys`
-          : `Reconnecting would not change that: add ${claudeKey} ${at('Agent keys')}, then send the request again`);
+          ? `Neither is the deployed image, so reconnecting now would not help: once a deployment has published a verified one, reconnect ${named} ${at('Subscriptions')} and send the request again. Or add ${theirs.join(' and ')} under Agent keys`
+          : `Reconnecting would not change that: add ${theirs.join(' and ')} ${at('Agent keys')}, then send the request again`);
       await deps.store
         .recordRefusal(req.installationId, { at: new Date(now()).toISOString(), deliveryId: req.deliveryId, repository: decision.repository, issue: number, reason: message })
         .catch((err: unknown) => log({ delivery: req.deliveryId, warning: `could not record the refusal: ${(err as Error)?.name}` }));
@@ -1126,8 +1140,8 @@ export function createLauncher(deps: LaunchDeps) {
     } catch (err) {
       if (!req.teamRun || !(err instanceof SubscriptionReadError)) throw err;
       // Before anything was claimed or reserved, and never moved to an API key: sent again, it is read again.
-      log({ delivery: req.deliveryId, installationId: req.installationId, warning: 'claude subscription unavailable', name: err.message });
-      return { status: 200, disposition: 'not_dispatched', reason: 'native_worker_unavailable', message: `${neededBy(req.teamRun, [providerKeys('claude').apiKey]).replace('this', 'This')} runs on the Claude subscription, which could not be read just now: send the request again shortly` };
+      log({ delivery: req.deliveryId, installationId: req.installationId, warning: `${err.provider} subscription unavailable`, name: err.message });
+      return { status: 200, disposition: 'not_dispatched', reason: 'native_worker_unavailable', message: `${neededBy(req.teamRun, [providerKeys(err.provider).apiKey]).replace('this', 'This')} runs on the ${providerKeys(err.provider).name} subscription, which could not be read just now: send the request again shortly` };
     }
   };
 }
