@@ -29,6 +29,8 @@ export const MAX_TEAMS = 16;
 
 export interface TeamRunDeps {
   installationId: number;
+  /** The stack name its jobs' Job Finished events carry; left out of the answer when it is not set. */
+  stack?: string;
   store: Pick<Store, 'getTenant' | 'getJob' | 'getConfigVersion' | 'pinTeamRun' | 'getTeamRunPin'>;
   readConfig: (installationId: number, version: number) => Promise<string | null>;
   /** The commit a ref (a branch, or `HEAD` for the default branch) is at now, or null when there is none. */
@@ -46,7 +48,7 @@ export interface TeamRunResult extends LaunchResult {
 /** The answer: refused as a whole (nothing started), or one result per team, in the order asked. */
 export type TeamRunsResult =
   | { status: number; disposition: string; team?: string; message?: string }
-  | { status: 200; disposition: 'dispatched'; baseSha: string; runs: TeamRunResult[] };
+  | { status: 200; disposition: 'dispatched'; stack?: string; baseSha: string; runs: TeamRunResult[] };
 
 /**
  * Team runs (docs/team-runs.md): one job per team on one issue of a repository of the published
@@ -177,6 +179,6 @@ export function createTeamRunDispatch(deps: TeamRunDeps) {
       const status = result.disposition === 'throttled' ? 429 : result.status === 200 && !result.jobId ? 409 : result.status;
       runs.push({ ...result, status, team: plan.team });
     }
-    return { status: 200, disposition: 'dispatched', baseSha: base, runs };
+    return { status: 200, disposition: 'dispatched', ...(deps.stack ? { stack: deps.stack } : {}), baseSha: base, runs };
   };
 }

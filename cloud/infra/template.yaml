@@ -737,7 +737,7 @@ Resources:
           JOB_IMAGE_ARN: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${AWS::StackName}-job
           JOB_IMAGE_VERSION_PARAMETER: !Sub /updraft/${AWS::StackName}/job-image-version
           EXECUTION_ROLE_ARN: !GetAtt MicrovmExecutionRole.Arn
-          # A team run job is answered under the stack name its Job Finished event carries (team-runs/job-status.ts).
+          # Team runs and their jobs are answered under the stack name Job Finished carries (team-runs/team-runs.ts, job-status.ts).
           STACK_NAME: !Ref AWS::StackName
           NATIVE_WORKER_ROUTE: !Ref NativeWorkerRoute
           NATIVE_MANAGED_IMAGE_ARN: !If [ManagedClaude, !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${ManagedClaudeImageName}', ""]

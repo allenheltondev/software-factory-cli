@@ -331,6 +331,7 @@ const startTeamRuns = (installationId: number) => {
   if (!launch) return undefined;
   return createTeamRunDispatch({
     installationId,
+    stack: env.STACK_NAME,
     store,
     launch,
     readConfig: readTenantConfig,
