@@ -237,6 +237,21 @@ export function createClaudeAdmission(
       const registry = await read();
       return registry.day === new Date(now).toISOString().slice(0, 10) ? ledger(registry, provider).tenantLaunches[String(installationId)] ?? 0 : 0;
     },
+    /**
+     * What the installation has spent of its day, counting its live session as if it ended now, and
+     * how many more sessions may start under both daily limits (launches, and hours at 8 a session).
+     */
+    async usageToday(installationId: number, now: number, limits = DEFAULT_ADMISSION): Promise<{ launches: number; seconds: number; launchesRemaining: number }> {
+      const registry = await read();
+      const today = registry.day === new Date(now).toISOString().slice(0, 10);
+      const books = ledger(registry, provider);
+      const launches = today ? books.tenantLaunches[String(installationId)] ?? 0 : 0;
+      const live = Object.values(registry.leases).filter((l) => mine(l) && l.installationId === installationId)
+        .reduce((sum, l) => sum + Math.min(l.reservedSeconds ?? SESSION_SECONDS, Math.max(0, Math.ceil((now - (l.launchedAt ?? now)) / 1000))), 0);
+      const seconds = (today ? books.tenants[String(installationId)] ?? 0 : 0) + live;
+      return { launches, seconds, launchesRemaining: Math.max(0, Math.min((limits.tenantLaunchesPerDay ?? DEFAULT_ADMISSION.tenantLaunchesPerDay!) - launches,
+        Math.floor((limits.tenantDailySeconds - seconds) / SESSION_SECONDS))) };
+    },
     reserve(installationId: number, generation: string, now: number, limits = DEFAULT_ADMISSION, recovery = false) {
       return change(
         (registry) => {

@@ -68,6 +68,11 @@ export function nativeAws(store: Store, disabled?: () => Promise<boolean>) {
       workerMode: () => mode.snapshot(route.installationId, route.workerId),
       async ready() { return (await readiness()) === 'ready'; },
       readiness,
+      async activeJob() {
+        const worker = await workers.get(route.installationId, route.workerId);
+        return (worker?.active ?? worker?.settling)?.jobId;
+      },
+      async sessionsRemaining() { return (await managedFor(route.workerId)?.managed?.usageToday(route.installationId))?.launchesRemaining; },
       // The image this session's VM runs, which a rollout does not change; a reconnect starts on the latest.
       async teamRuns() {
         // An operator-pinned route (no managed image version) may be on another image altogether, where

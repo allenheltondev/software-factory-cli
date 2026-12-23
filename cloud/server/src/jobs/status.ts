@@ -17,7 +17,8 @@ export const TEAM_RUN_RETRY_MESSAGE = 'A team run\'s job is not retried here: st
  *   agent_failure    an agent run failed, could not start or was interrupted
  *   verify_failure   the agent's change failed the workflow's verify commands
  *   publish_failure  the run succeeded; its pull request could not be published
- *   timeout          stopped by the watchdog before the microVM's maximum duration
+ *   timeout          stopped by the watchdog before the microVM's maximum duration, or because it
+ *                    showed no sign of work (outcome `stalled`)
  *   state_not_saved  it ran, and what it changed in the shared state was not saved
  *   terminated       the microVM was stopped while the job ran
  *   runner_error     the job could not run (the runner, or the sandbox check, failed)
@@ -63,6 +64,7 @@ export function jobResult(job: Pick<JobSummary, 'status' | 'outcome' | 'detail' 
       if (d.verificationPassed === false) return 'verify_failure';
       return 'agent_failure';
     case 'timed_out':
+    case 'stalled': // stopped for showing no sign of work (jobs/activity.ts)
       return 'timeout';
     case 'canceled':
       return 'canceled';

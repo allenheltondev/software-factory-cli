@@ -528,6 +528,7 @@ export function managedClaude(
     imageVersion,
     imagePolicy,
     launchesToday: (id: number) => admission.launchesToday(id, now()),
+    usageToday: (id: number) => admission.usageToday(id, now(), policy),
     policy: {
       maxSessionSeconds: SESSION_SECONDS,
       idleSeconds: (policy.idleMs ?? IDLE_MS) / 1000,

@@ -92,6 +92,27 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     expect(starting).not.toHaveProperty('fixUrl');
   });
 
+  it('says for each state of the session whose move it is, and dispatches again once it is reconnected mid-benchmark', async () => {
+    const binding = (readiness: NativeReadiness) => ({ ...subscription(readiness), retirement: async () => 'lifetime', sessionsRemaining: async () => 2, activeJob: async () => (await store.listActiveJobs()).find((j) => j.jobId === started1.jobId)?.jobId });
+    const claudeCell = async (readiness: NativeReadiness, runKey: string): Promise<TeamRunResult> => { resolveNative.mockResolvedValue(binding(readiness)); return (await run('vibe', runKey))[1]!; };
+    const started1: TeamRunResult = await claudeCell('ready', 'bench:1');
+    expect(started1).toMatchObject({ disposition: 'launched' });
+    // One subscription job at a time, whatever the configuration's own limits: the rest are told so.
+    const first = started1.jobId;
+    expect(await claudeCell('ready', 'bench:2')).toMatchObject({ status: 429, disposition: 'throttled', reason: 'agent_concurrency', message: expect.stringContaining(first!),
+      subscription: { provider: 'claude', ownerAction: 'wait', activeJobId: first } });
+    // It ends, and then the session reaches its maximum lifetime.
+    await store.finishJob(first!, 'succeeded', { at: Date.now() });
+    await store.releaseJob((await store.getJob(first!))!);
+    expect(await claudeCell('environment-retiring', 'bench:2')).toMatchObject({ status: 409, reason: 'reconnect_required', fixUrl: PAGE,
+      subscription: { provider: 'claude', readiness: 'environment-retiring', retirement: 'lifetime', ownerAction: 'reconnect', sessionsRemaining: 2 } });
+    // The owner reconnects: the new environment starts, then asks for the sign-in, then is ready.
+    expect(await claudeCell('worker-starting', 'bench:2')).toMatchObject({ reason: 'native_worker_unavailable', subscription: { readiness: 'worker-starting', ownerAction: 'wait' } });
+    expect(await claudeCell('auth-required', 'bench:2')).toMatchObject({ reason: 'sign_in_required', subscription: { readiness: 'auth-required', ownerAction: 'sign-in' } });
+    // The very same request that was refused three times starts now.
+    expect(await claudeCell('ready', 'bench:2')).toMatchObject({ disposition: 'launched' });
+  });
+
   it('starts every cell with the subscription connected: the Claude one on it, without the key', async () => {
     claudeSubscription('ready');
     const runs = await run();
@@ -126,7 +147,9 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     expect(retired[0]!.message).toMatch(/^This team's reviewer runs on the Claude subscription/);
     claudeSubscription('ready');
     const runs = await run('claude', 'bench:3');
-    expect(dispositions(runs)).toEqual(['launched', 'launched', 'launched']);
+    // All three need the one worker, which runs one job at a time: the first has it, with no maxConcurrent set.
+    expect(dispositions(runs)).toEqual(['launched', 'throttled', 'throttled']);
+    expect(runs.slice(1).map((r) => r.reason)).toEqual(['agent_concurrency', 'agent_concurrency']);
     // The coder's own key still goes with the job; Claude's never does.
     expect((await store.getJob(runs[0]!.jobId!))!).toMatchObject({ native: { workerId: 'managed-55' }, agentKeys: ['MISTRAL_API_KEY'] });
   });

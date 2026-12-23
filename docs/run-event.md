@@ -13,7 +13,7 @@ shared between the runs ([Shared state](#shared-state)).
 
 ```
 updraft run-event --event-file <path> [--event-name issues] [--delivery-id <id>] [--json]
-                  [--deadline-minutes <n>] [--worker-git-credentials] [--retry] [--shared-state <file>]
+                  [--deadline-minutes <n>] [--cooldown-wait-minutes <n>] [--worker-git-credentials] [--retry] [--shared-state <file>]
                   [--on-behalf-of <login> --applied-by <bot>]
 ```
 
@@ -24,6 +24,7 @@ updraft run-event --event-file <path> [--event-name issues] [--delivery-id <id>]
 | `--delivery-id <id>` | The delivery's `X-GitHub-Delivery` header. Only written to the logs and the summary; it decides nothing |
 | `--json` | Print one JSON object on stdout when the command ends (see [The summary](#the-summary)) |
 | `--deadline-minutes <n>` | Stop everything, a running agent included, after this long. Default: no limit of its own; the action's `timeoutMinutes` and `verifyTimeoutMinutes` bound each agent and verification, and `autoMergeWaitMinutes` the wait for checks |
+| `--cooldown-wait-minutes <n>` | Wait at most this long for a usage-limit [cooldown](#cooldowns), counted from when it is found, even when it ends before the deadline. For a caller whose machine other work waits for |
 | `--worker-git-credentials` | Fetch with the worker's GitHub credentials even into a clone this command did not create (see [The clone](#the-clone)) |
 | `--retry` | First requeue the event's jobs that failed, were interrupted or canceled, as `updraft retry` does, so this run does them again instead of ending as a `duplicate-delivery` (see [Idempotency](#idempotency)). A job that succeeded, or that was held for a human, is left as it is. For a launcher that retries from a console, on the state database it holds |
 | `--on-behalf-of <login>`, `--applied-by <bot>` | Both or neither. The trigger label was applied by a GitHub App (`--applied-by`, its bot login, `name[bot]`) for this GitHub login, and the caller has checked that this person asked. The application by that bot that the event is about then counts as theirs, for the allowlist and on the job; nothing else changes. For Updraft Cloud's console, which applies a label for a member (see [Finding the event](#finding-the-event)) |
@@ -351,7 +352,7 @@ whose every eligible agent is cooling down after a usage limit stays queued. A w
 up simply runs it when the cooldown ends. This command:
 
 - **waits**, when the cooldown ends before `--deadline-minutes` (without a deadline: within five
-  minutes), and then runs the job;
+  minutes; with `--cooldown-wait-minutes`: within that long too), and then runs the job;
 - otherwise **ends with outcome `deferred` and exit code 4.** The job stays `queued` in the state
   database and `deferredUntil` says when the cooldown ends. Nothing retries it by itself:
   **delivering the event again after that time is the retry.** The next run finds the queued job
@@ -511,7 +512,7 @@ The worst of these is the outcome (`failed`, then `publish-failed`, `not-started
 | --- | --- |
 | 0 | Nothing to do (a restored publication included: `stateRestored`; and an abandoned run that was closed without being resumed: `abandonedRun`); or the event's job and every job that followed from it in this run succeeded, and what they produced was published, pushed or posted; or the job was canceled before an agent started; or another run of the same event published first, or revised for the same review first. Where the pull request stands is in `loop`: one that was reviewed and not merged, or waits for a person or for checks, is still exit code 0 ([What counts as success](#what-counts-as-success)) |
 | 1 | A job of the event, **or a reviewer or revision job that followed from it in this run**, failed, was not published, pushed or posted, or never started; or the command failed (invalid config, a mode other than `live`, GitHub unreachable, the event could not be matched, a lost publication that cannot be restored) |
-| 2 | The event file is missing or not JSON, or `--deadline-minutes` is not a positive number |
+| 2 | The event file is missing or not JSON, or `--deadline-minutes` or `--cooldown-wait-minutes` is not a positive number |
 | 3 | Another worker holds the lock of this state directory |
 | 4 | Deferred: work of the event waits for a usage-limit cooldown and is still queued in the state database. Merge the state as usual and deliver the event again after `deferredUntil` |
 | 5 | The state database was written by a newer `updraft`. Nothing was started; use a newer version |

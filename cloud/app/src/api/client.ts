@@ -299,7 +299,7 @@ export interface NativeClaudeView {
   retired?: boolean;
   retirementReason?: string;
   idleExpiresAt?: string;
-  connectionPolicy?: { maxSessionSeconds: number; idleSeconds: number; concurrentSessions: number; tenantDailySeconds: number; platformDailySeconds: number; tenantLaunchesPerDay: number; platformLaunchesPerDay: number };
+  connectionPolicy?: { maxSessionSeconds: number; idleSeconds: number; concurrentSessions: number; tenantDailySeconds: number; platformDailySeconds: number; tenantLaunchesPerDay: number; platformLaunchesPerDay: number; tenantLaunchesToday?: number; tenantLaunchesRemaining?: number };
   sessionExpiresAt?: string;
   recovery?: { state: 'required' | 'stopping' | 'stopped' };
   managed?: boolean;
@@ -514,6 +514,8 @@ export interface JobView {
   startedAt?: string;
   queuedSeconds?: number;
   /** Launched but not started: why. */
+  /** Started and not finished: what it is doing, and when it last showed it. */
+  activity?: { state: string; message: string; agent?: string; lastActivityAt?: string; idleSeconds?: number; waitUntil?: string; stopsAt?: string };
   wait?: { reason: string; message: string; waitedSeconds: number; position?: number; queued?: number; activeJobId?: string; deadlineAt: string };
   /** An owner can cancel it while it waits. */
   canCancel?: boolean;

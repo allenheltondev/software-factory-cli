@@ -128,7 +128,7 @@ the person belongs to one installation.
 | `list_deliveries` | `jobs:read` | Webhook deliveries and what Updraft did with each. |
 | `start_issue` | `jobs:write` | The App applies a trigger label on an open issue for this person, as the console's **Start work on an issue** does. Runs agents. |
 | `retry_job` | `jobs:write` | Run a job that did not finish its work again. Runs agents. |
-| `stop_job` | `jobs:write` | Stop a running job and pause its workflow. |
+| `stop_job` | `jobs:write` | Stop a running job and pause its workflow (a team run's job: only that job). |
 | `resume_job` / `resume_workflow` | `jobs:write` | Lift a stop's pause (owners only). Runs nothing by itself. |
 | `cancel_queued_job` | `jobs:write` | Take a job out of the admission queue (owners only). |
 | `get_teams` | `config:read` | Start here for configuration: every agent (provider, model, effort, on or off, key set, teams), every team and the workflows that code or review with it, every workflow and repository, and who may start work. |
@@ -158,13 +158,19 @@ runs one job at a time.
 | `launchedAt`, `startedAt` | When it was launched, and when its runner started. No `startedAt`: no agent has run. |
 | `queuedSeconds`, `durationSeconds` | The time between the two (so far, while it waits; up to its end, for a job that never started), and the run alone. Compare runs by `durationSeconds`. |
 | `wait` | Only while it has not started: `reason` (`worker_busy`, `worker_next_poll`, `worker_offline`, `login_required`, `workflow_paused`, `starting`, `unknown`), `message`, `position` of `queued`, `activeJobId` and `deadlineAt`. |
+| `activity` | Only while it runs: `state` (`coding`, `reviewing`, `revising`, `working` between agents, `waiting` for a usage limit with `waitUntil`, `stalled`, or `running` when its runner says no more), `message`, `agent`, `lastActivityAt` and `idleSeconds`. Logs, steps and telemetry only arrive when the job finishes. |
+
+A job is `stalled` after 15 minutes with no sign of work: its agent wrote nothing and Updraft logged
+no step. On the subscription worker it is stopped at `stopsAt`, 45 minutes in, and ends `stalled`, so
+the next job can run; the session stays signed in unless the runner does not stop either.
 
 `position` is the order the worker looks at its queue, which is by job id and not by arrival, so it
 can change. `deadlineAt` is the job's time limit; it counts from the launch, so a long wait leaves
 less time to run, and a job still waiting then ends `launch_failed`.
 
 `connectionPolicy` in `get_subscription` limits worker **sessions**, not jobs: `tenantLaunchesToday`
-of `tenantLaunchesPerDay` environments started this UTC day, and `concurrentSessions` across the
+of `tenantLaunchesPerDay` environments started this UTC day (`tenantLaunchesRemaining` may still
+start, under that count and the daily hours, `tenantDailySeconds`), and `concurrentSessions` across the
 whole deployment (an installation has one). Reaching either refuses a new connection; it never
 queues a job.
 

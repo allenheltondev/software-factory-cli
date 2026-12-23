@@ -586,7 +586,8 @@ function SubscriptionConnectionPage({ api, source, provider: t, section }: { api
                     <p className="text-sm text-muted-foreground">
                       Up to {view.connectionPolicy.tenantLaunchesPerDay} new environments per UTC day, within a{' '}
                       {view.connectionPolicy.tenantDailySeconds / 3600}-hour runtime budget. Unused runtime is released
-                      only after the environment has stopped.
+                      only after the environment has stopped. One environment runs many jobs, one at a time.
+                      {view.connectionPolicy.tenantLaunchesRemaining !== undefined && ` ${view.connectionPolicy.tenantLaunchesRemaining} more can start today.`}
                     </p>
                   )}
                   {view.sessionExpiresAt && !view.retired && (

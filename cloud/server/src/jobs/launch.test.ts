@@ -142,7 +142,8 @@ describe('the launcher', () => {
     expect(await store.listActiveJobs()).toHaveLength(0);
     // Already terminated is also confirmation; the termination API need not be called again.
     expect(terminated).toEqual([]);
-    expect(await createLauncher(deps)(request({}, 'new-label-event'))).toMatchObject({ disposition: 'not_dispatched', reason: 'workflow_paused' });
+    expect(await createLauncher(deps)(request({}, 'new-label-event'))).toMatchObject({ disposition: 'not_dispatched', reason: 'workflow_paused',
+      message: expect.stringMatching(/^An owner stopped work on #\d+ \(at .*\), .* resumes workflow \d+-i\d+ in the console/) });
   });
 
   it('keeps canceled work fenced and holds capacity when RunMicrovm loses its response', async () => {
@@ -995,7 +996,9 @@ describe('the launcher', () => {
     it('starts nothing while the kill switch is on, and claims nothing', async () => {
       let engaged = true;
       const launch = createLauncher({ ...deps, killSwitch: { engaged: async () => engaged } });
-      expect(await launch(request())).toMatchObject({ status: 200, disposition: 'kill_switch' });
+      expect(await launch(request())).toMatchObject({ status: 200, disposition: 'kill_switch', reason: 'kill_switch_on', message: expect.stringContaining('paused by its operator') });
+      const unreadable = createLauncher({ ...deps, killSwitch: { engaged: async () => true, state: async () => 'unreadable' } });
+      expect(await unreadable(request())).toMatchObject({ status: 200, disposition: 'kill_switch', reason: 'kill_switch_unreadable', message: expect.stringContaining('No one paused it') });
       expect(runs).toEqual([]);
       engaged = false;
       expect((await launch(request())).disposition).toBe('launched');

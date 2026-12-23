@@ -549,7 +549,7 @@ describe('updraft run-event: what the caller got wrong', () => {
     });
     await program.parseAsync(['node', 'updraft', 'run-event', '--event-file', 'e.json', '--delivery-id', 'd1', '--json']);
     expect(seen[0]).toMatchObject({ eventFile: 'e.json', eventName: 'issues', deliveryId: 'd1', json: true });
-    await program.parseAsync(['node', 'updraft', 'run-event', '--event-file', 'e.json', '--event-name', 'pull_request_review', '--deadline-minutes', '30']);
-    expect(seen[1]).toMatchObject({ eventName: 'pull_request_review', deadlineMinutes: '30' });
+    await program.parseAsync(['node', 'updraft', 'run-event', '--event-file', 'e.json', '--event-name', 'pull_request_review', '--deadline-minutes', '30', '--cooldown-wait-minutes', '10']);
+    expect(seen[1]).toMatchObject({ eventName: 'pull_request_review', deadlineMinutes: '30', cooldownWaitMinutes: '10' });
   });
 });

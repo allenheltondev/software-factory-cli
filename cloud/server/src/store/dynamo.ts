@@ -1,5 +1,6 @@
 import { destinationOf, jobTelemetrySnapshotOf, loopOf, routingOf, stepsOf, telemetryOf } from '../jobs/lifecycle.js';
 import { storedPinnedBaseShaOf, storedTeamRunOf } from '../team-runs/config.js';
+import type { JobActivity } from '../jobs/activity.js';
 import { nativePartition } from '../native/store.js';
 import { NATIVE_SLOT_HOLD_UNTIL } from '../native/route.js';
 import { jobLogins, managedWorkerId } from '../native/provider.js';
@@ -213,6 +214,16 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
   const slotSk = (n: number) => `SLOT#${String(n).padStart(4, '0')}`;
   const PLATFORM = 'PLATFORM#JOBS';
   const activeKey = (jobId: string) => ({ pk: 'PLATFORM#ACTIVE', sk: `JOB#${jobId}` });
+  /** Changes a job's record while it has not finished; nothing happens to any other. */
+  const updateUnfinished = async (jobId: string, UpdateExpression: string, values: Record<string, unknown>) => {
+    try {
+      await client.send(new UpdateCommand({ TableName: T, Key: { pk: `JOB#${jobId}`, sk: 'META' }, UpdateExpression,
+        ConditionExpression: 'attribute_exists(pk) AND #status <> :finished', ExpressionAttributeNames: { '#status': 'status' },
+        ExpressionAttributeValues: { ...values, ':finished': 'finished' } }));
+    } catch (err) {
+      if (!(err instanceof ConditionalCheckFailedException)) throw err;
+    }
+  };
   const jobSummaryKey = (job: Pick<Job, 'installationId' | 'createdAt' | 'jobId'>) => ({ pk: `TENANT#${job.installationId}`, sk: `JOB#${job.createdAt}#${job.jobId}` });
   /** An item whose TTL has passed is gone, whether or not DynamoDB has deleted it yet. */
   const liveItem = (i: Record<string, unknown>) => typeof i.ttl !== 'number' || i.ttl * 1000 > Date.now();
@@ -852,6 +863,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(typeof i.launchingAt === 'number' ? { launchingAt: i.launchingAt } : {}),
         ...(typeof i.stopRequestedAt === 'number' ? { stopRequestedAt: i.stopRequestedAt } : {}),
         ...(typeof i.releasedAt === 'number' ? { releasedAt: i.releasedAt } : {}),
+        ...(i.activity && typeof i.activity === 'object' ? { activity: i.activity as JobActivity } : {}),
+        ...(typeof i.stalledAt === 'number' ? { stalledAt: i.stalledAt } : {}),
       };
     },
 
@@ -967,6 +980,13 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         if (!(err instanceof ConditionalCheckFailedException)) throw err;
         return false;
       }
+    },
+
+    async recordJobActivity(jobId, activity) {
+      await updateUnfinished(jobId, 'SET activity = :a', { ':a': activity });
+    },
+    async markStalled(jobId, at) {
+      await updateUnfinished(jobId, 'SET stalledAt = if_not_exists(stalledAt, :at), stopRequestedAt = if_not_exists(stopRequestedAt, :at)', { ':at': at });
     },
 
     async finishJob(jobId, outcome, finish) {

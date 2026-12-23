@@ -973,6 +973,23 @@ describe('dynamo store: delivery claims and finished jobs (review fixes on #80)'
     expect((await store.getJobSummary(55, completed.jobId))?.stop?.executionMicrovmId).toBe('mvm-retiring');
   });
 
+  it('keeps a running job\'s activity and its stall, and changes neither once it finished', async () => {
+    const table = fakeTable(); const store = createDynamoStore('T', table.client);
+    const job: Job = { jobId: 'job_activity01', installationId: 55, repositoryId: 9, repository: 'acme/web', issue: 12, tokenHash: 'hash', configVersion: 1,
+      deliveryId: 'd-activity', eventName: 'issues', status: 'launched', createdAt: new Date().toISOString(), expiresAt: Date.now() + 3600000 };
+    await store.putJob(job);
+    const activity = { reportedAt: 2000, lastActivityAt: 1000, phase: 'agent' as const, step: 'review' as const, agent: 'codex' };
+    await store.recordJobActivity(job.jobId, activity);
+    await store.markStalled(job.jobId, 3000);
+    await store.markStalled(job.jobId, 4000);
+    expect(await store.getJob(job.jobId)).toMatchObject({ activity, stalledAt: 3000, stopRequestedAt: 3000 });
+    await store.finishJob(job.jobId, 'stalled');
+    await store.recordJobActivity(job.jobId, { ...activity, reportedAt: 9000 });
+    expect((await store.getJob(job.jobId))?.activity).toEqual(activity);
+    await store.recordJobActivity('job_unknown01', activity);
+    expect(await store.getJob('job_unknown01')).toBeNull();
+  });
+
   it('holds a GitHub command\'s pause on every subject or none, and claims each command once (#135)', async () => {
     const table = fakeTable(); const store = createDynamoStore('T', table.client);
     const pause = { jobId: 'control-77', at: 1000, by: 'github:pat', confirmedAt: 1000, repository: 'acme/web', issue: 12, control: { kind: 'pause' as const, source: '77' } };

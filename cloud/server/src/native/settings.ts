@@ -24,6 +24,8 @@ export function createNativeSettingsService(d: {
     policy?: { maxSessionSeconds: number; idleSeconds: number; concurrentSessions: number; tenantDailySeconds: number; platformDailySeconds: number; tenantLaunchesPerDay: number; platformLaunchesPerDay: number };
     /** Worker environments (sessions, not jobs) started for the installation this UTC day. */
     launchesToday?(id: number): Promise<number>;
+    /** The same, with the hours spent and how many more sessions may start this UTC day (admission.ts usageToday). */
+    usageToday?(id: number): Promise<{ seconds: number; launchesRemaining: number }>;
     retire?(id: number, generation: string): Promise<boolean>;
     /** Whether the deployed image can run this provider (Codex: verified with Codex, #125). Absent: it can. */
     available?(): Promise<boolean>;
@@ -140,11 +142,12 @@ export function createNativeSettingsService(d: {
     ]);
     const stale = !worker || worker.microvmId !== r.microvmId || worker.imageVersion !== r.imageVersion || worker.fenced === true || now() - worker.heartbeatAt > 60_000;
     const managed = r !== d.route ? d.managed : undefined;
-    const [imageUpdate, pending, session, queued, launchesToday] = await Promise.all([
+    const [imageUpdate, pending, session, queued, launchesToday, usage] = await Promise.all([
       upgradeOf(r, routeWorkerVersion(r, worker)), managed?.sessions.pending?.(installationId), managed?.sessions.session?.(installationId),
       worker ? d.workers.queued(r.installationId, r.workerId) : Promise.resolve([]),
       // Shown beside the limit it counts against; unread, it is left out.
       managed?.launchesToday?.(installationId).catch(() => undefined),
+      managed?.usageToday?.(installationId).catch(() => undefined),
     ]);
     const upgrade = imageUpdate?.optional ? undefined : imageUpdate;
     const lifecycle = await managed?.lifecycle?.(installationId, r.generation);
@@ -165,7 +168,7 @@ export function createNativeSettingsService(d: {
       startupFailed: lifecycle?.startupFailed ?? false,
       retired: lifecycle?.retired ?? false,
       ...(lifecycle?.retirementReason ? { retirementReason: lifecycle.retirementReason } : {}),
-      ...(managed?.policy ? { connectionPolicy: { ...managed.policy, ...(lifecycle?.idleSeconds !== undefined ? { idleSeconds: lifecycle.idleSeconds } : {}), ...(launchesToday !== undefined ? { tenantLaunchesToday: launchesToday } : {}) } } : {}),
+      ...(managed?.policy ? { connectionPolicy: { ...managed.policy, ...(lifecycle?.idleSeconds !== undefined ? { idleSeconds: lifecycle.idleSeconds } : {}), ...(launchesToday !== undefined ? { tenantLaunchesToday: launchesToday } : {}), ...(usage ? { tenantLaunchesRemaining: usage.launchesRemaining, tenantSecondsToday: usage.seconds } : {}) } } : {}),
       ...(lifecycle?.idleExpiresAt && !lifecycle.retired ? { idleExpiresAt: lifecycle.idleExpiresAt } : {}),
       ...(recovery ? { recovery } : {}),
       ...(lifecycle?.expiresAt && !lifecycle.retired ? { sessionExpiresAt: lifecycle.expiresAt } : !lifecycle?.retired && session?.microvmId === r.microvmId ? { sessionExpiresAt: new Date(session.requestedAt + 8 * 60 * 60_000).toISOString() } : {}),

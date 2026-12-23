@@ -575,6 +575,62 @@ describe('native worker Cloud dispatch', () => {
     expect((await store.getJob(waiting.jobId!))?.microvmId).toBeUndefined();
   });
 
+  const brokerFor = (job: Job) => {
+    const broker = createBroker({ store, native: control, loadSettings: async () => null, github: { createInstallationToken: vi.fn(), getBotUser: vi.fn() },
+      assumeRole: vi.fn().mockResolvedValue({ accessKeyId: 'ASIA', secretAccessKey: 's', sessionToken: 't', expiration: new Date(clock + 3600_000).toISOString() }),
+      terminateMicrovm, microvmState: async () => state, policy: { bucket: 'bucket', partition: 'aws', region: 'us-east-1', accountId: '123456789012' }, now: () => clock });
+    return (action: string, extra = {}) => broker({ action, jobId: job.jobId, token: nativeJobToken(secret, job.jobId), ...extra });
+  };
+  /** The dispatcher's heartbeats over this long; ends early on the first cancel. */
+  const beatFor = async (ms: number) => {
+    for (const end = clock + ms; clock < end;) {
+      clock += 30_000;
+      if ((await control.handle(input('heartbeat'))).cancel) return true;
+    }
+    return false;
+  };
+  it('stops a started job that shows no sign of work, says so, and gives the worker to the next one', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    expect(await call('progress', { progress: { phase: 'agent', step: 'implement', agent: 'claude', idleSeconds: 0 } })).toEqual({ ok: true, recorded: true });
+    // Still reporting, but the agent has written nothing since.
+    expect(await beatFor(40 * 60_000)).toBe(false);
+    await call('progress', { progress: { phase: 'agent', step: 'implement', agent: 'claude', idleSeconds: 40 * 60 } });
+    expect(await beatFor(10 * 60_000)).toBe(true);
+    expect((await store.getJob(job.jobId))?.stalledAt).toBe(clock);
+    // Its runner is told to stop, reports and is gone: the session stays signed in and free.
+    await call('finish', { outcome: 'terminated' });
+    expect(await call('terminate')).toMatchObject({ ok: true });
+    expect((await store.listRecentJobs(55, 10))[0]).toMatchObject({ status: 'finished', outcome: 'stalled' });
+    expect(await store.listActiveJobs()).toHaveLength(0);
+    expect(await store.getWorkflowPause(55, 9, 12)).toBeNull();
+    expect(terminateMicrovm).not.toHaveBeenCalled();
+    const next = (await launch(request('delivery-2'))).jobId!;
+    expect(await control.handle(input('poll'))).toMatchObject({ request: { payload: { broker: { jobId: next } } } });
+  });
+  it('fences the worker of a stalled job whose runner does not stop either, and still frees its capacity', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    await call('progress', { progress: { phase: 'working', idleSeconds: 0 } });
+    expect(await beatFor(50 * 60_000)).toBe(true);
+    clock += WORKER_LEASE_MS + 1; state = 'TERMINATED';
+    expect(await control.reconcile((await store.getJob(job.jobId))!)).toBe(true);
+    expect((await store.getJob(job.jobId))?.outcome).toBe('stalled');
+    expect(await store.listActiveJobs()).toHaveLength(0);
+  });
+  it('never calls a job stalled that waits for a usage limit, keeps showing work, or whose runner reports nothing', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    expect(await beatFor(60 * 60_000)).toBe(false); // an image from before progress reports
+    await call('progress', { progress: { phase: 'waiting', waitReason: 'usage_limit', waitSeconds: 40 * 60, idleSeconds: 0 } });
+    expect(await beatFor(60 * 60_000)).toBe(false);
+    await call('progress', { progress: { phase: 'agent', idleSeconds: 5 } });
+    expect(await beatFor(30 * 60_000)).toBe(false);
+  });
+
   it('recovers a never-started queued job after replacement with a fresh per-job token and unchanged deadline', async () => {
     const job = await queued();
     await store.putJob({ ...job, native: { ...job.native!, generation: 'old-generation' } });

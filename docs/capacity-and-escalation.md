@@ -40,7 +40,9 @@ recorded as an ordinary `failed` run whose error says so, and the job returns to
   their own; the next claim after expiry runs the job (no manual step).
 - A job is requeued at most `maxDeferrals` times for usage limits, then it fails (no retry storm).
 - Authentication failures ("not logged in", 401, invalid key) and any unrecognized error are **not**
-  quota exhaustion: they are ordinary failures, unchanged.
+  quota exhaustion: they are ordinary failures, unchanged. So is an API key whose account has no paid
+  quota left (OpenAI's `insufficient_quota`, which Codex prints as "Quota exceeded. Check your plan and
+  billing details."): waiting does not bring it back, so the run fails at once and says so.
 - A user `updraft cancel` always wins over requeueing.
 
 ### Fallback

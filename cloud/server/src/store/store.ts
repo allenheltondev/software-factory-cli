@@ -20,6 +20,7 @@
  * uninstalled, so DynamoDB deletes the tenant and its members once the retention has passed.
  */
 
+import type { JobActivity } from '../jobs/activity.js';
 import type { JobLoop, JobQuality, JobRouting, JobStep, JobTelemetryReport, JobTelemetrySnapshot, LinkDestination } from '../jobs/lifecycle.js';
 import { workflowSubjects, WorkflowPausedError } from '../jobs/workflow-gate.js';
 
@@ -547,6 +548,10 @@ export interface Job {
    * nothing is served for it after, and it can never start, whatever its outcome says.
    */
   stopRequestedAt?: number;
+  /** Its runner's latest progress report (jobs/activity.ts). Absent: none yet, or an image from before reports. */
+  activity?: JobActivity;
+  /** Epoch ms when it was stopped for showing no sign of work (native/control.ts). */
+  stalledAt?: number;
   /** Epoch ms when its slots and unused time were given back (releaseJob), once Lambda showed its microVM terminated. */
   releasedAt?: number;
 }
@@ -570,6 +575,8 @@ export interface JobStop {
   reconnectRequired?: boolean;
   resumedAt?: number;
   resumedBy?: string;
+  /** The issues and pull requests the stop paused; none for most team run jobs. Absent: a stop from before this was kept. */
+  paused?: number[];
 }
 
 /**
@@ -842,6 +849,10 @@ export interface Store {
   attachMicrovm(jobId: string, microvmId: string): Promise<boolean>;
   /** The broker records what it handed the job for telemetry at its first `start`. Set once: false when it already was. */
   setJobTelemetrySnapshot(jobId: string, snapshot: JobTelemetrySnapshot): Promise<boolean>;
+  /** The runner's latest progress report, on a job that has not finished. */
+  recordJobActivity(jobId: string, activity: JobActivity): Promise<void>;
+  /** Retires an unfinished job that shows no sign of work: as markStopping, and says why (`stalledAt`). */
+  markStalled(jobId: string, at: number): Promise<void>;
   /**
    * A console retry's claim on a job (jobs/retry.ts), taken before it launches anything: one
    * request at a time, and none once a retry started a job. `child` is the id the job it is about
@@ -1630,6 +1641,14 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       if (!j || j.telemetrySnapshot !== undefined) return false;
       jobs.set(jobId, { ...j, telemetrySnapshot: structuredClone(snapshot) });
       return true;
+    },
+    async recordJobActivity(jobId, activity) {
+      const j = jobs.get(jobId);
+      if (j && j.status !== 'finished') jobs.set(jobId, { ...j, activity: { ...activity } });
+    },
+    async markStalled(jobId, at) {
+      const j = jobs.get(jobId);
+      if (j && j.status !== 'finished') jobs.set(jobId, { ...j, stalledAt: j.stalledAt ?? at, stopRequestedAt: j.stopRequestedAt ?? at });
     },
     async purgeTenantPartition(id) {
       tenants.delete(id);

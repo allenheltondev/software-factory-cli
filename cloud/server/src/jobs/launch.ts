@@ -2,7 +2,7 @@ import { waitingId } from '../native/sessions.js';
 import { isManagedWorkerId, jobLogins, managedWorkerId, orderLogins, parseManagedWorkerId, providerKeys, providerOfWorker, type NativeProvider } from '../native/provider.js';
 import type { RefusalNotice } from './notices.js';
 import { retirementCode, retirementWords } from '../native/retirement.js';
-import { workflowIsPaused } from './stop.js';
+import { workflowIsPaused, workflowPause } from './stop.js';
 import { WorkflowPausedError } from './workflow-gate.js';
 import type { NativeMode } from '../native/store.js';
 import { randomBytes } from 'node:crypto';
@@ -133,6 +133,10 @@ export interface NativeLaunch {
    * `reconnect` when it cannot but a new session's would. Absent: it cannot.
    */
   teamRuns?(): Promise<'supported' | 'reconnect' | 'unsupported'>;
+  /** The job the worker is on now; undefined when it is free. */
+  activeJob?(): Promise<string | undefined>;
+  /** New worker sessions (never jobs) the installation may still start this UTC day. */
+  sessionsRemaining?(): Promise<number | undefined>;
   /** A managed session that is sealed (`environment-retiring`): why it was retired, as recorded. */
   retirement?(): Promise<string | undefined>;
   /**
@@ -362,6 +366,21 @@ export interface LaunchRequest {
   };
 }
 
+/** The subscription worker as a refused team run found it: which state refused it, and whose move it is. */
+export interface SubscriptionState {
+  provider: NativeProvider;
+  /** The worker's or its login's state; absent when the worker is fine and only busy. */
+  readiness?: NativeReadiness;
+  /** Why a session that is over was ended. */
+  retirement?: string;
+  /** `wait`: nobody's, send the request again later. `sign-in`, `reconnect`: an owner's, at `fixUrl`. */
+  ownerAction: 'sign-in' | 'reconnect' | 'wait';
+  /** The job the worker is on, when that is a team run's job too. */
+  activeJobId?: string;
+  /** With `sign-in` or `reconnect`: how many new sessions (each serves many jobs) may still start this UTC day. */
+  sessionsRemaining?: number;
+}
+
 export interface LaunchResult {
   status: number;
   disposition: string;
@@ -375,6 +394,8 @@ export interface LaunchResult {
   configVersion?: number;
   /** A team run's job refused for a subscription sign-in: the console page where an owner reconnects it. */
   fixUrl?: string;
+  /** A team run's job refused for its subscription worker: the worker's state then. */
+  subscription?: SubscriptionState;
   /** launch_failed: the error's class. */
   errorClass?: string;
   /** coalesced: the job of the same pull request this event was folded into. */
@@ -635,10 +656,12 @@ export function createLauncher(deps: LaunchDeps) {
     }
     // The issue or pull request the job is for: refusals and over-quota comments name it.
     const number = (decision.issue ?? decision.pullRequest)!;
-    if (await workflowIsPaused(deps.store, { installationId: req.installationId, repositoryId: decision.repositoryId,
+    const pause = await workflowPause(deps.store, { installationId: req.installationId, repositoryId: decision.repositoryId,
       issue: decision.issue, pullRequest: decision.pullRequest, workflowIssue,
-      resumeOf: req.retry ? req.retryRuntime?.resumeOf : undefined })) return skip('not_dispatched', {
-      reason: 'workflow_paused', message: 'An owner stopped this workflow. Resume automation or explicitly retry the stopped job to continue.',
+      resumeOf: req.retry ? req.retryRuntime?.resumeOf : undefined });
+    if (pause) return skip('not_dispatched', {
+      reason: 'workflow_paused', message: `An owner stopped work on #${number} (at ${new Date(pause.at).toISOString()}), which pauses it for every job. `
+        + `To continue, an owner resumes workflow ${decision.repositoryId}-${decision.issue !== undefined ? 'i' : 'p'}${number} in the console, or explicitly retries the stopped job.`,
     });
 
     // Work pinned to a Codex-only session (started before sessions held both logins) moves to the
@@ -738,7 +761,11 @@ export function createLauncher(deps: LaunchDeps) {
     if (!imageVersion) return skip('jobs_off');
     if (await killSwitch.engaged()) {
       log({ delivery: req.deliveryId, installationId: req.installationId, ignored: 'the kill switch is on' });
-      return skip('kill_switch');
+      // Told apart: an operator's decision, or a switch that could not be read just now (which counts as on).
+      const unreadable = await killSwitch.state?.() === 'unreadable';
+      return skip('kill_switch', unreadable
+        ? { reason: 'kill_switch_unreadable', message: 'Whether Updraft Cloud is paused could not be checked just now, so nothing was started. No one paused it: try again shortly' }
+        : { reason: 'kill_switch_on', message: 'Updraft Cloud is paused by its operator: nothing starts until they turn it on again' });
     }
 
     /** The issue's workflow waits for the sign-in (workflows/recorder.ts); it is blocked if no one signs in. */
@@ -795,8 +822,11 @@ export function createLauncher(deps: LaunchDeps) {
       const action = support === 'reconnect' ? 'reconnect' : readinessAction(readiness ?? 'ready');
       // Not ready: about the login judged so. An image that cannot run team runs: about every login of the job.
       const theirs = (readiness && readiness !== 'ready' ? [provider] : logins).map((p) => providerKeys(p).apiKey);
+      const state = { provider, ...(readiness && readiness !== 'ready' ? { readiness } : {}), ...(retirement ? { retirement } : {}) };
       const who = `${neededBy(teamRun, theirs).replace('this', 'This')} runs on the ${named} subscription`;
-      if (action === 'wait') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, which is not ready yet (${readiness}): send the request again shortly` });
+      if (action === 'wait') return { ...skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, which is not ready yet (${readiness}): send the request again shortly` }),
+        subscription: { ...state, ownerAction: 'wait' } };
+      const sessionsRemaining = await judged?.sessionsRemaining?.().catch(() => undefined);
       const page = installationPage(s.consoleOrigin, req.installationId);
       // No image to reconnect onto runs team runs. Said as its own reason: the worker itself is connected.
       const unsupported = support === 'unsupported';
@@ -813,7 +843,9 @@ export function createLauncher(deps: LaunchDeps) {
       await deps.store
         .recordRefusal(req.installationId, { at: new Date(now()).toISOString(), deliveryId: req.deliveryId, repository: decision.repository, issue: number, reason: message })
         .catch((err: unknown) => log({ delivery: req.deliveryId, warning: `could not record the refusal: ${(err as Error)?.name}` }));
-      return { ...skip('not_dispatched', { reason: unsupported ? 'worker_image_unsupported' : action === 'reconnect' ? 'reconnect_required' : 'sign_in_required', message }), ...(fixUrl ? { fixUrl } : {}) };
+      return { ...skip('not_dispatched', { reason: unsupported ? 'worker_image_unsupported' : action === 'reconnect' ? 'reconnect_required' : 'sign_in_required', message }), ...(fixUrl ? { fixUrl } : {}),
+        // No session would run it on an unsupported image, so none is asked for.
+        ...(unsupported ? {} : { subscription: { ...state, ownerAction: action === 'reconnect' ? 'reconnect' as const : 'sign-in' as const, ...(sessionsRemaining !== undefined ? { sessionsRemaining } : {}) } }) };
     }
     if (native && readiness && readiness !== 'ready') {
       if (isManagedWorkerId(native.route.workerId) && decision.issue !== undefined && !req.resumeClaude && !req.retry && deps.waitForClaude) {
@@ -925,7 +957,7 @@ export function createLauncher(deps: LaunchDeps) {
     // that later fails gives them back, and one that stops partway (its Lambda timed out) keeps
     // them until reconciliation releases the job. Nothing after RunMicrovm has to extend them.
     const quotas = launchQuotas(deps.quotas, tenant.limits, concurrency);
-    const limits = { ...agentLimits(concurrency, decision.agents), ...workerLimit(concurrency, native?.route.workerId) };
+    const limits = { ...agentLimits(concurrency, decision.agents), ...workerLimit(concurrency, native?.route.workerId, Boolean(teamRun)) };
     const holds = Object.keys(limits);
     const day = dayOf(launchedAt);
     const month = monthOf(launchedAt);
@@ -939,7 +971,13 @@ export function createLauncher(deps: LaunchDeps) {
           .notifyThrottled({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, issue, limit, quotas, ...(decision.pullRequest !== undefined ? { pullRequest: true } : {}) })
           .catch((err: unknown) => log({ delivery: req.deliveryId, installationId: req.installationId, warning: `could not comment on the issue: ${(err as Error)?.message}` }));
       }
-      return skip('throttled', { reason: limit });
+      // The usual refusal of a team run on a subscription: the worker is on another job.
+      const active = teamRun && native && limit === 'agent_concurrency' ? await native.activeJob?.().catch(() => undefined) : undefined;
+      if (!active) return skip('throttled', { reason: limit });
+      // A team run's caller is told of other team runs' jobs only.
+      const theirs = Boolean((await deps.store.getJob(active).catch(() => null))?.teamRun);
+      return { ...skip('throttled', { reason: limit, message: `The ${logins.map((l) => providerKeys(l).name).join(' and ')} subscription runs one job at a time and is on ${theirs ? active : 'another job'}: send the request again once that finishes` }),
+        subscription: { provider, ownerAction: 'wait', ...(theirs ? { activeJobId: active } : {}) } };
     };
     // A fresh delivery of eligible work (not a console retry, a sign-in resume or a team run's job,
     // which keep their own paths) waits in the admission queue rather than being refused for capacity.

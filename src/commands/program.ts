@@ -145,6 +145,7 @@ export function buildProgram(opts: ProgramOptions): Command {
     .option('--event-name <name>', 'the X-GitHub-Event header of the delivery', 'issues')
     .option('--delivery-id <id>', 'the X-GitHub-Delivery header, for the logs and the summary')
     .option('--deadline-minutes <n>', 'stop everything, a running agent included, after this many minutes')
+    .option('--cooldown-wait-minutes <n>', 'wait at most this long for a usage-limit cooldown, even when it ends before the deadline; then end deferred (exit 4)')
     .option('--worker-git-credentials', "fetch with the worker's GitHub credentials even into a clone run-event did not create")
     .option('--retry', "first requeue the event's failed, interrupted or canceled jobs in the state database, as 'updraft retry' does, so this run does them again")
     .option('--on-behalf-of <login>', 'the trigger label was applied by a GitHub App (--applied-by) for this GitHub login, as the caller checked: that application counts as theirs')

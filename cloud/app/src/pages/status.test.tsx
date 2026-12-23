@@ -417,6 +417,13 @@ describe('JobPage (#71)', () => {
     expect(screen.getByTestId('job-facts')).not.toHaveTextContent('Running…');
   });
 
+  it('says what a running job does, and when one with no sign of work will be stopped', async () => {
+    const activity = { state: 'stalled', message: 'No sign of work for 20 minutes.', idleSeconds: 1200, lastActivityAt: NOW, stopsAt: NOW };
+    showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ status: 'launched', result: 'running', logs: [], durationSeconds: undefined, startedAt: NOW, activity }), deliveries: [] }) }));
+    expect(await screen.findByTestId('job-activity')).toHaveTextContent(/No sign of work for 20 minutes\..*Last activity .*It is stopped at/);
+    expect(screen.queryByTestId('job-wait')).not.toBeInTheDocument();
+  });
+
   it('never says a job that expired in the worker queue started', async () => {
     showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ outcome: 'launch_failed', result: 'not_run', logs: [], detail: undefined, finishedAt: NOW, startedAt: undefined, durationSeconds: undefined, queuedSeconds: 10800 }), deliveries: [] }) }));
     const facts = await screen.findByTestId('job-facts');

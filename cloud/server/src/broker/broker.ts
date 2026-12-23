@@ -6,6 +6,7 @@ import { appJwt } from '../github/jwt.js';
 import type { LoadSettings } from '../github/settings.js';
 import { OFF_SWITCH, type KillSwitch } from '../jobs/kill-switch.js';
 import { workflowIsPaused } from '../jobs/stop.js';
+import { STALLED_OUTCOME, activityOf } from '../jobs/activity.js';
 import { dayOf, isTerminated, unusedTime, type ThrottleNotice } from '../jobs/quotas.js';
 import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf, type JobTelemetryDescriptor, type JobTelemetrySnapshot } from '../jobs/lifecycle.js';
 import { isFailure, type AgentModels, type Job, type JobFinishDetail, type Store, type TelemetrySettings } from '../store/store.js';
@@ -35,6 +36,8 @@ import { linkDestinationFor, linkDestinationOf, sentToMatches, telemetrySecretNa
  *                         maximum duration in microVM time
  *   github-token          an installation token for the job's one repository with only the
  *                         permissions a job needs, as the CLI's token file (#77)
+ *   progress              what the job is doing now (jobs/activity.ts), shown while it runs; it
+ *                         serves nothing, and a job that shows no work for long is stopped
  *   finish                the job is over; nothing more is served for it. Whatever the job's state,
  *                         and safe to repeat: a retried finish redoes what a failed one left undone
  *   terminate            stop the job's own microVM (as the launcher recorded it), whatever the
@@ -226,6 +229,7 @@ export type BrokerResponse =
   | { ok: true; descriptor: JobPaths & { bucket: string; region: string; agentKeySecrets: Record<string, string>; telemetry?: JobTelemetry; teamRun?: Job['teamRun']; pinnedBaseSha?: string }; credentials: ScopedCredentials }
   | { ok: true; tokenFile: Record<string, unknown> }
   | { ok: true; finished: true }
+  | { ok: true; recorded: true }
   | { ok: true; terminated: true }
   | { ok: false; error: 'refused' | 'bad_request' | 'unavailable' };
 
@@ -296,8 +300,8 @@ export function createBroker(deps: BrokerDeps) {
 
   return async function handle(request: unknown): Promise<BrokerResponse> {
     if (typeof request !== 'object' || request === null) return { ok: false, error: 'bad_request' };
-    const { action, jobId, token, outcome, detail, teamRunProtocol, benchmarkProtocol } = request as Record<string, unknown>;
-    if (action !== 'start' && action !== 'credentials' && action !== 'github-token' && action !== 'finish' && action !== 'terminate') {
+    const { action, jobId, token, outcome, detail, progress, teamRunProtocol, benchmarkProtocol } = request as Record<string, unknown>;
+    if (action !== 'start' && action !== 'credentials' && action !== 'github-token' && action !== 'progress' && action !== 'finish' && action !== 'terminate') {
       return { ok: false, error: 'bad_request' };
     }
     const job = await verify(jobId, token);
@@ -342,6 +346,15 @@ export function createBroker(deps: BrokerDeps) {
       return { ok: true, terminated: true };
     }
 
+    // Only recorded, never acted on here: nothing is served for it, so no switch or pause applies.
+    if (action === 'progress') {
+      if (job.status === 'finished' || job.startedAt === undefined) return REFUSED;
+      const activity = activityOf(progress, now());
+      if (!activity) return { ok: false, error: 'bad_request' };
+      await deps.store.recordJobActivity(job.jobId, activity);
+      return { ok: true, recorded: true };
+    }
+
     // Finishing only ever takes away (nothing more is served for the job) and gives up this job's
     // own claim, so it is allowed whatever the job's state, and repeatable: the first outcome is
     // kept, and a finish retried because releasing the claim failed releases it this time. The
@@ -364,8 +377,10 @@ export function createBroker(deps: BrokerDeps) {
           : linkDestinationFor(await deps.store.getTelemetry(job.installationId).catch(() => null), sentTo);
         if (destination) finished.telemetry.destination = destination;
       }
-      const stopping = (await deps.store.getJob(job.jobId))?.stop;
-      const actual = stopping && (given === 'terminated' || given === 'runner_error' && job.startedAt === undefined) ? 'canceled' : given;
+      const current = await deps.store.getJob(job.jobId);
+      const stopping = current?.stop;
+      const actual = stopping && (given === 'terminated' || given === 'runner_error' && job.startedAt === undefined) ? 'canceled'
+        : current?.stalledAt !== undefined && given === 'terminated' ? STALLED_OUTCOME : given;
       const recorded = (await deps.store.finishJob(job.jobId, actual, { at: now(), detail: finished })) ?? actual;
       // Redelivering the webhook is how a failed job is retried: anything but a clean success
       // gives up the delivery's claim, so the launcher starts a job for the redelivery.

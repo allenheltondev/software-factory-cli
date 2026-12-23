@@ -110,10 +110,11 @@ export function pullRequestAgents(rules: DispatchRules | undefined, repository: 
  * A subscription worker runs one job at a time, and a job assigned to it but not started within
  * its maximum duration fails. So under a `maxConcurrent` the tenant set, one job at a time holds
  * a slot for the worker, and the rest wait in the admission queue instead. With none set, what the
- * quota admits is assigned to the worker, as before.
+ * quota admits is assigned to the worker, as before; except a team run's job, which is never
+ * queued: its caller sends it again, and is better told so than left with a job that waits hours.
  */
-export function workerLimit(concurrency: DispatchRules['concurrency'], workerId: string | undefined): Record<string, number> {
-  return concurrency?.jobs !== undefined && workerId !== undefined ? { [`worker:${workerId}`]: 1 } : {};
+export function workerLimit(concurrency: DispatchRules['concurrency'], workerId: string | undefined, teamRun = false): Record<string, number> {
+  return (concurrency?.jobs !== undefined || teamRun) && workerId !== undefined ? { [`worker:${workerId}`]: 1 } : {};
 }
 
 /**

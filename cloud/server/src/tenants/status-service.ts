@@ -7,6 +7,7 @@ import { countBy, deliveryCounts, jobResult, notRetryableMessage, retryable, typ
 import type { DeliveryRecord, JobSummary, Store, TelemetrySettings } from '../store/store.js';
 import { positions, queueView, type QueueCancelResult, type QueueView } from '../jobs/queue.js';
 import { isWaiting, type QueueEntry, type QueueStore } from '../jobs/queue-store.js';
+import { jobActivity, type JobActivityView } from '../jobs/activity.js';
 import { jobWait, type JobWait, type WorkerRead, type WorkerReader } from '../native/wait.js';
 import type { AgentKeyService, AgentKeyView } from './agent-key-service.js';
 import { AGENT_KEY_ENV, SUPPORTED_AGENT_KEY_ENV } from './agents.js';
@@ -67,6 +68,8 @@ export interface JobView extends Omit<JobSummary, 'status'> {
   queuedSeconds?: number;
   /** Launched but not started: why (native/wait.ts). Absent once it has started. */
   wait?: JobWait;
+  /** Started and not finished: what it is doing, and when it last showed it (jobs/activity.ts). */
+  activity?: JobActivityView;
   /** An owner can cancel it while it waits. */
   canCancel?: boolean;
   canStop?: boolean;
@@ -329,7 +332,7 @@ export function createStatusService({ store, github, agentKeys, readLog, request
    * When each launched job started, or why it has not: from its job record and its worker's queue,
    * each worker read once. Display only: a failed read leaves the job as it was.
    */
-  async function progressOf(installationId: number, jobs: JobSummary[]): Promise<Map<string, Pick<JobView, 'startedAt' | 'queuedSeconds' | 'wait'>>> {
+  async function progressOf(installationId: number, jobs: JobSummary[]): Promise<Map<string, Pick<JobView, 'startedAt' | 'queuedSeconds' | 'wait' | 'activity'>>> {
     const reads = new Map<string, Promise<WorkerRead>>();
     const workerOf = (workerId: string) => {
       let read = reads.get(workerId);
@@ -339,13 +342,13 @@ export function createStatusService({ store, github, agentKeys, readLog, request
       }
       return read;
     };
-    const out = new Map<string, Pick<JobView, 'startedAt' | 'queuedSeconds' | 'wait'>>();
+    const out = new Map<string, Pick<JobView, 'startedAt' | 'queuedSeconds' | 'wait' | 'activity'>>();
     await Promise.all(jobs.filter((j) => j.status !== 'finished').map(async (summary) => {
       try {
         const job = await store.getJob(summary.jobId);
         if (!job || job.installationId !== installationId) return;
         if (job.startedAt !== undefined) {
-          out.set(job.jobId, { startedAt: new Date(job.startedAt).toISOString(), queuedSeconds: Math.max(0, Math.round((job.startedAt - Date.parse(job.createdAt)) / 1000)) });
+          out.set(job.jobId, { startedAt: new Date(job.startedAt).toISOString(), queuedSeconds: Math.max(0, Math.round((job.startedAt - Date.parse(job.createdAt)) / 1000)), activity: jobActivity(job, now()) });
           return;
         }
         const waiting = job.native && !job.microvmId;
@@ -544,7 +547,7 @@ export function createStatusService({ store, github, agentKeys, readLog, request
       const conversation = recent.filter((j) => j.jobId !== job.jobId && conversationOf(j) === conversationId).map((j) => view(j, settings.t, settings.unavailable));
       const progress = await progressOf(installationId, [job]);
       const execution = requestStop && member.summary.role === 'owner' ? await store.getJob(jobId) : null;
-      return { job: { ...view(job, settings.t, settings.unavailable), ...progress.get(job.jobId), ...(entry ? { queue: queueView(entry, now()) } : {}), canResume: member.summary.role === 'owner' && job.stop?.confirmedAt !== undefined && job.stop.resumedAt === undefined,
+      return { job: { ...view(job, settings.t, settings.unavailable), ...progress.get(job.jobId), ...(entry ? { queue: queueView(entry, now()) } : {}), canResume: member.summary.role === 'owner' && job.stop?.confirmedAt !== undefined && job.stop.resumedAt === undefined && job.stop.paused?.length !== 0,
         canStop: !!requestStop && member.summary.role === 'owner' && (job.status !== 'finished' || !!job.stop && (job.stop.confirmedAt === undefined || !!job.stop.error) || !!execution && execution.releasedAt === undefined) }, deliveries, conversation };
     },
 

@@ -509,6 +509,21 @@ function brokerDeps(mode, overrides = {}) {
   return harness;
 }
 
+describe.runIf(onLinuxLikeHost)('runJob, version 2: progress', () => {
+  it('says what the job is doing while it runs, and a broker that fails to take it changes nothing', async () => {
+    const harness = brokerDeps('success');
+    const reports = [];
+    harness.deps.reportProgress = async (report) => { reports.push(report); throw new Error('broker unreachable'); };
+    const result = await runJob(brokerRequest(), harness.deps);
+    expect(result.outcome).toBe('succeeded');
+    expect(reports[0]).toEqual({ phase: 'working', idleSeconds: expect.any(Number) });
+    // It ends with the command: nothing is sent of a finished job.
+    const sent = reports.length;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(reports).toHaveLength(sent);
+  });
+});
+
 describe.runIf(onLinuxLikeHost)('runJob, version 2: agent telemetry', () => {
   const telemetry = { region: 'us', secret: 'updraft/tenants/55/agent-keys/HONEYCOMB_API_KEY', serviceName: 'updraft', captureContent: true };
 
@@ -878,6 +893,14 @@ describe('updraftInvocation', () => {
     const args = updraftInvocation({ eventFile: '/s/event.json', eventName: 'issues', deliveryId: 'd', deadlineMinutes: 42, onBehalfOf: { actor: 'pat', via: 'updraft[bot]' } });
     expect(args.slice(-4)).toEqual(['--on-behalf-of', 'pat', '--applied-by', 'updraft[bot]']);
     expect(updraftInvocation({ eventFile: '/s/event.json', eventName: 'issues', deliveryId: 'd', deadlineMinutes: 42 })).not.toContain('--on-behalf-of');
+  });
+});
+
+describe('updraftInvocation, on a shared worker', () => {
+  it('bounds how long a cooldown is waited for only when asked', () => {
+    const base = { eventFile: '/s/event.json', eventName: 'issues', deliveryId: 'd', deadlineMinutes: 42 };
+    expect(updraftInvocation({ ...base, cooldownWaitMinutes: 10 }).slice(-4)).toEqual(['--deadline-minutes', '42', '--cooldown-wait-minutes', '10']);
+    expect(updraftInvocation(base)).not.toContain('--cooldown-wait-minutes');
   });
 });
 

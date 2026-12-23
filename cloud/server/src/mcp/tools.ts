@@ -94,7 +94,7 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
   });
   r.register('jobs', 'get_job', {
     title: 'Get a job', annotations: READ, input: { installation_id: installationId, job_id: jobId },
-    description: 'One job in full: when it was launched and started and why it waits (`wait`), how it ended and why (`error` on a step of detail.steps), its deliveries, its logs (by name, for get_job_log), its telemetry timeline when it has one.',
+    description: 'One job in full: when it was launched and started and why it waits (`wait`), what it is doing now and when it last showed work (`activity`: coding, reviewing, waiting, stalled), how it ended and why (`error` on a step of detail.steps), its deliveries, its logs (by name, for get_job_log), its telemetry timeline when it has one.',
     run: async ({ installation_id, job_id }) => get(`${await base(installation_id)}/jobs/${job_id}`),
   });
   r.register('jobs', 'get_job_log', {
@@ -158,7 +158,7 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
   r.register('jobs', 'stop_job', {
     title: 'Stop a running job', annotations: DESTRUCTIVE,
     input: { installation_id: installationId, job_id: jobId, reason: z.string().max(500).optional().describe('Why, shown on the job and workflow') },
-    description: "Stop a running job and pause its workflow, so later GitHub events do not continue it until it is resumed. Its branch and pull request are kept. Confirm with the person first.",
+    description: "Stop a running job and pause its workflow, so later GitHub events do not continue it until it is resumed; stopping a team run's job pauses nothing else on its issue. Its branch and pull request are kept. Confirm with the person first.",
     run: async ({ installation_id, job_id, reason }) => post(`${await base(installation_id)}/jobs/${job_id}/stop`, { reason: reason?.trim() || 'Stopped from an AI assistant' }),
   });
   r.register('jobs', 'resume_job', {
