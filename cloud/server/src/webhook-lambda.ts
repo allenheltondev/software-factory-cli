@@ -32,6 +32,7 @@ import { providerKeys, type NativeProvider } from './native/provider.js';
 import { awsJobStopper } from './jobs/stop-aws.js';
 import { TEAM_RUN_LABEL } from './team-runs/config.js';
 import { createTeamRunCatalog } from './team-runs/catalog.js';
+import { createTeamRunJobStatus, dynamoSummaryReader } from './team-runs/job-status.js';
 import { createTeamRunDispatch } from './team-runs/team-runs.js';
 import { apiKeyHeader, authenticateTeamRunKey, createDynamoTeamRunKeyStore, type TeamRunScope } from './team-runs/api-keys.js';
 import { safeMessage } from './tenants/redact.js';
@@ -344,6 +345,10 @@ const startTeamRuns = (installationId: number) => {
   });
 };
 
+/** How one of the installation's team run jobs went (docs/team-runs.md, "How a job went"). */
+const readSummary = dynamoSummaryReader(env.TABLE_NAME ?? '');
+const teamRunJobStatus = (installationId: number) => createTeamRunJobStatus({ installationId, stack: env.STACK_NAME ?? '', store, readSummary });
+
 /** What the installation can run as team runs, for a tool that starts them (#235). */
 const teamRunCatalog = (installationId: number) => createTeamRunCatalog({
   installationId,
@@ -576,6 +581,12 @@ export async function handler(
       if (!('installationId' in caller)) return reply(caller.status, caller.body);
       const repository = event.queryStringParameters?.repository;
       const result = await teamRunCatalog(caller.installationId)(repository || undefined);
+      return reply(result.status, result);
+    }
+    if (event.resource === '/api/team-runs/jobs/{jobId}' && event.httpMethod === 'GET') {
+      const caller = await teamRunCaller(event, 'team-runs:read');
+      if (!('installationId' in caller)) return reply(caller.status, caller.body);
+      const result = await teamRunJobStatus(caller.installationId)(event.pathParameters?.jobId ?? undefined);
       return reply(result.status, result);
     }
     if (event.resource === '/api/team-runs' && event.httpMethod === 'POST') {
