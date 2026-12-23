@@ -126,7 +126,7 @@ const CODEX: Provider = {
     'Run the official Codex CLI signed in with your ChatGPT account on a dedicated worker. Updraft never sees your ChatGPT sign-in. Choose published workflow triggers below. Other workflows keep their existing execution mode.',
   confirm: 'Use your ChatGPT plan for Codex in the selected workflows? Other workflows keep their existing billing.',
   subtitle: 'Connect your subscription, then choose which workflows use it.',
-  publish: 'Publish a workflow that uses Codex in',
+  publish: 'Publish a workflow in',
   unavailable:
     'Codex with ChatGPT is unavailable in this deployment. An Updraft operator needs to enable the subscription worker image before you can select triggers.',
 };
@@ -520,6 +520,7 @@ function SubscriptionConnectionPage({ api, source, provider: t, section }: { api
   const available = new Map((view?.availableTriggers ?? []).map((t) => [triggerKey(t), t]));
   const codexHeld = new Set((view?.codexHeld ?? []).map(triggerKey));
   const codexSaved = new Set((view?.codexSaved ?? view?.codexHeld ?? []).map(triggerKey));
+  const teamRunsOnly = new Set((view?.teamRunsOnly ?? []).map(triggerKey));
   // Saved entries no longer published stay listed, so they can be cleared.
   const options = new Map([...((routing.all ? view?.excluded : view?.triggers) ?? []).map((t) => [triggerKey(t), t] as const), ...available]);
   return (
@@ -857,6 +858,7 @@ function SubscriptionConnectionPage({ api, source, provider: t, section }: { api
                           <span>
                             {trigger.repository} · {trigger.label}
                             {!available.has(key) && ' (no longer published)'}
+                            {teamRunsOnly.has(key) && ' (team runs only: its own workflow runs no Codex)'}
                             {available.has(key) &&
                               (routing.all
                                 ? codexHeld.has(key) && ' · its Codex workflows use the ChatGPT plan'

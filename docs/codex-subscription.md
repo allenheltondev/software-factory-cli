@@ -299,8 +299,9 @@ then reports Codex's login (`codex login status`) as its readiness, tells the ro
 profiles on the native runtime, and leaves every other agent on its sandbox and API key.
 
 **Routing.** The console's ChatGPT page chooses the published workflow triggers (repository and
-label) whose workflows use Codex, exactly as the Claude page does for Claude. A delivery is routed
-once, to one place:
+label) that may use it. It offers every published trigger, marking as team runs only those whose own
+workflow runs no Codex: their ordinary jobs are unaffected, and only a team run that brings Codex
+([team-runs.md](team-runs.md)) uses the plan there. A delivery is routed once, to one place:
 
 1. Claude's subscription is decided first, for a workflow that needs `ANTHROPIC_API_KEY`: on a
    trigger the Claude page chose or, with **Every Claude workflow** chosen there (the default), on any

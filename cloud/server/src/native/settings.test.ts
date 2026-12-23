@@ -225,7 +225,7 @@ describe('Claude subscription mode in the installation app', () => {
     configContext.mockResolvedValue({});
   });
 
-  it('offers a Codex page only Codex workflow triggers, never one Claude\'s subscription holds (#125)', async () => {
+  it('offers a Codex page every published trigger but one Claude\'s subscription holds, marking those only a team run brings Codex to (#125, #268)', async () => {
     const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
     const codexRoute: NativeRoute = { installationId: 55, workerId: 'managed-codex-55', microvmId: 'mvm-codex', imageVersion: '4', generation: 'g',
       controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root' };
@@ -237,12 +237,13 @@ describe('Claude subscription mode in the installation app', () => {
       'acme/both': { id: 10, keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], triggers: [{ label: 'updraft' }, { label: 'review', keys: ['CODEX_API_KEY'] }] },
     } } });
     const claudeHolds = [{ repository: 'acme/both', repositoryId: 10, label: 'updraft' }];
+    const benchmarkOnly = { repository: 'acme/claude', repositoryId: 9, label: 'updraft' };
     const grant = vi.fn(() => async () => ({ url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8082 }));
     const service = createNativeSettingsService({ github, mode, workers, store: { getConfigVersion }, now: () => now, provider: 'codex',
       otherTriggers: async () => ({ triggers: claudeHolds, enabled: true }),
       managed: { route: async () => codexRoute, start: async () => {}, sessions: { get: async () => undefined }, grant } });
     const view = await service.view(caller, 55);
-    expect(view).toMatchObject({ provider: 'codex', managed: true, availableTriggers: [{ repository: 'acme/both', repositoryId: 10, label: 'review' }],
+    expect(view).toMatchObject({ provider: 'codex', managed: true, availableTriggers: [benchmarkOnly, { repository: 'acme/both', repositoryId: 10, label: 'review' }], teamRunsOnly: [benchmarkOnly],
       worker: { status: 'auth-required', online: true } });
     // Sanitized status only: nothing about the login itself.
     expect(JSON.stringify(view)).not.toMatch(/token|auth\.json|device/i);

@@ -104,7 +104,8 @@ It runs on API keys, with one exception for Claude and one for Codex:
 - when the job needs Claude and no `ANTHROPIC_API_KEY` is set, Claude runs on the installation's
   Claude subscription if the workflow's trigger is routed to it;
 - when it needs Codex and no `CODEX_API_KEY` is set, Codex runs on the installation's ChatGPT plan if
-  the workflow's trigger is one chosen for it.
+  the workflow's trigger is one chosen for it. The console's ChatGPT page offers every published
+  trigger for this, marking those whose own workflow runs no Codex as team runs only.
 
 A trigger that is not routed there is refused with `missing_key`. **A set key is always used instead of
 the subscription**, whatever the routing says, so remove it under Agent keys to use the plan. Each is

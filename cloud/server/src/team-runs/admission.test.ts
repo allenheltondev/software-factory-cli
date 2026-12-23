@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { stringify } from 'yaml';
 import { createLauncher, type LaunchDeps, type NativeLaunch, type NativeReadiness } from '../jobs/launch.js';
-import type { NativeMode } from '../native/store.js';
+import { createNativeSettingsService } from '../native/settings.js';
+import type { NativeMode, NativeModeStore, NativeStore } from '../native/store.js';
 import { createMemoryStore } from '../store/store.js';
 import { dispatchRules } from '../tenants/dispatch.js';
 import { nativeBindingOf, subscriptionCheck, teamRunCheck } from '../tenants/readiness-service.js';
@@ -312,6 +313,30 @@ describe('team run admission, Codex on the ChatGPT plan', () => {
       resolveCodex.mockResolvedValue(login('codex', 'ready', { mode: async () => ({ revision: 1, routingVersion: 9, ...mode }) }));
       expect((await run(`bench:${i}`))[0]).toMatchObject({ disposition: 'missing_key', message: "CODEX_API_KEY is not set: add it under Agent keys (this team's reviewer needs it)" });
     }
+  });
+
+  // #268 review: the published workflow needs only Claude's key; the team run's reviewer brings Codex.
+  it('runs on a trigger chosen on the ChatGPT page though its own workflow runs no Codex', async () => {
+    let saved: NativeMode = { enabled: false, revision: 0, routingVersion: 9 };
+    resolveCodex.mockImplementation(async () => login('codex', 'ready', { mode: async () => saved }));
+    expect((await run())[0]).toMatchObject({ disposition: 'missing_key' });
+    const tenant = (await store.getTenant(55))!;
+    const settings = createNativeSettingsService({
+      provider: 'codex', store,
+      github: { member: async () => ({ tenant, summary: { role: 'owner' } }), configContext: async () => ({ tenant, repositories: [{ id: 9 }] }) } as unknown as Parameters<typeof createNativeSettingsService>[0]['github'],
+      mode: { snapshot: async () => saved, setEnabled: async (_id: number, _worker: string, enabled: boolean, next: { triggers?: NativeMode['triggers'] }) => {
+        saved = { ...saved, enabled, ...(next.triggers ? { triggers: next.triggers } : {}) };
+        return true;
+      } } as unknown as NativeModeStore,
+      workers: { get: async () => null, queued: async () => [] } as unknown as NativeStore,
+      managed: { route: async () => login('codex').route, start: async () => {}, sessions: { get: async () => undefined }, grant: () => undefined },
+    });
+    const caller = { sub: 's' } as Parameters<typeof settings.view>[0];
+    const { availableTriggers: offered } = await settings.view(caller, 55) as { availableTriggers: (typeof LABEL)[] };
+    expect(offered).toEqual([LABEL]);
+    expect(await settings.update(caller, 55, true, offered)).toMatchObject({ enabled: true, triggers: [LABEL], teamRunsOnly: [LABEL] });
+    const [cell] = await run();
+    expect(await store.getJob(cell!.jobId!)).toMatchObject({ native: { logins: ['codex'] }, agentKeys: ['MISTRAL_API_KEY'] });
   });
 
   it('names every key when the worker image cannot run team runs', async () => {
