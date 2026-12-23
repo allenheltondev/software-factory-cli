@@ -10,6 +10,8 @@ export interface GitOptions {
   git?: string;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
+  /** Text for the command's stdin. */
+  input?: string;
 }
 
 export interface GitOutput {
@@ -31,7 +33,7 @@ export class GitError extends Error {
 
 export function runGit(args: readonly string[], opts: GitOptions): Promise<GitOutput> {
   return new Promise((resolvePromise, reject) => {
-    execFile(
+    const child = execFile(
       opts.git ?? 'git',
       [...args],
       {
@@ -53,6 +55,11 @@ export function runGit(args: readonly string[], opts: GitOptions): Promise<GitOu
         reject(new GitError(`git ${args.join(' ')} failed${code !== null ? ` (exit ${code})` : ''}: ${detail}`, args, code, stderr));
       },
     );
+    if (opts.input !== undefined) {
+      // A command that exits without reading its input is reported by its exit code, not by EPIPE.
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(opts.input);
+    }
   });
 }
 

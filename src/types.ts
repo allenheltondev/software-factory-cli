@@ -418,6 +418,15 @@ export interface RunSummary {
    * report per criterion (docs/acceptance.md). A claim for the reviewer to check, never evidence.
    */
   acceptanceReport?: AcceptanceReport;
+  /** The commit Updraft made of what the agent left uncommitted (auto-commit.ts); absent when it made none. */
+  autoCommit?: AutoCommitSummary;
+}
+
+export interface AutoCommitSummary {
+  sha: string;
+  files: number;
+  /** Paths no commit of this repository can hold: nested git repositories, changes inside submodules. */
+  leftOut?: string[];
 }
 
 /** How acceptance criteria are used by the review loop (repositories.<repo>.review.acceptance). */

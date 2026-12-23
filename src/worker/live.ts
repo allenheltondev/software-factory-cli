@@ -13,8 +13,8 @@
 // - stdout and stderr go straight to run.log (file descriptors, not pipes), so output survives a
 //   worker crash and a descendant holding a pipe open can't stall the run
 //
-// After an agent succeeded, the action's verify commands (if any) run in the same worktree with
-// the same lifecycle; only a string command differs, in that it is handed to a shell (verify.ts).
+// After an agent succeeded, anything it left uncommitted is committed (auto-commit.ts), then the
+// action's verify commands (if any) run in the same worktree with the same lifecycle; only a string command differs, in that it is handed to a shell (verify.ts).
 // - with agents.<name>.container, the process is the container runtime's client and the agent
 //   runs in a container (container.ts); stopping then removes the container by name first
 import { followsLines } from './trace-links.js';
@@ -86,6 +86,7 @@ import { BASE_DIR_ENV, SCRATCH_DIR_ENV, baseCheckRoot, prepareBaseCheckout, remo
 import { readResolutions } from '../agents/findings.js';
 import { cleanSummaryLines, countUncommitted, hasSubmodules, headCommit, readOutput, renderSummary, summarizeRun, tailLines } from './run-summary.js';
 import { ESCALATION_MARKER } from '../escalation/escalation.js';
+import { autoCommit, autoCommitLine, leftOutLine } from './auto-commit.js';
 import { displayVerifyCommand, verifyInvocation, type VerifyInvocation } from './verify.js';
 
 const isWindows = process.platform === 'win32';
@@ -1144,7 +1145,37 @@ export class LiveExecutor implements Executor {
       }
     }
 
-    // 6b. Verification: the worker's own check of what a successful agent left, before the run
+    // 6b. The backstop: whatever a successful agent left uncommitted is committed here, before
+    // verification so that the commands test what gets published. A run that failed or was stopped
+    // keeps its worktree as it is, and a reviewer's or a waiting run's publishes nothing.
+    let autoCommitted: RunSummary['autoCommit'];
+    if (outcome === 'succeeded' && !review && !dependency) {
+      const left = stopping() ? { status: 'stopped' as const } : await autoCommit({
+        worktree: prepared.worktreePath,
+        branch: prepared.branch,
+        baseSha: prepared.baseSha,
+        issueNumber: job.issueNumber,
+        identity: committer,
+        git: this.opts.git,
+        signal: ctx.workerStopping ? AbortSignal.any([ctx.signal, ctx.workerStopping]) : ctx.signal,
+        untrustedWorktree: Boolean(box),
+      });
+      if (left.status === 'committed') {
+        autoCommitted = left.commit;
+        await log([autoCommitLine(left.commit), ...(left.commit.leftOut ? [`auto-commit: ${leftOutLine(left.commit.leftOut)}`] : [])]);
+      } else if (left.status === 'left-out') {
+        await log([`auto-commit: ${leftOutLine(left.leftOut)}`]);
+      } else if (left.status === 'stopped') {
+        outcome = 'interrupted';
+        error = `${stopper()} before the run finished; what the agent left uncommitted was not committed`;
+      } else if (left.status === 'failed') {
+        outcome = 'failed';
+        error = left.error;
+        await log([left.error]);
+      }
+    }
+
+    // 6c. Verification: the worker's own check of what a successful agent left, before the run
     // counts as succeeded (and so before anything can be published). The commands run code the
     // agent wrote, so they get the worker's environment without the GitHub tokens, like the agent;
     // agents.<name>.env is the agent's own configuration and is not passed on.
@@ -1214,7 +1245,7 @@ export class LiveExecutor implements Executor {
       if (verified.failure) ({ outcome, error } = verified.failure);
     }
 
-    // 6c. A reviewer run succeeded only if its final message carries a verdict that can be read.
+    // 6d. A reviewer run succeeded only if its final message carries a verdict that can be read.
     // Anything else (no line, two lines, another value) fails the run; it is never an approval.
     let reviewResult: ReviewResult | undefined;
     if (review && outcome === 'succeeded') {
@@ -1241,7 +1272,7 @@ export class LiveExecutor implements Executor {
       }
     }
 
-    // 6d. A revision of structured findings: the agent's report per finding, from its final
+    // 6e. A revision of structured findings: the agent's report per finding, from its final
     // message. Not part of the outcome: a missing or unreadable report is said in run.log, and
     // each finding is then answered as unreported once the push is confirmed.
     let resolutions: RunSummary['resolutions'];
@@ -1257,7 +1288,7 @@ export class LiveExecutor implements Executor {
       await log([`resolutions: ${read.resolutions.length} of ${revision.findings.length} finding(s) reported${read.problem ? ` (${read.problem})` : ''}`]);
     }
 
-    // 6e. A code run given acceptance criteria: the agent's report per criterion, a claim for the
+    // 6f. A code run given acceptance criteria: the agent's report per criterion, a claim for the
     // reviewer. Not part of the outcome; a missing report is said in run.log.
     let acceptanceReport: RunSummary['acceptanceReport'];
     if (!review && acceptance?.criteria.length && outcome === 'succeeded') {
@@ -1287,6 +1318,7 @@ export class LiveExecutor implements Executor {
       summary = detail.summary;
       summary.issueFingerprint = issueFingerprint(issue);
       if (observedModel) summary.observedModel = observedModel;
+      if (autoCommitted) summary.autoCommit = autoCommitted;
       if (verification) summary.verification = verification;
       if (reviewResult) summary.review = reviewResult;
       if (resolutions) summary.resolutions = resolutions;

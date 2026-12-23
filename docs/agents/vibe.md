@@ -42,9 +42,26 @@ For local inference with background network calls disabled, set
 `enable_telemetry = false` and `enable_update_checks = false` in Vibe's config
 and disable any tools or connectors that use remote services.
 
-Vibe runs headlessly in the job worktree and uses its configured tool permissions.
-The default Vibe agent allows edits but denies tools that would require interactive
-approval. Updraft runs the repository's configured verification commands as usual.
+**Default permission profile: full auto.** Updraft runs Vibe headlessly in the job worktree as
+
+```text
+vibe --workdir <worktree> --output text --trust --auto-approve <agents.<name>.args> --prompt
+```
+
+- `--auto-approve` approves every tool call, the equivalent of Claude Code's
+  `bypassPermissions` and Kiro's `--trust-all-tools`. Since Vibe 2.11.1 a headless run without it
+  denies each call that would ask (`Tool call denied: file_system.bash (needs approval, which a
+  headless run cannot give)`), which includes tests and `git commit`. It is not a sandbox:
+  commands run as your user. See [isolation](../isolation.md).
+- `--trust` trusts the worktree for that run only. Without it Vibe ignores the repository's
+  `AGENTS.md` and project configuration.
+
+For a narrower profile, set `--approval-policy <name>`, `--smart-approve` or
+`--agent <policy name>` in the agent's `args`; any of them replaces `--auto-approve`. A
+`default_approval_policy` in Vibe's own config does not. Whatever Vibe then cannot commit,
+Updraft [commits after the run](../verification.md#uncommitted-files).
+
+Updraft runs the repository's configured verification commands as usual.
 `updraft agents` checks discovery without calling a model. Its `--deep` probe
 uses the active model in Vibe's own configuration.
 
