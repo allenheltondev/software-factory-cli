@@ -228,6 +228,7 @@ const app = createApp({
           ...(bucket ? { readLog } : {}),
           ...(retryFunction ? { requestRetry, requestQueueCancel } : {}),
           queue: createDynamoQueueStore(tableName),
+          workers: createNativeStore(tableName),
         }),
         // A key a subscription stands in for (on every trigger that needs it) is not required.
         ...(bucket ? { config: createConfigService({ store, github, objects, quotas: quotasFromEnv(process.env),

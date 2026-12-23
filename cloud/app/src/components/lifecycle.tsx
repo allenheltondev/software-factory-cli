@@ -102,6 +102,7 @@ export function Lifecycle({ detail, running }: { detail?: JobDetail; running: bo
                 {step.verificationPassed === true ? ' · verify passed' : ''}
               </span>
             )}
+            {step.error && <p className="mt-1 break-words text-sm text-muted-foreground" data-testid={`step-${i}-error`}>{step.error}</p>}
           </li>
         );
       })}

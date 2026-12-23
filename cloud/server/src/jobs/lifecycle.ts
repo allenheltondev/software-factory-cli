@@ -2,9 +2,12 @@
  * The lifecycle of a job as its runner reports it at the finish: where the review loop left the
  * pull request, and each step the run took (the event's own job, then the reviewer runs and
  * revisions that followed). Shown in the console; checked here (the broker, and again when read
- * back) so it can only ever hold short codes, counts and booleans.
+ * back) so it can only ever hold short codes, counts and booleans, and, for a step that did not
+ * succeed, one bounded line of why (`error`): redacted, for the installation's members, and never
+ * on the Job Finished event (`stepsOfEvent`).
  */
 
+import { redact } from '../tenants/redact.js';
 import { CONVERSATION_LINK_PLACEHOLDERS, linkTemplateProblem, TRACE_LINK_PLACEHOLDERS } from '../tenants/otlp-destination.js';
 
 export const STEP_KINDS = ['implement', 'revision', 'review'] as const;
@@ -49,11 +52,23 @@ export interface JobStep {
   usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; costUsd?: number; toolCalls?: number; toolErrors?: number; durationMs?: number };
   /** How the step ended (succeeded, failed, canceled, superseded, ...). */
   outcome?: string;
+  /** Why it did not succeed, in its CLI's or the worker's own words: one redacted line. */
+  error?: string;
   verificationPassed?: boolean;
   /** published, skipped, failed: its pull request, push or review posting. */
   publication?: string;
   /** A review step's own verdict, from its own record: the pull request and commit it reviewed, and its verdict. */
   review?: { pullRequest: number; headSha: string; verdict: 'ready-to-merge' | 'changes-requested'; rubric?: JobQuality['rubric'] };
+}
+
+export const MAX_STEP_ERROR = 500;
+/** A step's error as one redacted line without control characters, or undefined when there is none. */
+export function stepError(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  // Redacted before it is cut, so a cut never leaves part of a key that no longer looks like one.
+  // eslint-disable-next-line no-control-regex
+  const line = redact(raw.slice(0, 10_000)).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\s]+/g, ' ').trim();
+  return line ? line.slice(0, MAX_STEP_ERROR) : undefined;
 }
 
 /** The most steps a job keeps: a loop with maxRevisions 10 is 21. */
@@ -142,6 +157,8 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
       if (Object.keys(usage).length) step.usage = usage;
     }
     if (typeof r.outcome === 'string' && CODE.test(r.outcome)) step.outcome = r.outcome;
+    const error = step.outcome === 'succeeded' ? undefined : stepError(r.error);
+    if (error) step.error = error;
     if (typeof r.verificationPassed === 'boolean') step.verificationPassed = r.verificationPassed;
     if (typeof r.publication === 'string' && CODE.test(r.publication)) step.publication = r.publication;
     // Whole or not at all: a verdict is never kept apart from the commit it is for.
@@ -154,6 +171,11 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
     out.push(step);
   }
   return out.length ? out : undefined;
+}
+
+/** The steps as the Job Finished event has them: without `error`, whose text stays in the console. */
+export function stepsOfEvent(raw: unknown): Omit<JobStep, 'error'>[] | undefined {
+  return stepsOf(raw)?.map(({ error: _error, ...step }) => step);
 }
 
 /**

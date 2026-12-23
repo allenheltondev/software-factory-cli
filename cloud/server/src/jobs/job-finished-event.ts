@@ -1,4 +1,4 @@
-import { loopOf, qualityOf, routingOf, stepsOf, telemetryOf } from './lifecycle.js';
+import { loopOf, qualityOf, routingOf, stepsOfEvent, telemetryOf } from './lifecycle.js';
 import { jobTagsOf, storedTeamRunOf } from '../team-runs/config.js';
 
 /**
@@ -47,7 +47,7 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
   const repository = row.repository?.S;
   if (!tenant || !jobId || !createdAt || !finishedAt || !repository || row.sk?.S !== `JOB#${createdAt}#${jobId}`) return undefined;
   const detail = row.detail?.M ?? {};
-  const steps = stepsOf(value(detail.steps));
+  const steps = stepsOfEvent(value(detail.steps));
   const telemetry = telemetryOf(value(detail.telemetry))?.totals;
   // A row kept from before team runs has its `benchmark` identity: tagged as it was then.
   const teamRun = storedTeamRunOf({ teamRun: value(row.teamRun), benchmark: value(row.benchmark) });

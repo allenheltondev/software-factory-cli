@@ -647,6 +647,52 @@ export function executionCheck(last: RepositoryReadiness['lastJob'], activeVersi
   return { id: 'execution', stage: 'execution', required: false, state: 'failing', problem: 'transient', summary: `The latest job ended ${last.result.replace(/_/g, ' ')} at ${last.at}${current ? '' : ' under an earlier configuration'}: open it to see why.`, fix: { text: 'Open the job', target: 'job' } };
 }
 
+/** The latest review runs looked at per reviewer, and how many failures in a row, with none passing since, are a problem. */
+const REVIEW_SAMPLE = 10;
+export const REVIEW_FAILURES = 3;
+const REVIEW_FAILED = new Set(['failed', 'deferred', 'error']);
+
+/**
+ * Whether the repository's reviewers have been working: each reviewer's latest runs in the recent
+ * jobs (newest first). A key that is set and valid can still be refused for every review (no
+ * credit, no access to the model), which only the runs show. Undefined: nothing to say. Evidence
+ * for people: dispatch does not read it.
+ */
+export function reviewerRunsCheck(jobs: JobSummary[], name: string, reviewOn: boolean): ReadinessCheck | undefined {
+  const byReviewer = new Map<string, { adapter?: string; outcomes: { failed: boolean; error?: string; jobId: string }[] }>();
+  for (const job of jobs) {
+    if (job.repository.toLowerCase() !== name) continue;
+    // The job's last step is its newest.
+    for (const step of [...(job.detail?.steps ?? [])].reverse()) {
+      if (step.kind !== 'review' || !step.outcome) continue;
+      const failed = REVIEW_FAILED.has(step.outcome);
+      // Canceled, superseded, never started, or its posting failed: nothing about the reviewer.
+      if (!failed && step.outcome !== 'succeeded') continue;
+      const who = step.agent ?? step.adapter ?? 'the reviewer';
+      const seen = byReviewer.get(who) ?? { outcomes: [] };
+      if (step.adapter) seen.adapter ??= step.adapter;
+      if (seen.outcomes.length < REVIEW_SAMPLE) seen.outcomes.push({ failed, jobId: job.jobId, ...(step.error ? { error: step.error } : {}) });
+      byReviewer.set(who, seen);
+    }
+  }
+  if (!byReviewer.size) return undefined;
+  const base = { id: 'review-runs', stage: 'review' as const, required: reviewOn };
+  const broken = [...byReviewer].flatMap(([who, { adapter, outcomes }]) => {
+    const passed = outcomes.findIndex((o) => !o.failed);
+    const streak = passed === -1 ? outcomes.length : passed;
+    if (streak < REVIEW_FAILURES) return [];
+    const last = outcomes[0]!;
+    const error = outcomes.slice(0, streak).find((o) => o.error)?.error;
+    return [`${who}${adapter && adapter !== who ? ` (${adapter})` : ''}: its latest ${streak} reviews all failed, most recently in ${last.jobId}${error ? `: ${error}` : ' (no error was recorded; see its updraft.log)'}`];
+  });
+  if (broken.length) {
+    return { ...base, state: 'failing', problem: 'missing_credentials',
+      summary: `Reviews are not working. ${broken.join('. ')}`,
+      fix: { text: "Check the reviewer's API key, its provider's credit and its model", target: 'keys' } };
+  }
+  return { ...base, state: 'verified', summary: 'Recent reviews ran.' };
+}
+
 export function createReadinessService(d: ReadinessServiceDeps) {
   const now = d.now ?? Date.now;
   const ttl = d.ttlMs ?? READINESS_TTL_MS;
@@ -710,6 +756,8 @@ export function createReadinessService(d: ReadinessServiceDeps) {
     const live = new Map(listed.map((r) => [r.fullName.toLowerCase(), r]));
     const repositories: RepositoryReadiness[] = names.map(([name, rule]) => {
       const checks = repositoryChecks({ name, rule, loop: rules?.loop === true, live: live.get(name), reachable, gh, keys, pauses, native, nativeReadiness, teamRuns, codex, codexReadiness, queue, now: at });
+      const reviews = jobs.ok ? reviewerRunsCheck(jobs.value, name, !!rule.review) : undefined;
+      if (reviews) checks.push(reviews);
       const last = lastJobOf(jobs, name);
       checks.push(executionCheck(last, tenant.activeConfigVersion, jobs.ok));
       return { repository: live.get(name)?.fullName ?? name, repositoryId: rule.id, status: combineStatus([...installation, ...checks]), checks, ...(last ? { lastJob: last } : {}) };

@@ -5,12 +5,15 @@
 // caller around it does (copy the shared database in; `updraft state merge` what the run changed).
 import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stringify } from 'yaml';
 import { fakeAdapter } from '../../test/fake-adapter.js';
 import { FakeLoopGitHub, laggingHead } from '../../test/fake-loop-github.js';
 import { createGitFixture, type GitFixture } from '../../test/git-fixtures.js';
 import { insertQueuedJob } from '../../test/queue-fixtures.js';
+import * as cx from '../../test/codex-stream.js';
+import { codexAdapter } from '../agents/adapters/codex.js';
 import { registerAdapter } from '../agents/adapters/registry.js';
 import { setCooldown } from '../db/capacity.js';
 import { openDatabase, type Db } from '../db/database.js';
@@ -127,6 +130,8 @@ interface VmOptions {
   repo?: Record<string, unknown>;
   reviewerArgs?: string[];
   capacity?: boolean;
+  /** The reviewer is the real Codex adapter on test/fake-codex.mjs, which prints these events. */
+  codex?: { events: Array<Record<string, unknown>>; exit?: number };
   now?: () => number;
   /** Replaces parts of the command's dependencies (a daemon that dies, for one). */
   deps?: Partial<RunEventDeps>;
@@ -155,7 +160,9 @@ function vm(w: World, name: string, o: VmOptions = {}) {
     ...(o.capacity ? { capacity: { defaultCooldownMinutes: 60 } } : {}),
     agents: {
       claude: { command: process.execPath, args: ['--mode', o.agentMode ?? 'success', '--received', w.received], env },
-      codex: { command: process.execPath, args: o.reviewerArgs ?? ['--mode', 'review'], env },
+      codex: o.codex
+        ? { env: { ...env, FAKE_CODEX_EVENTS: join(home, 'codex events.json'), FAKE_CODEX_EXIT: String(o.codex.exit ?? 0) } }
+        : { command: process.execPath, args: o.reviewerArgs ?? ['--mode', 'review'], env },
     },
     pools: { general: { agents: ['claude'] }, reviewers: { agents: ['codex'] }, 'judge': { agents: ['codex'] } },
     actions: { 'implement-issue': { prompt: './prompts/implement.md', revisePrompt: './prompts/revise.md', reviewPrompt: './prompts/review.md', timeoutMinutes: 2 } },
@@ -174,6 +181,7 @@ function vm(w: World, name: string, o: VmOptions = {}) {
     },
   };
   writeFileSync(join(home, 'config.yaml'), stringify(config));
+  if (o.codex) writeFileSync(join(home, 'codex events.json'), JSON.stringify(o.codex.events));
   const eventFile = join(home, 'event.json');
   writeFileSync(eventFile, JSON.stringify(o.payload ?? labeled()));
   const ctx = fakeContext({ home, api: w.gh.api, env: { ...process.env, GH_TOKEN: 'ghp_test' } });
@@ -186,6 +194,9 @@ function vm(w: World, name: string, o: VmOptions = {}) {
     cloneUrl: () => w.f.remoteDir,
     eventLookup: { retries: 1, delayMs: 1 },
     drain: { tickMs: 20, stallMs: 300, mergePollMs: 20 },
+    ...(o.codex
+      ? { executor: { locate: (adapter: string) => (adapter === 'codex' ? { path: FAKE_CODEX, launch: { file: process.execPath, args: [FAKE_CODEX] } } : { path: process.execPath, launch: { file: process.execPath, args: [] } }) } }
+      : {}),
     ...o.deps,
   };
   const state = join(home, 'state.db');
@@ -224,6 +235,8 @@ function withDb<T>(file: string, fn: (db: Db) => T): T {
 
 const jobsOf = (file: string) =>
   withDb(file, (db) => (db.prepare('SELECT id, status, envelope FROM jobs ORDER BY created_at, rowid').all() as Array<{ id: string; status: string; envelope: string }>).map((j) => [(JSON.parse(j.envelope) as { type: string }).type, j.status]));
+
+const FAKE_CODEX = fileURLToPath(new URL('../../test/fake-codex.mjs', import.meta.url));
 
 const LOOP = { revise: true, review: true, autoMerge: 'squash' };
 
@@ -1015,6 +1028,36 @@ describe('updraft run-event: pull request events', { timeout: 180_000 }, () => {
     w.gh.pullBody = body;
     expect(await other('vm closed', () => (w.gh.pull!.state = 'closed'))).toContain('closed or merged');
     expect(existsSync(w.received)).toBe(false);
+  });
+});
+
+describe('updraft run-event: a Codex reviewer (the real adapter, a fake codex CLI)', { timeout: 180_000 }, () => {
+  const steps = async (summary: RunEventSummary) => ((await import(runnerModule)).finishDetail({ summary }) as { steps: Array<Record<string, unknown>> }).steps;
+  const QUOTA = 'Quota exceeded. Check your plan and billing details.';
+
+  it('reviews, records its verdict, and reports a succeeded review step with no error', async () => {
+    restores.push(registerAdapter(codexAdapter));
+    const w = world();
+    const events = [cx.threadStarted(), cx.turnStarted(), cx.agentMessage('item_1', 'Looks right.\nUPDRAFT-FINDINGS: 0\nUPDRAFT-VERDICT: ready-to-merge'), cx.turnCompleted()];
+    const r = await vm(w, 'vm one', { repo: LOOP, codex: { events } }).run();
+    expect(r.summary).toMatchObject({ outcome: 'succeeded', exitCode: 0, loop: { reviews: 1, verdict: 'ready-to-merge', stage: 'merged' } });
+    expect(r.summary.followOnJobs).toMatchObject([{ kind: 'review', agent: 'codex', outcome: 'succeeded', error: null }]);
+    const [, review] = await steps(r.summary);
+    expect(review).toMatchObject({ kind: 'review', agent: 'codex', outcome: 'succeeded', review: { verdict: 'ready-to-merge' } });
+    expect(review).not.toHaveProperty('error');
+  });
+
+  it("reports what Codex said when its turn fails, also when a usage limit only makes the review wait", async () => {
+    restores.push(registerAdapter(codexAdapter));
+    const codex = { events: [cx.threadStarted(), cx.turnStarted(), cx.turnFailed(QUOTA)], exit: 1 };
+    // Without cooldowns (a job on an API key) the review fails; with them (the subscription worker) it is deferred.
+    const failed = await vm(world(), 'vm one', { repo: LOOP, codex }).run({ deadlineMinutes: '1' });
+    expect(failed.summary.loop).toMatchObject({ rounds: 0, reviews: 0, stage: 'needs-human' });
+    expect((await steps(failed.summary))[1]).toMatchObject({ kind: 'review', outcome: 'failed', error: expect.stringContaining(QUOTA) });
+
+    const deferred = await vm(world(), 'vm two', { repo: LOOP, codex, capacity: true }).run({ deadlineMinutes: '1' });
+    expect(deferred.summary.followOnJobs).toMatchObject([{ kind: 'review', outcome: 'deferred', error: expect.stringMatching(/^waiting: /), runError: expect.stringContaining(QUOTA) }]);
+    expect((await steps(deferred.summary))[1]).toMatchObject({ kind: 'review', outcome: 'deferred', error: expect.stringContaining(QUOTA) });
   });
 });
 

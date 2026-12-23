@@ -816,6 +816,9 @@ export async function listJobAgentModels(adapter, payload, stateDir, agentEnv, d
 /** run-event outcomes of a job that ran no agent: it used none of its keys. */
 const NO_AGENT_OUTCOMES = new Set(['nothing-to-do', 'canceled', 'superseded', 'deferred', 'not-started']);
 
+/** The most of a step's error that is reported (the broker keeps as much: jobs/lifecycle.ts). */
+const STEP_ERROR_CHARS = 500;
+
 export function finishDetail(result) {
   const detail = {};
   if (typeof result.updraftOutcome === 'string') detail.updraftOutcome = result.updraftOutcome;
@@ -867,7 +870,8 @@ export function finishDetail(result) {
     };
   }
   // The lifecycle (the console's job timeline): where the review loop left the pull request, and
-  // each step in order. The broker keeps only codes, counts and booleans of it.
+  // each step in order. The broker keeps only codes, counts and booleans of it, and one line of
+  // why a step did not succeed.
   const loop = result.summary?.loop;
   if (loop && typeof loop === 'object') {
     detail.loop = { rounds: loop.rounds, maxRevisions: loop.maxRevisions, reviews: loop.reviews, verdict: loop.verdict, stage: loop.stage, merged: loop.merged };
@@ -882,11 +886,15 @@ export function finishDetail(result) {
     const runs = new Map((result.telemetry?.runs ?? []).filter((run) => typeof run?.runId === 'string').map((run) => [run.runId, run]));
     const step = (j, kind) => {
       const run = runs.get(j.runId);
+      const outcome = j.jobOutcome ?? j.outcome ?? j.runOutcome ?? j.status ?? undefined;
+      // What the agent's CLI said first: a deferred job's own reason is only that it waits.
+      const error = outcome === 'succeeded' ? undefined : [j.runError, j.error, j.publicationError].find((e) => typeof e === 'string' && e);
       return {
         kind,
         agent: j.agent ?? undefined,
         // The job's own outcome: the summary's top-level `outcome` is the whole event's (its worst job).
-        outcome: j.jobOutcome ?? j.outcome ?? j.runOutcome ?? j.status ?? undefined,
+        outcome,
+        ...(error ? { error: error.slice(0, STEP_ERROR_CHARS) } : {}),
         verificationPassed: typeof j.verification?.passed === 'boolean' ? j.verification.passed : undefined,
         publication: j.publication ?? undefined,
         // A review's own verdict, of its own pull request and head: from its run's record, never the loop's.

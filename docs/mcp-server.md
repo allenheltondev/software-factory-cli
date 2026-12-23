@@ -118,10 +118,10 @@ the person belongs to one installation.
 |---|---|---|
 | `whoami` | every key | This key's label, scopes, expiry and the person it acts as. |
 | `list_installations` | every key | The person's installations (id, account, role, status) and their linked GitHub login. |
-| `whats_running` | `jobs:read` | Start here. Per installation: jobs running, jobs in the admission queue, and blocked workflows with what to do next. |
+| `whats_running` | `jobs:read` | Start here. Per installation: jobs running, jobs launched but not started (`waiting`), jobs in the admission queue, and blocked workflows with what to do next. |
 | `get_overview` | `jobs:read` | An installation's health, repositories, active config and trigger labels, agent keys and 30-day activity. |
 | `list_repositories` | `jobs:read` | The repositories the App reaches. |
-| `list_jobs` / `get_job` | `jobs:read` | Recent jobs as compact rows; one job in full. |
+| `list_jobs` / `get_job` | `jobs:read` | Recent jobs as compact rows; one job in full. See [Waiting and running](#waiting-and-running). |
 | `get_job_log` | `jobs:read` | The end of `updraft.log` or `run.log`. |
 | `list_queue` | `jobs:read` | Jobs waiting for capacity. |
 | `list_workflows` / `get_workflow` | `jobs:read` | An issue's jobs as one timeline: stage, why it waits, what to do next. |
@@ -146,6 +146,31 @@ the person belongs to one installation.
 | `publish_config` / `reactivate_config_version` | `config:write` | Publish a whole settings object, or a copy of an earlier version. The concurrency settings, `maxConcurrent` and `agents.<name>.maxConcurrent`, are set here ([Concurrency](../cloud/README.md#concurrency)). |
 | `update_telemetry` / `set_package_registries` / `set_subscription_routing` | `config:write` | Telemetry on or off (and content capture), registry hosts (owners), subscription routing on or off. |
 | `get_insights` | `insights:read` | Outcomes over a window (`24h`, `7d`, `30d`, `90d`, `all`), as `updraft stats` gives them. |
+
+### Waiting and running
+
+`status: launched` means the job was handed to where it runs, not that an agent is at work. A
+subscription job is `launched` once it is queued on the installation's subscription worker, which
+runs one job at a time.
+
+| Field | |
+|---|---|
+| `launchedAt`, `startedAt` | When it was launched, and when its runner started. No `startedAt`: no agent has run. |
+| `queuedSeconds`, `durationSeconds` | The time between the two (so far, while it waits), and the run alone. Compare runs by `durationSeconds`. |
+| `wait` | Only while it has not started: `reason` (`worker_busy`, `worker_next_poll`, `worker_offline`, `login_required`, `workflow_paused`, `starting`, `unknown`), `message`, `position` of `queued`, `activeJobId` and `deadlineAt`. |
+
+`position` is the order the worker looks at its queue, which is by job id and not by arrival, so it
+can change. `deadlineAt` is the job's time limit; it counts from the launch, so a long wait leaves
+less time to run, and a job still waiting then ends `launch_failed`.
+
+`connectionPolicy` in `get_subscription` limits worker **sessions**, not jobs: `tenantLaunchesToday`
+of `tenantLaunchesPerDay` environments started this UTC day, and `concurrentSessions` across the
+whole deployment (an installation has one). Reaching either refuses a new connection; it never
+queues a job.
+
+A step of `detail.steps` that did not succeed has its `error`: one redacted line of what the agent's
+CLI or the worker said. `get_readiness` has a failing `review-runs` check when a reviewer's latest
+three or more reviews all failed.
 
 ## Changing the configuration
 

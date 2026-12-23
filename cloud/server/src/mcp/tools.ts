@@ -15,8 +15,8 @@ const jobId = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).describe('The job id, e.
 const limit = (max: number, what: string) => z.number().int().min(1).max(max).optional().describe(`How many ${what} to return (default 50, at most ${max})`);
 
 /** A job as a list shows it: enough to pick one, without its telemetry and timeline. */
-const JOB_FIELDS = ['jobId', 'status', 'result', 'outcome', 'repository', 'issue', 'pullRequest', 'label', 'sender', 'createdAt', 'finishedAt',
-  'durationSeconds', 'issueUrl', 'prUrl', 'retryable', 'retriedAs', 'canStop', 'canCancel', 'canResume', 'executionMode'] as const;
+const JOB_FIELDS = ['jobId', 'status', 'result', 'outcome', 'repository', 'issue', 'pullRequest', 'label', 'sender', 'createdAt', 'launchedAt', 'startedAt', 'finishedAt',
+  'queuedSeconds', 'durationSeconds', 'wait', 'issueUrl', 'prUrl', 'retryable', 'retriedAs', 'canStop', 'canCancel', 'canResume', 'executionMode'] as const;
 const compactJob = (job: Row) => Object.fromEntries(JOB_FIELDS.filter((k) => job[k] !== undefined).map((k) => [k, job[k]]));
 
 const WORKFLOW_FIELDS = ['workflowId', 'repository', 'issue', 'pullRequest', 'prUrl', 'status', 'stage', 'reason', 'message', 'nextAction',
@@ -51,7 +51,7 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
   // ---- jobs: read ----
   r.register('jobs', 'whats_running', {
     title: "What's running", annotations: READ, input: { installation_id: installationId },
-    description: 'Start here. Per installation: jobs running now, jobs waiting in the admission queue, and workflows that are blocked and need a person (with what to do next). Without installation_id, every installation this person belongs to.',
+    description: 'Start here. Per installation: jobs running now, jobs launched but not started (`waiting`: a subscription worker runs one job at a time; `wait` says why, its place and its deadline), jobs waiting in the admission queue, and workflows that are blocked and need a person (with what to do next). Without installation_id, every installation this person belongs to.',
     run: async ({ installation_id }) => {
       const ids = installation_id !== undefined ? [installation_id] : (await status()).tenants.filter((t) => t.status === 'active').map((t) => t.installationId);
       return {
@@ -61,9 +61,12 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
             get(`/v1/installations/${id}/queue`),
             get(`/v1/installations/${id}/workflows`, { status: 'blocked', limit: 20 }).catch(() => ({ workflows: [] })),
           ]);
+          const launched = ((jobs.jobs as Row[] | undefined) ?? []).filter((j) => j.status === 'launched');
+          // Launched with a `wait` has no agent at work yet: never listed as running.
           return {
             installationId: id,
-            running: ((jobs.jobs as Row[] | undefined) ?? []).filter((j) => j.status === 'launched').map(compactJob),
+            running: launched.filter((j) => !j.wait).map(compactJob),
+            waiting: launched.filter((j) => j.wait).map(compactJob),
             queued: ((queue.queue as Row[] | undefined) ?? []).map(compactJob),
             blockedWorkflows: ((blocked.workflows as Row[] | undefined) ?? []).map(compactWorkflow),
           };
@@ -91,7 +94,7 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
   });
   r.register('jobs', 'get_job', {
     title: 'Get a job', annotations: READ, input: { installation_id: installationId, job_id: jobId },
-    description: 'One job in full: how it ended and why, its deliveries, its logs (by name, for get_job_log), its telemetry timeline when it has one.',
+    description: 'One job in full: when it was launched and started and why it waits (`wait`), how it ended and why (`error` on a step of detail.steps), its deliveries, its logs (by name, for get_job_log), its telemetry timeline when it has one.',
     run: async ({ installation_id, job_id }) => get(`${await base(installation_id)}/jobs/${job_id}`),
   });
   r.register('jobs', 'get_job_log', {

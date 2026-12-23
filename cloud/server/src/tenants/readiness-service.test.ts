@@ -626,6 +626,25 @@ describe('repository readiness (#137)', () => {
     });
   });
 
+  it("fails loudly when a reviewer's latest reviews all failed, with its error, though its key is set", async () => {
+    const finished = (n: number, outcome: string, error?: string): JobSummary => ({ jobId: `job_review000${n}`, repository: 'acme/web', createdAt: `2026-11-2${n}T00:00:00Z`, finishedAt: `2026-11-2${n}T01:00:00Z`, status: 'finished', outcome: 'failed',
+      detail: { steps: [{ kind: 'implement', agent: 'claude', outcome: 'succeeded' }, { kind: 'review', agent: 'codex', outcome, ...(error ? { error } : {}) }] } });
+    const of = async (jobs: JobSummary[], over: Partial<Rule> = {}) => {
+      const r = (await setup(world({ jobs, rules: { loop: true, repositories: { 'acme/web': rule(over) } } })).service.readiness(caller, 55)).repositories[0]!;
+      return { status: r.status, check: r.checks.find((c) => c.id === 'review-runs') };
+    };
+    const failing = [finished(4, 'deferred', 'Quota exceeded'), finished(3, 'failed'), finished(2, 'failed')];
+    const bad = await of(failing);
+    expect(bad).toMatchObject({ status: 'action_needed', check: { state: 'failing', required: true, fix: { target: 'keys' } } });
+    expect(bad.check!.summary).toContain('codex: its latest 3 reviews all failed, most recently in job_review0004: Quota exceeded');
+    // Reviews only by team runs: said, without holding up the repository's own jobs.
+    expect((await of(failing, { review: undefined })).check).toMatchObject({ state: 'failing', required: false });
+    // One that passed since, too few to tell, and reviews that never ran.
+    expect((await of([finished(5, 'succeeded'), ...failing])).check).toMatchObject({ state: 'verified' });
+    expect((await of(failing.slice(1))).check).toMatchObject({ state: 'verified' });
+    expect((await of([finished(4, 'canceled')])).check).toBeUndefined();
+  });
+
   it('caches for a minute, re-reads when the published configuration or status changes, and bounds refreshes', async () => {
     const w = world();
     const { service, clock, calls } = setup(w);

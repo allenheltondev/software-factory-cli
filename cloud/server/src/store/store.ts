@@ -210,6 +210,8 @@ export interface JobSummary {
   outcome?: string;
   /** The config version the job pinned (#71). Absent on summaries from before it was recorded. */
   configVersion?: number;
+  /** When its runner started (the broker's start), kept at the finish; `createdAt` is when it was launched. */
+  startedAt?: string;
   /** What the job's finish reported (#71); absent while it runs, and for a job that never ran. */
   finishedAt?: string;
   /** From the broker's start to the finish. */
@@ -1022,7 +1024,7 @@ export interface CleanupEntry {
 export function finishFields(job: Pick<Job, 'startedAt' | 'microvmId'>, finish: { at: number; detail?: JobFinishDetail } = { at: Date.now() }): Partial<JobSummary> {
   return {
     finishedAt: new Date(finish.at).toISOString(),
-    ...(job.startedAt !== undefined ? { durationSeconds: Math.max(0, Math.round((finish.at - job.startedAt) / 1000)) } : {}),
+    ...(job.startedAt !== undefined ? { startedAt: new Date(job.startedAt).toISOString(), durationSeconds: Math.max(0, Math.round((finish.at - job.startedAt) / 1000)) } : {}),
     ...(job.microvmId ? { microvmId: job.microvmId } : {}),
     ...(finish.detail && Object.keys(finish.detail).length ? { detail: finish.detail } : {}),
   };

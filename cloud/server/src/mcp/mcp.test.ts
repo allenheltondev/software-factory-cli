@@ -205,6 +205,7 @@ describe('the MCP endpoint', () => {
     const running = await client.callTool({ name: 'whats_running', arguments: {} });
     expect(running.structuredContent).toEqual({ installations: [{ installationId: 7,
       running: [{ jobId: 'job_running01', status: 'launched', repository: 'acme/app', issue: 12 }],
+      waiting: [],
       queued: [{ jobId: 'job_queued001', status: 'queued', repository: 'acme/app', issue: 13 }],
       blockedWorkflows: [] }] });
 
