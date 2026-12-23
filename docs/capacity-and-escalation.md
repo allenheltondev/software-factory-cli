@@ -60,6 +60,10 @@ limit ... try again in ..."), Claude Code ("usage limit reached", "5-hour limit 
 reached|<epoch>`, JSON `is_error` results), Kiro (rate/quota/monthly request limit, HTTP 429).
 Only Codex and the legacy Claude form state a reliable wait; the rest use the default cooldown.
 
+In JSON output (Codex and Claude Code by default) only the events where the CLI reports its own error
+are read, so a file, a command's output or a message that mentions a rate limit does not count. Plain
+text output (Kiro, Vibe, or JSON turned off in `args`) cannot be told apart that way: all of it is read.
+
 ## Escalation
 
 Some issues are underestimated. A workflow with tier routing can allow bounded escalation:
