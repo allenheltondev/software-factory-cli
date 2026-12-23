@@ -163,6 +163,42 @@ describe('autoCommit', { timeout: 60_000 }, () => {
     expect(w.git('ls-tree', '--name-only', 'HEAD').split('\n')).toEqual(['README.md', 'new.txt']);
   });
 
+  it('leaves out a nested repository the agent already staged, or put in place of a file', async () => {
+    const w = worktree();
+    w.f.git(w.f.root, 'clone', '--quiet', w.f.remoteDir, join(w.dir, 'nested'));
+    w.git('add', '-A');
+    expect(w.git('ls-files', '--stage', 'nested')).toMatch(/^160000 /);
+    expect(await w.run()).toEqual({ status: 'failed', error: expect.stringMatching(/"nested\/"$/) });
+    w.write('new.txt');
+    w.git('add', '-A');
+    rmSync(join(w.dir, 'README.md'));
+    w.f.git(w.f.root, 'clone', '--quiet', w.f.remoteDir, join(w.dir, 'README.md'));
+    expect(await w.run()).toMatchObject({ status: 'committed', commit: { files: 2, leftOut: ['README.md/', 'nested/'] } });
+    expect(w.git('ls-tree', '-r', '--name-only', 'HEAD')).toBe('new.txt');
+    expect(existsSync(join(w.dir, 'nested', 'README.md'))).toBe(true);
+  });
+
+  it('commits a new submodule that .gitmodules registers', async () => {
+    const w = worktree();
+    w.git('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', w.f.remoteDir, 'libs/a sub');
+    const r = await w.run();
+    expect(r).toMatchObject({ status: 'committed', commit: { files: 2 } });
+    expect(r).not.toHaveProperty('commit.leftOut');
+    expect(w.git('ls-tree', 'HEAD', 'libs/a sub')).toMatch(/^160000 /);
+  });
+
+  it('commits nothing once stopped, before it starts or while git runs', async () => {
+    const w = worktree();
+    w.write('new.txt');
+    expect(await w.run({ signal: AbortSignal.abort() })).toEqual({ status: 'stopped' });
+    const stop = new AbortController();
+    const running = w.run({ signal: stop.signal });
+    stop.abort();
+    expect(await running).toEqual({ status: 'stopped' });
+    expect(w.git('rev-parse', 'HEAD')).toBe(w.baseSha);
+    expect(w.git('status', '--porcelain')).toBe('?? new.txt');
+  });
+
   it('fails, saying why, on another branch, a locked index, unresolved conflicts or an unreadable worktree', async () => {
     const w = worktree();
     w.write('new.txt');

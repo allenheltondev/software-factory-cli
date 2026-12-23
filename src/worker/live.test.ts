@@ -314,6 +314,27 @@ describe('LiveExecutor (fake adapter)', { timeout: 120_000 }, () => {
     await expectDead(pids.agent, pids.child);
   });
 
+  it.each(['cancel', 'shutdown'] as const)('a %s after the agent succeeded, before the auto-commit, interrupts the run and commits nothing', async (how) => {
+    const { f, paths, config, db } = setup();
+    const stop = new AbortController();
+    // interpretExit runs once the agent has exited: the run is stopped right after its success.
+    restores.push(registerAdapter({
+      ...fakeAdapter({ name: 'claude' }),
+      interpretExit: () => {
+        stop.abort(how === 'cancel' ? CANCELED_BY_USER : undefined);
+        return { outcome: 'succeeded' };
+      },
+    }));
+    config.agents.claude!.args = ['--mode', 'uncommitted'];
+    insertQueuedJob(db, { repoId: 42, fullName: 'octo/widgets', issue: 12 });
+    const c = claim(db, config, paths);
+    const result = await new LiveExecutor().execute(c, context(db, config, paths, c.run.id, how === 'cancel' ? { signal: stop.signal } : { stopping: stop.signal }));
+    expect(result).toMatchObject({ outcome: 'interrupted', error: expect.stringMatching(how === 'cancel' ? /^canceled by user before/ : /^worker stopped before/) });
+    expect(result.summary).toMatchObject({ commitCount: 1, untracked: 1 });
+    expect(result.summary).not.toHaveProperty('autoCommit');
+    expect(f.git(result.summary!.worktree, 'log', '-1', '--format=%s')).toBe('fake agent: implement the issue');
+  });
+
   it('stops the agent tree when the user cancels the run, and says so in the log', async () => {
     const { f, paths, config, db, agent } = setup();
     const pidsFile = join(f.root, 'cancel pids.json');

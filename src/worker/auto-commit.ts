@@ -28,7 +28,9 @@ export type AutoCommitResult =
   /** Changes that no commit of this repository can hold, on top of commits the agent made. */
   | { status: 'left-out'; leftOut: string[] }
   /** There are changes, or git could not tell, and they are not all committed. */
-  | { status: 'failed'; error: string };
+  | { status: 'failed'; error: string }
+  /** `signal` stopped it: the run was canceled or the worker is shutting down. */
+  | { status: 'stopped' };
 
 export interface AutoCommitInput {
   worktree: string;
@@ -39,6 +41,8 @@ export interface AutoCommitInput {
   /** The App's bot when github.app.commitAsApp is on, as for the agent's own commits. */
   identity?: CommitIdentity | null;
   git?: string;
+  /** The run's cancellation and the worker's shutdown. */
+  signal?: AbortSignal;
   /** A contained agent wrote the worktree: don't look inside submodules (run-summary.ts). */
   untrustedWorktree?: boolean;
 }
@@ -69,7 +73,8 @@ const zList = (out: string) => out.split('\0').filter(Boolean);
 
 /** Commit everything uncommitted in a finished agent's worktree. Never throws. */
 export async function autoCommit(o: AutoCommitInput): Promise<AutoCommitResult> {
-  const signal = AbortSignal.timeout(GIT_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(GIT_TIMEOUT_MS);
+  const signal = o.signal ? AbortSignal.any([o.signal, timeout]) : timeout;
   const git = async (args: string[], input?: string): Promise<string> => {
     // `.git` is a file in a linked worktree, so nothing can exist below it: no hook is found.
     const config = ['-c', `core.hooksPath=${join(o.worktree, '.git', 'no-hooks')}`, '-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
@@ -80,6 +85,25 @@ export async function autoCommit(o: AutoCommitInput): Promise<AutoCommitResult> 
   const uncommitted = async (): Promise<string[]> => {
     const out = await git(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=normal', `--ignore-submodules=${o.untrustedWorktree ? 'dirty' : 'none'}`]);
     return zList(out).map((e) => e.slice(3));
+  };
+  /**
+   * Staged gitlinks HEAD does not have and the staged .gitmodules does not register: nested
+   * repositories, staged by the agent's own `git add` or found where a tracked file was.
+   */
+  const strayGitlinks = async (): Promise<string[]> => {
+    // ":<old mode> <new mode> <old> <new> <status>", then the path.
+    const raw = zList(await git(['diff-index', '--cached', '--raw', '--no-renames', '-z', 'HEAD']));
+    const added = raw.filter((_, i) => i % 2 === 1 && /^:(?!160000)\d+ 160000 /.test(raw[i - 1]!));
+    if (!added.length) return [];
+    const registered = new Set<string>();
+    if (await git(['ls-files', '-z', '--', '.gitmodules'])) {
+      const entries = await git(['config', '--blob', ':.gitmodules', '-z', '--get-regexp', '^submodule\\..*\\.path$']).catch((err: unknown) => {
+        if (err instanceof GitError && err.exitCode === 1) return ''; // no submodule has a path
+        throw err;
+      });
+      for (const e of zList(entries)) registered.add(e.slice(e.indexOf('\n') + 1));
+    }
+    return added.filter((p) => !registered.has(p));
   };
   let found = 0;
   try {
@@ -98,6 +122,9 @@ export async function autoCommit(o: AutoCommitInput): Promise<AutoCommitResult> 
     const untracked = zList(await git(['ls-files', '--others', '--exclude-standard', '-z'])).filter((p) => !p.endsWith('/'));
     const paths = [...tracked, ...untracked];
     if (paths.length) await git(['update-index', '--add', '--remove', '--replace', '-z', '--stdin'], paths.map((p) => `${p}\0`).join(''));
+    const strays = await strayGitlinks();
+    // Out of the index only; the files stay, and `leftOut` below names them.
+    if (strays.length) await git(['update-index', '--force-remove', '-z', '--stdin'], strays.map((p) => `${p}\0`).join(''));
 
     const staged = zList(await git(['diff-index', '--cached', '--name-only', '-z', 'HEAD']));
     if (staged.length) await git(['commit', '--quiet', '--no-verify', '--no-gpg-sign', '-m', autoCommitMessage(o.issueNumber)]);
@@ -111,6 +138,7 @@ export async function autoCommit(o: AutoCommitInput): Promise<AutoCommitResult> 
     if (Number((await git(['rev-list', '--count', `${o.baseSha}..HEAD`])).trim()) > 0) return { status: 'left-out', leftOut };
     throw new Error(leftOutLine(leftOut));
   } catch (err) {
+    if (o.signal?.aborted) return { status: 'stopped' };
     const why = reason(err);
     return {
       status: 'failed',

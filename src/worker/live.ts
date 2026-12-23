@@ -1150,13 +1150,14 @@ export class LiveExecutor implements Executor {
     // keeps its worktree as it is, and a reviewer's or a waiting run's publishes nothing.
     let autoCommitted: RunSummary['autoCommit'];
     if (outcome === 'succeeded' && !review && !dependency) {
-      const left = await autoCommit({
+      const left = stopping() ? { status: 'stopped' as const } : await autoCommit({
         worktree: prepared.worktreePath,
         branch: prepared.branch,
         baseSha: prepared.baseSha,
         issueNumber: job.issueNumber,
         identity: committer,
         git: this.opts.git,
+        signal: ctx.workerStopping ? AbortSignal.any([ctx.signal, ctx.workerStopping]) : ctx.signal,
         untrustedWorktree: Boolean(box),
       });
       if (left.status === 'committed') {
@@ -1164,6 +1165,9 @@ export class LiveExecutor implements Executor {
         await log([autoCommitLine(left.commit), ...(left.commit.leftOut ? [`auto-commit: ${leftOutLine(left.commit.leftOut)}`] : [])]);
       } else if (left.status === 'left-out') {
         await log([`auto-commit: ${leftOutLine(left.leftOut)}`]);
+      } else if (left.status === 'stopped') {
+        outcome = 'interrupted';
+        error = `${stopper()} before the run finished; what the agent left uncommitted was not committed`;
       } else if (left.status === 'failed') {
         outcome = 'failed';
         error = left.error;
