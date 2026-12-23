@@ -390,6 +390,10 @@ const JOB_ID = /^job_[A-Za-z0-9_-]{16}$/;
 /** A new job's id: what the launcher gives a job, and what a caller that chooses it must give. */
 export const newJobId = () => `job_${randomBytes(12).toString('base64url')}`;
 
+/** Whose credential a team run's refusal is about: its reviewer is the workflow's, whatever the team runs. */
+const neededBy = (teamRun: LaunchRequest['teamRun'], keys: string[]) =>
+  teamRun && keys.every((k) => teamRun.reviewerKeys?.includes(k)) ? "this team's reviewer" : 'this team';
+
 /** A team run's read of the Claude subscription that failed: that job's refusal, never its request's failure. */
 class SubscriptionReadError extends Error {}
 
@@ -770,27 +774,31 @@ export function createLauncher(deps: LaunchDeps) {
         ...(provider === 'codex' ? { provider } : {}), ...(logins.length > 1 || logins[0] === 'codex' ? { logins } : {}), readiness, ownerAction: readinessAction(readiness), generation: native.route.generation, microvmId: native.route.microvmId, imageVersion: native.route.imageVersion,
         ...(retirement ? { retirementReason: retirement } : {}) });
     }
-    /** Whose credential a team run's refusal is about: its reviewer is the workflow's, whatever the team runs. */
-    const neededBy = (keys: string[]) => (teamRun && keys.every((k) => teamRun.reviewerKeys?.includes(k)) ? "this team's reviewer" : 'this team');
     // A connected worker may be on an older image, still approved, whose runner the broker refuses to
     // start a team run on: settled before anything is claimed, as its job could never run.
     const support = teamRun && native && (readiness === undefined || readiness === 'ready') ? await native.teamRuns?.() ?? 'unsupported' : 'supported';
     if (teamRun && native && ((readiness && readiness !== 'ready') || support !== 'supported')) {
       // Never parked: a team run's job is started only by sending the request again.
       const action = support === 'reconnect' ? 'reconnect' : readinessAction(readiness ?? 'ready');
-      const who = `${neededBy([claudeKey]).replace('this', 'This')} runs on the ${named} subscription`;
+      const who = `${neededBy(teamRun, [claudeKey]).replace('this', 'This')} runs on the ${named} subscription`;
       if (action === 'wait') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, which is not ready yet (${readiness}): send the request again shortly` });
-      if (support === 'unsupported') return skip('not_dispatched', { reason: 'native_worker_unavailable', message: `${who}, whose worker image (${native.route.imageVersion}) is not verified to run team runs, and reconnecting would not change that: an operator has to provide one that is, or add ${claudeKey} under Agent keys` });
       const page = installationPage(s.consoleOrigin, req.installationId);
-      const fixUrl = page && `${page}/${providerKeys(provider).consolePage}`;
+      // No image to reconnect onto runs team runs. Said as its own reason: the worker itself is connected.
+      const unsupported = support === 'unsupported';
+      const managed = isManagedWorkerId(native.route.workerId);
+      const fixUrl = page && `${page}/${unsupported && !managed ? 'keys' : providerKeys(provider).consolePage}`;
+      const at = (where: string) => fixUrl ? `at ${fixUrl}` : `on the ${where} page`;
       const why = support === 'reconnect' ? `whose session is on an older worker image (${native.route.imageVersion}) that does not support team runs`
         : action === 'reconnect' ? `whose session ended because ${endedWords(readiness!, retirement, provider)}`
         : readiness === 'not-connected' ? 'which is not connected' : 'which is signed out';
-      const message = `${who}, ${why}. Reconnect ${named} ${fixUrl ? `at ${fixUrl}` : 'on the Subscriptions page'}, then send the request again`;
+      const message = !unsupported ? `${who}, ${why}. Reconnect ${named} ${at('Subscriptions')}, then send the request again`
+        : `${who}, which is connected, but its worker image (${native.route.imageVersion}) is not verified to run team runs. ` + (managed
+          ? `Neither is the deployed image, so reconnecting now would not help: once a deployment has published a verified one, reconnect ${named} ${at('Subscriptions')} and send the request again. Or add ${claudeKey} under Agent keys`
+          : `Reconnecting would not change that: add ${claudeKey} ${at('Agent keys')}, then send the request again`);
       await deps.store
         .recordRefusal(req.installationId, { at: new Date(now()).toISOString(), deliveryId: req.deliveryId, repository: decision.repository, issue: number, reason: message })
         .catch((err: unknown) => log({ delivery: req.deliveryId, warning: `could not record the refusal: ${(err as Error)?.name}` }));
-      return { ...skip('not_dispatched', { reason: action === 'reconnect' ? 'reconnect_required' : 'sign_in_required', message }), ...(fixUrl ? { fixUrl } : {}) };
+      return { ...skip('not_dispatched', { reason: unsupported ? 'worker_image_unsupported' : action === 'reconnect' ? 'reconnect_required' : 'sign_in_required', message }), ...(fixUrl ? { fixUrl } : {}) };
     }
     if (native && readiness && readiness !== 'ready') {
       if (isManagedWorkerId(native.route.workerId) && decision.issue !== undefined && !req.resumeClaude && !req.retry && deps.waitForClaude) {
@@ -853,7 +861,7 @@ export function createLauncher(deps: LaunchDeps) {
       const set = new Set((await deps.store.listAgentKeyMeta(req.installationId)).map((k) => k.name));
       const missing = needed.filter((k) => !set.has(k));
       if (missing.length > 0) {
-        return refuse(`${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not set: add ${missing.length > 1 ? 'them' : 'it'} under Agent keys${teamRun ? ` (${neededBy(missing)} needs ${missing.length > 1 ? 'them' : 'it'})` : ''}`, { missing });
+        return refuse(`${missing.join(', ')} ${missing.length > 1 ? 'are' : 'is'} not set: add ${missing.length > 1 ? 'them' : 'it'} under Agent keys${teamRun ? ` (${neededBy(teamRun, missing)} needs ${missing.length > 1 ? 'them' : 'it'})` : ''}`, { missing });
       }
     }
 
@@ -1119,7 +1127,7 @@ export function createLauncher(deps: LaunchDeps) {
       if (!req.teamRun || !(err instanceof SubscriptionReadError)) throw err;
       // Before anything was claimed or reserved, and never moved to an API key: sent again, it is read again.
       log({ delivery: req.deliveryId, installationId: req.installationId, warning: 'claude subscription unavailable', name: err.message });
-      return { status: 200, disposition: 'not_dispatched', reason: 'native_worker_unavailable', message: 'The Claude subscription this job needs could not be read just now: send the request again shortly' };
+      return { status: 200, disposition: 'not_dispatched', reason: 'native_worker_unavailable', message: `${neededBy(req.teamRun, [providerKeys('claude').apiKey]).replace('this', 'This')} runs on the Claude subscription, which could not be read just now: send the request again shortly` };
     }
   };
 }

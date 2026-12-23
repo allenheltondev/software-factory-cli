@@ -118,14 +118,20 @@ subscription that cannot start answers `409 not_dispatched`, with a `message` an
 - `reconnect_required` or `sign_in_required`: an owner reconnects Claude at `fixUrl`, the console's
   Subscriptions page (`/installations/<id>/subscriptions`; absent when the deployment has no console
   origin).
-- `native_worker_unavailable`: the worker is starting, or the subscription could not be read just now;
-  or the worker's image is not verified to run team runs, and a reconnect would not change that. The
-  `message` says which. An operator-pinned worker (`NATIVE_WORKER_ROUTE`) is never verified, since only
-  the managed image's build records support: set `ANTHROPIC_API_KEY` to run team runs there.
+- `worker_image_unsupported`: the subscription is connected, but neither its session's worker image nor
+  the deployed one is verified to run team runs, so a reconnect now would not help. Once a deployment
+  has published a verified image, reconnect at `fixUrl`. An operator-pinned worker
+  (`NATIVE_WORKER_ROUTE`) is never verified, since only the managed image's build records support:
+  there `fixUrl` is the Agent keys page, to set `ANTHROPIC_API_KEY`.
+- `native_worker_unavailable`: the worker is starting, or the subscription could not be read just now.
+  Send the request again shortly.
 
 A connected session keeps the worker image it started on. One from before team runs still runs
 ordinary jobs, but answers a team run `reconnect_required`: the image build records which versions
 support team runs (`NATIVE_IMAGE#<version>` / `TEAM_RUNS`), and an unrecorded one is taken not to.
+Repository readiness says the same as `subscription-team-runs`, an optional check beside `subscription`:
+it never changes a repository's status, since other jobs run there. It is given wherever a Claude team
+would be routed to the subscription, even if the published workflow itself runs no Claude.
 
 Nothing is kept waiting for it: send the request again.
 

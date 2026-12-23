@@ -4,6 +4,7 @@ import { createLauncher, type LaunchDeps, type NativeLaunch, type NativeReadines
 import type { NativeMode } from '../native/store.js';
 import { createMemoryStore } from '../store/store.js';
 import { dispatchRules } from '../tenants/dispatch.js';
+import { nativeBindingOf, subscriptionCheck, teamRunCheck } from '../tenants/readiness-service.js';
 import { createTeamRunDispatch, type TeamRunResult } from './team-runs.js';
 
 /**
@@ -148,14 +149,48 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     expect(dispositions(await run())).toEqual(['duplicate', 'launched', 'duplicate']);
   });
 
-  it('does not ask for a reconnect that would not help: the deployed image cannot run team runs either', async () => {
-    const { teamRuns: _unknown, ...unrecorded } = subscription('ready');
-    for (const [i, binding] of [{ ...unrecorded, teamRuns: async () => 'unsupported' as const }, unrecorded].entries()) {
-      resolveNative.mockResolvedValue(binding);
-      const claude = (await run('vibe', `bench:${i + 1}`))[1]!;
-      expect(claude).toMatchObject({ status: 409, reason: 'native_worker_unavailable', message: expect.stringMatching(/reconnecting would not change that: an operator has to provide one that is, or add ANTHROPIC_API_KEY/) });
-      expect(claude).not.toHaveProperty('fixUrl');
+  // Production, 2026-12-22: reconnected before the first verified image was deployed. Readiness said
+  // connected, while every cell, Mistral's and Kiro's too, was refused a bare native_worker_unavailable.
+  it('after a reconnect readiness verifies, refuses for the worker image, naming the reviewer that needs it, and readiness says so too', async () => {
+    const reconnected = { ...subscription('ready'), teamRuns: async () => 'unsupported' as const };
+    resolveNative.mockResolvedValue(reconnected);
+    const image = 'which is connected, but its worker image (7) is not verified to run team runs. Neither is the deployed image, so reconnecting now would not help: ' +
+      `once a deployment has published a verified one, reconnect Claude at ${PAGE} and send the request again. Or add ANTHROPIC_API_KEY under Agent keys`;
+    const all = await run('claude');
+    expect(all).toHaveLength(3);
+    for (const [i, cell] of all.entries()) {
+      expect(cell).toMatchObject({ status: 409, disposition: 'not_dispatched', reason: 'worker_image_unsupported', fixUrl: PAGE,
+        message: `${i === 1 ? 'This team' : "This team's reviewer"} runs on the Claude subscription, ${image}` });
+      expect(cell).not.toHaveProperty('jobId');
     }
+    expect(started).toEqual([]);
+
+    const binding = await nativeBindingOf(reconnected);
+    expect(subscriptionCheck(await binding.readiness())).toMatchObject({ state: 'verified' });
+    expect(teamRunCheck({ ok: true, value: await binding.teamRuns!() })).toMatchObject({ state: 'failing', required: false, summary: expect.stringMatching(/not verified to run team runs/) });
+
+    // With a reviewer that is not Claude's, the worker holds up its own cell only.
+    const own = await run('vibe', 'bench:2');
+    expect(dispositions(own)).toEqual(['launched', 'not_dispatched', 'launched']);
+    expect(own[1]).toMatchObject({ reason: 'worker_image_unsupported', message: `This team runs on the Claude subscription, ${image}` });
+
+    // The verified image deployed, then reconnected onto: the same run starts.
+    resolveNative.mockResolvedValue({ ...reconnected, teamRuns: async () => 'reconnect' });
+    expect((await run('claude')).map((r) => r.reason)).toEqual(['reconnect_required', 'reconnect_required', 'reconnect_required']);
+    claudeSubscription('ready');
+    expect((await run('claude'))[0]).toMatchObject({ disposition: 'launched' });
+  });
+
+  it('sends a pinned worker, which no reconnect changes, to Agent keys; a worker that does not say is refused alike', async () => {
+    const { teamRuns: _unknown, ...unrecorded } = subscription('ready');
+    resolveNative.mockResolvedValue({ ...unrecorded, route: { ...unrecorded.route, workerId: 'pinned' } });
+    const keys = 'https://updraft.example/installations/55/keys';
+    expect((await run())[1]).toMatchObject({ status: 409, reason: 'worker_image_unsupported', fixUrl: keys, message: expect.stringContaining(`add ANTHROPIC_API_KEY at ${keys}`) });
+  });
+
+  it('names the reviewer when the subscription it needs could not be read', async () => {
+    resolveNative.mockRejectedValue(new Error('slow down'));
+    expect((await run('claude'))[0]).toMatchObject({ reason: 'native_worker_unavailable', message: "This team's reviewer runs on the Claude subscription, which could not be read just now: send the request again shortly" });
   });
 
   it('keeps a failed read of the subscription to the Claude cell, whichever read it is', async () => {
