@@ -15,10 +15,21 @@ describe('Vibe adapter', () => {
     const extraArgs = effectiveArgs('vibe', { model: 'devstral-local', args: ['--max-turns', '5'] });
     expect(vibeAdapter.buildInvocation({ ...request, extraArgs })).toEqual({
       file: 'vibe.exe',
-      args: ['--workdir', 'worktree', '--output', 'text', '--max-turns', '5', '--model', 'devstral-local', '--prompt'],
+      args: ['--workdir', 'worktree', '--output', 'text', '--trust', '--auto-approve', '--max-turns', '5', '--model', 'devstral-local', '--prompt'],
       promptVia: 'stdin',
       separateStderr: true,
     });
+  });
+
+  it.each([
+    [['--approval-policy', 'accept-edits']], [['--approval-policy=ask']], [['--smart-approve']], [['--yolo']], [['--auto-approve']], [['--agent', 'ask']], [['--agent=accept-edits']],
+  ])('leaves the approval policy to %j', (extraArgs) => {
+    expect(vibeAdapter.buildInvocation({ ...request, extraArgs }).args).toEqual(['--workdir', 'worktree', '--output', 'text', '--trust', ...extraArgs, '--prompt']);
+  });
+
+  it('approves tool calls for a named agent, and does not repeat --trust', () => {
+    expect(vibeAdapter.buildInvocation({ ...request, extraArgs: ['--agent', 'lean', '--trust'] }).args).toEqual(
+      ['--workdir', 'worktree', '--output', 'text', '--auto-approve', '--agent', 'lean', '--trust', '--prompt']);
   });
 
   it.each(['--prompt-file=other.md', '-pother', '--output=json', '--resume', '-c', '--worktree'])('rejects %s', (arg) => {
@@ -28,7 +39,7 @@ describe('Vibe adapter', () => {
   it('passes the effort as the thinking level, and nothing when it is not set', () => {
     const extraArgs = effectiveArgs('vibe', { model: 'mistral-5-flash', effort: 'max' });
     expect(vibeAdapter.buildInvocation({ ...request, extraArgs }).args).toEqual(
-      ['--workdir', 'worktree', '--output', 'text', '--model', 'mistral-5-flash', '--thinking', 'max', '--prompt']);
+      ['--workdir', 'worktree', '--output', 'text', '--trust', '--auto-approve', '--model', 'mistral-5-flash', '--thinking', 'max', '--prompt']);
     expect(effectiveArgs('vibe', { model: 'mistral-5-flash' })).toEqual(['--model', 'mistral-5-flash']);
   });
 

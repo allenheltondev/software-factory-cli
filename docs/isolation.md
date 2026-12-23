@@ -187,7 +187,9 @@ After the agent exits, the worker summarizes the run with `git diff` on the host
 worktree whose contents the agent wrote. For a containerized run it tells Git not to look
 inside submodules (`--ignore-submodules=dirty`): otherwise Git would run `git status` in any
 nested repository the agent left, under that repository's own config. A changed submodule
-commit still counts in the summary; uncommitted changes inside a submodule do not.
+commit still counts in the summary; uncommitted changes inside a submodule do not. The commit it
+makes of anything the agent left uncommitted ([Verification](verification.md#uncommitted-files))
+keeps to the same rule, runs no Git hooks, and never enters a nested repository.
 
 ### Verify commands
 

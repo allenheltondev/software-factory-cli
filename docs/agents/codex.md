@@ -48,9 +48,9 @@ runner; see [agent approvals and security](https://developers.openai.com/codex/a
 
 The sandboxed mode OpenAI suggests for automation, `--sandbox workspace-write`, keeps `.git`
 read-only, and for a worktree also the Git directory its `.git` file points to. In a job
-worktree Codex can then edit files but cannot commit them: the run summary lists the
-uncommitted changes, and the branch has no new commits. Network access is off in that mode
-unless enabled with `-c sandbox_workspace_write.network_access=true`.
+worktree Codex can then edit files but cannot commit them: Updraft
+[commits them](../verification.md#uncommitted-files) after the run. Network access is off in
+that mode unless enabled with `-c sandbox_workspace_write.network_access=true`.
 
 To change the profile, set it in `agents.codex.args`. Any of `--sandbox`/`-s`,
 `--ask-for-approval`/`-a`, `--full-auto`, `--approve-for-me`, `--yolo`,

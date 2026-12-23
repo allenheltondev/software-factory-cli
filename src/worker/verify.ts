@@ -73,8 +73,9 @@ export function verificationLines(v: VerificationSummary): string[] {
 }
 
 /**
- * What the uncommitted-change counts mean for the reader, if anything. The worker never commits
- * for the agent, so files the commands saw or produced can differ from what gets published.
+ * What the uncommitted-change counts mean for the reader, if anything. What the
+ * agent left is committed before verification (auto-commit.ts), so `before` counts only what could
+ * not be; the worker commits nothing the commands produce.
  */
 export function verificationNotes(v: VerificationSummary): string[] {
   const notes: string[] = [];

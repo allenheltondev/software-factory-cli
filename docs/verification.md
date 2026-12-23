@@ -162,23 +162,40 @@ the push is attempted (for example on a retry after someone committed to it), no
 
 ## Uncommitted files
 
-Verification runs in the worktree as the agent left it, and the worker never commits anything
-on the agent's behalf. Only commits are published. Two things follow, and the summary reports
-both by counting `git status --porcelain` entries (changed, staged and untracked files; ignored
-files such as `node_modules` do not count) before the first command and after the last:
+Only commits are published, so before verification the worker commits whatever a successful agent
+left uncommitted. This is the same for every adapter, and happens whether or not the agent made
+commits of its own:
 
-- **The commands can leave files behind.** `npm ci` may rewrite a lockfile, a build may write
-  output that is not ignored. These changes stay uncommitted and are not in the PR. The summary
-  says `uncommitted changes in the worktree went from 0 to 2 during verification`, and
-  `updraft clean` does not remove a worktree with uncommitted changes (git refuses), so it stays
-  until you deal with it. If this happens on every run, add the paths to `.gitignore` or use
-  commands that do not write to tracked files (`npm ci` rather than `npm install`).
-- **The agent can leave files uncommitted.** The commands then test a tree that contains them,
-  while the PR will not. The run is not failed for this, but the summary and the PR body say
-  `N uncommitted change(s) were in the worktree when verification ran: the commands saw them,
-  but only commits are published`. Treat a PR with that note as not verified. To make it a hard
-  failure, add a first command that fails on a dirty tree, for example `git diff --quiet HEAD`
-  (tracked files only).
+- Changed, deleted, staged and untracked files go into one commit on top of the job branch,
+  `Updraft auto-commit: agent left uncommitted changes (#<issue>)`. Ignored files do not. Anything
+  else the agent leaves behind does, so keep build output and local secrets in `.gitignore`.
+- The author is `updraft-bot`, or the GitHub App's bot with `github.app.commitAsApp`. The clone's
+  Git hooks do not run and the commit is not signed.
+- run.log says `auto-commit: N files committed by Updraft backstop`, and the PR body has an
+  **Auto-commit** line. A clean worktree gets no commit and no line.
+- If the changes cannot be committed (the agent left another branch checked out, unresolved
+  conflicts, a locked index), the run fails with `auto-commit failed: ...` and nothing is
+  published. Its worktree is kept.
+- A nested git repository, and changes inside a submodule, cannot be part of the commit. They are
+  named in run.log, and the run fails if they are all the agent left.
+
+A run that failed, timed out or was canceled is not committed, nor is a reviewer's run or one that
+[waits on another pull request](dependencies.md): none of them publishes.
+
+The verify commands then test the commit that gets published. The summary checks that by
+counting `git status --porcelain` entries (changed, staged and untracked files; ignored files
+such as `node_modules` do not count) before the first command and after the last.
+
+**The commands can leave files behind:** `npm ci` may rewrite a lockfile, a build may write
+output that is not ignored. These changes stay uncommitted and are not in the PR. The summary
+says `uncommitted changes in the worktree went from 0 to 2 during verification`, and `updraft
+clean` does not remove a worktree with uncommitted changes (git refuses), so it stays until
+you deal with it. If this happens on every run, add the paths to `.gitignore` or use commands
+that do not write to tracked files (`npm ci` rather than `npm install`).
+
+If changes that could not be committed were there when the commands started, the summary and the
+PR body say `N uncommitted change(s) were in the worktree when verification ran: the commands saw
+them, but only commits are published`. Treat a PR with that note as not verified.
 
 ## Limits
 

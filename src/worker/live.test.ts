@@ -1240,7 +1240,7 @@ describe('LiveExecutor verification (actions.<name>.verify)', { timeout: 120_000
     expect(readFileSync(c.run.logPath!, 'utf8')).not.toContain('verif');
   });
 
-  it('reports uncommitted files the agent left, which the commands see but a PR would not contain', async () => {
+  it('commits what the agent left uncommitted before the commands run, but not what they leave themselves', async () => {
     const { paths, config, db } = setup();
     // Stands in for an agent that forgot to commit one of its files.
     setVerify(config, [`${node} -e "require('fs').writeFileSync('forgotten.txt', 'x')"`, exits(0)]);
@@ -1253,7 +1253,7 @@ describe('LiveExecutor verification (actions.<name>.verify)', { timeout: 120_000
     const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).stdout.trim();
     expect(first.summary).toMatchObject({ headSha: head, verification: { sha: head, exact: true } });
 
-    // A second attempt whose agent leaves a file uncommitted: the commands pass, but not as a test of the commit.
+    // A second attempt whose agent leaves a file uncommitted: the worker commits it, so the commands test that commit.
     const { paths: p2, config: c2, db: db2 } = setup();
     c2.agents['claude']!.args = ['--mode', 'uncommitted'];
     setVerify(c2, [exits(0)]);
@@ -1261,8 +1261,8 @@ describe('LiveExecutor verification (actions.<name>.verify)', { timeout: 120_000
     const second = claim(db2, c2, p2);
     const dirty = await new LiveExecutor().execute(second, context(db2, c2, p2, second.run.id));
     expect(dirty).toMatchObject({ outcome: 'succeeded' });
-    expect(dirty.summary?.verification).toMatchObject({ passed: true, exact: false });
-    expect(dirty.summary?.verification?.uncommittedBefore).toBeGreaterThan(0);
+    expect(dirty.summary?.verification).toMatchObject({ passed: true, exact: true, uncommittedBefore: 0, sha: dirty.summary!.headSha });
+    expect(dirty.summary).toMatchObject({ commitCount: 2, untracked: 0, autoCommit: { files: 1, sha: dirty.summary!.headSha } });
     const body = renderPrBody({
       runId: c.run.id,
       issueNumber: 26,

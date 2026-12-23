@@ -383,6 +383,13 @@ export function renderRunResult(s: RunSummary, commitCount: number): string[] {
     '',
     `**Changes:** ${inline(s.diffStat)}`,
     '',
+    ...(s.autoCommit
+      ? [
+          `**Auto-commit:** the agent left ${s.autoCommit.files} file(s) uncommitted; Updraft committed them in ${code(s.autoCommit.sha.slice(0, 12))} after it finished.` +
+            (s.autoCommit.leftOut ? ` ${s.autoCommit.leftOut.length} other path(s) could not be committed; the run log names them.` : ''),
+          '',
+        ]
+      : []),
     ...(s.verification
       ? [
           `**Verification** (${s.verification.passed ? 'passed' : 'did not pass'}; commands run by the worker after the agent finished)`,
