@@ -654,14 +654,32 @@ const REVIEW_FAILED = new Set(['failed', 'deferred', 'error']);
 
 /**
  * Whether the repository's reviewers have been working: each reviewer's latest runs in the recent
- * jobs (newest first). A key that is set and valid can still be refused for every review (no
- * credit, no access to the model), which only the runs show. Undefined: nothing to say. Evidence
- * for people: dispatch does not read it.
+ * jobs, in the order they finished (a long wait makes that differ from the order they launched). A key that is set and valid can still be refused for every review (no
+ * credit, no access to the model), which only the runs show. Evidence for people: dispatch does not
+ * read it.
+ *
+ * Only the workflow's own jobs under the active configuration count for the repository
+ * (`review-runs`): a reviewer since replaced, or one a team run brought, says nothing about them.
+ * Failures there are still told, as advisory (`review-runs-other`).
  */
-export function reviewerRunsCheck(jobs: JobSummary[], name: string, reviewOn: boolean): ReadinessCheck | undefined {
+export function reviewerRunsChecks(jobs: JobSummary[], name: string, reviewOn: boolean, activeVersion: number | undefined): ReadinessCheck[] {
+  const endedAt = (j: JobSummary) => Date.parse(j.finishedAt ?? j.createdAt);
+  const finished = jobs.filter((j) => j.repository.toLowerCase() === name && j.status === 'finished').sort((a, b) => endedAt(b) - endedAt(a));
+  const current = (j: JobSummary) => !j.teamRun && j.configVersion !== undefined && j.configVersion === activeVersion;
+  const own = reviewerRuns(finished.filter(current));
+  const other = reviewerRuns(finished.filter((j) => !current(j)));
+  const fix = { text: "Check the reviewer's API key, its provider's credit and its model", target: 'keys' as const };
+  return [
+    ...(own?.length ? [{ id: 'review-runs', stage: 'review' as const, required: reviewOn, state: 'failing' as const, problem: 'missing_credentials' as const, summary: `Reviews are not working. ${own.join('. ')}`, fix }] : []),
+    ...(own && !own.length ? [{ id: 'review-runs', stage: 'review' as const, required: reviewOn, state: 'verified' as const, summary: 'Recent reviews ran.' }] : []),
+    ...(other?.length ? [{ id: 'review-runs-other', stage: 'review' as const, required: false, state: 'failing' as const, problem: 'missing_credentials' as const, summary: `In team runs or under an earlier configuration, reviews were not working. ${other.join('. ')}`, fix }] : []),
+  ];
+}
+
+/** Each reviewer whose latest runs all failed, in words; undefined when no review ran. `jobs`: newest finish first. */
+function reviewerRuns(jobs: JobSummary[]): string[] | undefined {
   const byReviewer = new Map<string, { adapter?: string; outcomes: { failed: boolean; error?: string; jobId: string }[] }>();
   for (const job of jobs) {
-    if (job.repository.toLowerCase() !== name) continue;
     // The job's last step is its newest.
     for (const step of [...(job.detail?.steps ?? [])].reverse()) {
       if (step.kind !== 'review' || !step.outcome) continue;
@@ -676,8 +694,7 @@ export function reviewerRunsCheck(jobs: JobSummary[], name: string, reviewOn: bo
     }
   }
   if (!byReviewer.size) return undefined;
-  const base = { id: 'review-runs', stage: 'review' as const, required: reviewOn };
-  const broken = [...byReviewer].flatMap(([who, { adapter, outcomes }]) => {
+  return [...byReviewer].flatMap(([who, { adapter, outcomes }]) => {
     const passed = outcomes.findIndex((o) => !o.failed);
     const streak = passed === -1 ? outcomes.length : passed;
     if (streak < REVIEW_FAILURES) return [];
@@ -685,12 +702,6 @@ export function reviewerRunsCheck(jobs: JobSummary[], name: string, reviewOn: bo
     const error = outcomes.slice(0, streak).find((o) => o.error)?.error;
     return [`${who}${adapter && adapter !== who ? ` (${adapter})` : ''}: its latest ${streak} reviews all failed, most recently in ${last.jobId}${error ? `: ${error}` : ' (no error was recorded; see its updraft.log)'}`];
   });
-  if (broken.length) {
-    return { ...base, state: 'failing', problem: 'missing_credentials',
-      summary: `Reviews are not working. ${broken.join('. ')}`,
-      fix: { text: "Check the reviewer's API key, its provider's credit and its model", target: 'keys' } };
-  }
-  return { ...base, state: 'verified', summary: 'Recent reviews ran.' };
 }
 
 export function createReadinessService(d: ReadinessServiceDeps) {
@@ -756,8 +767,7 @@ export function createReadinessService(d: ReadinessServiceDeps) {
     const live = new Map(listed.map((r) => [r.fullName.toLowerCase(), r]));
     const repositories: RepositoryReadiness[] = names.map(([name, rule]) => {
       const checks = repositoryChecks({ name, rule, loop: rules?.loop === true, live: live.get(name), reachable, gh, keys, pauses, native, nativeReadiness, teamRuns, codex, codexReadiness, queue, now: at });
-      const reviews = jobs.ok ? reviewerRunsCheck(jobs.value, name, !!rule.review) : undefined;
-      if (reviews) checks.push(reviews);
+      if (jobs.ok) checks.push(...reviewerRunsChecks(jobs.value, name, !!rule.review, tenant.activeConfigVersion));
       const last = lastJobOf(jobs, name);
       checks.push(executionCheck(last, tenant.activeConfigVersion, jobs.ok));
       return { repository: live.get(name)?.fullName ?? name, repositoryId: rule.id, status: combineStatus([...installation, ...checks]), checks, ...(last ? { lastJob: last } : {}) };

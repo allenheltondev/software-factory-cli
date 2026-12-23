@@ -233,8 +233,11 @@ export function jobView(job: JobSummary, telemetry: TelemetrySettings | null = n
   const telemetryStatus: TelemetryInstallationStatus = settingsUnavailable ? 'unknown' : !telemetry?.key ? 'not_configured' : telemetry.enabled ? 'enabled' : 'paused';
   // A summary from before `startedAt` was kept: its finish less its run.
   const startedAt = job.startedAt ?? (job.finishedAt && job.durationSeconds !== undefined ? new Date(Date.parse(job.finishedAt) - job.durationSeconds * 1000).toISOString() : undefined);
+  // It started, or it finished without ever starting: all its time was a wait.
+  const waitedUntil = startedAt ?? (job.status === 'finished' ? job.finishedAt : undefined);
   const view: JobView = { ...job, launchedAt: job.createdAt,
-    ...(startedAt ? { startedAt, queuedSeconds: Math.max(0, Math.round((Date.parse(startedAt) - Date.parse(job.createdAt)) / 1000)) } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    ...(waitedUntil ? { queuedSeconds: Math.max(0, Math.round((Date.parse(waitedUntil) - Date.parse(job.createdAt)) / 1000)) } : {}),
     telemetryStatus, result: jobResult(job), retryable: retryable(job), logs: job.deliveryId && job.microvmId ? (job.detail?.logs ?? []) : [] };
   if (job.issue !== undefined) view.issueUrl = `https://github.com/${job.repository}/issues/${job.issue}`;
   if (job.detail?.prUrl) view.prUrl = job.detail.prUrl;
@@ -346,7 +349,7 @@ export function createStatusService({ store, github, agentKeys, readLog, request
           return;
         }
         const waiting = job.native && !job.microvmId;
-        const [read, paused] = waiting ? await Promise.all([workerOf(job.native!.workerId), workflowIsPaused(store, job)]) : [null, false];
+        const [read, paused] = waiting ? await Promise.all([workerOf(job.native!.workerId), workflowIsPaused(store, job).catch(() => undefined)]) : [null, false];
         const wait = jobWait(job, read, paused, now());
         if (wait) out.set(job.jobId, { queuedSeconds: wait.waitedSeconds, wait });
       } catch (err) {

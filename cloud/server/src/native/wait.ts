@@ -20,7 +20,7 @@ export type JobWaitReason =
   | 'workflow_paused'
   /** It has its machine; the runner has not reported in yet. */
   | 'starting'
-  /** The worker could not be read just now. */
+  /** The worker, or whether the workflow is paused, could not be read just now. */
   | 'unknown';
 
 export interface JobWait {
@@ -47,8 +47,8 @@ export type WorkerReader = Pick<NativeStore, 'get' | 'queued'>;
 
 const STALE_MS = 60_000;
 
-/** Undefined once the job has started or finished. */
-export function jobWait(job: Job, read: WorkerRead, paused: boolean, now: number): JobWait | undefined {
+/** Undefined once the job has started or finished. `paused` undefined: it could not be read. */
+export function jobWait(job: Job, read: WorkerRead, paused: boolean | undefined, now: number): JobWait | undefined {
   if (job.status === 'finished' || job.startedAt !== undefined) return undefined;
   const base = { waitedSeconds: Math.max(0, Math.round((now - Date.parse(job.createdAt)) / 1000)), deadlineAt: new Date(job.expiresAt).toISOString() };
   if (!job.native || job.microvmId) return { reason: 'starting', message: 'Its machine is assigned; the runner has not reported in yet.', ...base };
@@ -66,5 +66,7 @@ export function jobWait(job: Job, read: WorkerRead, paused: boolean, now: number
   if (activeJobId) {
     return { reason: 'worker_busy', message: `The installation's subscription worker runs one job at a time and is on ${activeJobId}.`, ...place, activeJobId };
   }
+  // What is true of the worker above holds, paused or not; that the job is next does not.
+  if (paused === undefined) return { reason: 'unknown', message: 'The subscription worker is free, but whether the workflow is paused could not be read just now.', ...place };
   return { reason: 'worker_next_poll', message: 'The subscription worker is free and takes a queued job at its next poll.', ...place };
 }

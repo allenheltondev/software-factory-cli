@@ -333,6 +333,8 @@ function JobSummary({ job, installationId, api, onViewLogs, onRefresh }: { job: 
   const running = job.result === 'running';
   // Launched, with no agent at work yet: the time so far is a wait, not a run.
   const waiting = running && !!job.wait;
+  // Finished, with neither a start nor a run on record: it ended while it waited.
+  const neverStarted = job.status === 'finished' && !!job.finishedAt && !job.startedAt && job.durationSeconds === undefined;
   const elapsed = useElapsed(running && !waiting ? (job.startedAt ?? job.createdAt) : job.createdAt, running);
   const loop = job.detail?.loop;
   const t = job.telemetry;
@@ -363,8 +365,8 @@ function JobSummary({ job, installationId, api, onViewLogs, onRefresh }: { job: 
       <div className="mt-3 flex justify-end"><JobActions job={job} installationId={installationId} api={api} onRefresh={onRefresh} /></div>
 
       <dl className="mt-5 grid grid-cols-[repeat(auto-fit,minmax(7.5rem,1fr))] gap-3" data-testid="job-facts">
-        <Metric label={waiting ? 'Waiting (live)' : running ? 'Elapsed (live)' : 'Duration'}>{job.result === 'queued' ? 'Not started' : running ? `${waiting ? 'Waiting…' : 'Running…'} ${elapsed !== null ? clock(elapsed * 1000) : ''}`.trim() : formatDuration(job.durationSeconds)}</Metric>
-        <Metric label={job.status === 'queued' || (job.queue && job.result !== 'running' && job.queue.state !== 'admitted') ? 'Queued' : waiting ? 'Launched' : 'Started'}>
+        <Metric label={waiting ? 'Waiting (live)' : running ? 'Elapsed (live)' : 'Duration'}>{job.result === 'queued' ? 'Not started' : running ? `${waiting ? 'Waiting…' : 'Running…'} ${elapsed !== null ? clock(elapsed * 1000) : ''}`.trim() : neverStarted ? `Never started${job.queuedSeconds !== undefined ? ` (waited ${formatDuration(job.queuedSeconds)})` : ''}` : formatDuration(job.durationSeconds)}</Metric>
+        <Metric label={job.status === 'queued' || (job.queue && job.result !== 'running' && job.queue.state !== 'admitted') ? 'Queued' : waiting || neverStarted ? 'Launched' : 'Started'}>
           <span title={exact(job.startedAt ?? job.createdAt)}>{relativeTime(job.startedAt ?? job.createdAt)}</span>
         </Metric>
         <Metric label="Configuration">

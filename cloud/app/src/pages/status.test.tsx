@@ -417,6 +417,14 @@ describe('JobPage (#71)', () => {
     expect(screen.getByTestId('job-facts')).not.toHaveTextContent('Running…');
   });
 
+  it('never says a job that expired in the worker queue started', async () => {
+    showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ outcome: 'launch_failed', result: 'not_run', logs: [], detail: undefined, finishedAt: NOW, startedAt: undefined, durationSeconds: undefined, queuedSeconds: 10800 }), deliveries: [] }) }));
+    const facts = await screen.findByTestId('job-facts');
+    expect(facts).toHaveTextContent(/Never started \(waited 3 h/);
+    expect(facts).toHaveTextContent('Launched');
+    expect(facts).not.toHaveTextContent(/Started(?! \()/);
+  });
+
   it('shows why a step did not succeed', async () => {
     showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ logs: [], detail: { steps: [{ kind: 'review', agent: 'codex', outcome: 'failed', error: 'codex turn failed: Quota exceeded' }] } }), deliveries: [] }) }));
     expect(await screen.findByTestId('step-0-error')).toHaveTextContent('codex turn failed: Quota exceeded');

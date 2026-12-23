@@ -156,7 +156,7 @@ runs one job at a time.
 | Field | |
 |---|---|
 | `launchedAt`, `startedAt` | When it was launched, and when its runner started. No `startedAt`: no agent has run. |
-| `queuedSeconds`, `durationSeconds` | The time between the two (so far, while it waits), and the run alone. Compare runs by `durationSeconds`. |
+| `queuedSeconds`, `durationSeconds` | The time between the two (so far, while it waits; up to its end, for a job that never started), and the run alone. Compare runs by `durationSeconds`. |
 | `wait` | Only while it has not started: `reason` (`worker_busy`, `worker_next_poll`, `worker_offline`, `login_required`, `workflow_paused`, `starting`, `unknown`), `message`, `position` of `queued`, `activeJobId` and `deadlineAt`. |
 
 `position` is the order the worker looks at its queue, which is by job id and not by arrival, so it
@@ -170,7 +170,9 @@ queues a job.
 
 A step of `detail.steps` that did not succeed has its `error`: one redacted line of what the agent's
 CLI or the worker said. `get_readiness` has a failing `review-runs` check when a reviewer's latest
-three or more reviews all failed.
+three or more reviews to finish all failed, in the workflow's own jobs under the active
+configuration. The same in team runs or under an earlier configuration is `review-runs-other`, which
+never changes the repository's status.
 
 ## Changing the configuration
 

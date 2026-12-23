@@ -90,6 +90,25 @@ describe('launched jobs that have not started', () => {
     expect((await view(WAITING)).wait).toMatchObject({ reason: 'workflow_paused' });
   });
 
+  it('keeps a job that has not started waiting when its pause cannot be read', async () => {
+    for (const [w, reason] of [[worker(), 'unknown'], [worker({ active: { jobId: RUNNING, until: NOW + 60_000 } }), 'worker_busy']] as const) {
+      const { store, view } = await setup(w);
+      await store.putJob(job(WAITING));
+      store.getWorkflowPause = async () => { throw new Error('throttled'); };
+      expect(await view(WAITING)).toMatchObject({ queuedSeconds: 7200, wait: { reason, position: 1 } });
+    }
+  });
+
+  it('counts all the time of a job that expired without starting as its wait', async () => {
+    const { store, view } = await setup(worker());
+    await store.putJob(job(WAITING));
+    await store.finishJob(WAITING, 'launch_failed', { at: NOW + HOUR });
+    const done = await view(WAITING);
+    expect(done).toMatchObject({ status: 'finished', queuedSeconds: 3 * 3600 });
+    expect(done.startedAt).toBeUndefined();
+    expect(done.durationSeconds).toBeUndefined();
+  });
+
   it('keeps the start on a finished job, so its wait stays apart from its run', async () => {
     const { store, view } = await setup(worker());
     await store.putJob(job(WAITING));
