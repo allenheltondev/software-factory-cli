@@ -729,13 +729,13 @@ describe('the job broker', () => {
       expect((await store.getUsage(55, '2026-11-20', month())).microvmSecondsThisMonth).toBe(3600);
       // The slot is held for the job's lifetime: another job of the tenant cannot have it.
       const other = { installationId: 55, jobId: 'job_other001', holdUntil: Date.now() + 60_000, day: '2026-11-20', month: month(), quotas: QUOTAS };
-      expect(await store.reserveJob(other)).toEqual({ ok: false, limit: 'concurrent_jobs' });
+      expect(await store.reserveJob(other)).toMatchObject({ ok: false, limit: 'concurrent_jobs' });
 
       // Finishing records the outcome only: the microVM may still be running.
       clock += 600_000;
       await handle({ action: 'finish', jobId: job.jobId, token, outcome: 'succeeded' });
       expect((await store.getUsage(55, '2026-11-20', month())).microvmSecondsThisMonth).toBe(3600);
-      expect(await store.reserveJob(other)).toEqual({ ok: false, limit: 'concurrent_jobs' });
+      expect(await store.reserveJob(other)).toMatchObject({ ok: false, limit: 'concurrent_jobs' });
 
       // TERMINATING is not enough (Lambda runs the /terminate hook first), nor is a failed terminate.
       microvmState.mockResolvedValue('TERMINATING');
@@ -743,7 +743,7 @@ describe('the job broker', () => {
       expect(microvmState).toHaveBeenCalledTimes(4);
       terminateMicrovm.mockRejectedValueOnce(new Error('throttled'));
       await expect(handle({ action: 'terminate', jobId: job.jobId, token })).rejects.toThrow('throttled');
-      expect(await store.reserveJob(other)).toEqual({ ok: false, limit: 'concurrent_jobs' });
+      expect(await store.reserveJob(other)).toMatchObject({ ok: false, limit: 'concurrent_jobs' });
       expect((await store.getUsage(55, '2026-11-20', month())).microvmSecondsThisMonth).toBe(3600);
 
       // Reconciliation, later: TERMINATED releases it once, and refunds what it did not use.
@@ -821,10 +821,10 @@ describe('the job broker', () => {
       // Its microVM is asked to stop, and keeps its slot until Lambda shows it terminated.
       expect(terminateMicrovm).toHaveBeenCalledWith('mvm-0001');
       const next = { installationId: 55, jobId: 'job_next0002', holdUntil: Date.now() + 60_000, day: '2026-11-20', month: month(), quotas: QUOTAS };
-      expect(await store.reserveJob(next)).toEqual({ ok: false, limit: 'concurrent_jobs' });
+      expect(await store.reserveJob(next)).toMatchObject({ ok: false, limit: 'concurrent_jobs' });
       const reconcile = createReconciler({ store, microvmState, now: () => clock, log: () => {} });
       await reconcile();
-      expect(await store.reserveJob(next)).toEqual({ ok: false, limit: 'concurrent_jobs' });
+      expect(await store.reserveJob(next)).toMatchObject({ ok: false, limit: 'concurrent_jobs' });
       microvmState.mockResolvedValue('TERMINATED');
       await reconcile();
       expect(await store.reserveJob(next)).toMatchObject({ ok: true });

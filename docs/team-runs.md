@@ -141,6 +141,30 @@ Nothing is kept waiting for it: send the request again.
 Team runs share the installation's concurrency with its other jobs: its quota, `maxConcurrent` and
 each agent's own ([Concurrency](../cloud/README.md#concurrency)), across all pools. A team over one
 is `throttled`, with `reason` `concurrent_jobs`, `platform_concurrency` or `agent_concurrency`.
+For `concurrent_jobs` and `agent_concurrency` the entry also has a `message` and `capacity`, which say
+what was running and what was full when it was refused:
+
+```json
+{ "team": "arm-mistral", "status": 429, "disposition": "throttled", "reason": "agent_concurrency",
+  "message": "this team's reviewer runs on the Claude subscription, whose one worker runs one job at a time (1 of 1 running); ...",
+  "capacity": { "running": 1, "max": 9, "saturated": [
+    { "kind": "subscription", "name": "managed-55", "neededBy": "reviewer", "running": 1, "max": 1, "jobIds": ["job_..."] } ] } }
+```
+
+- `running` and `max` are the installation's: its slots held, and the lower of its quota and `maxConcurrent`.
+- `saturated` has every limit that was full: an `agent` at its own `maxConcurrent`, or the
+  `subscription`'s worker. It is empty for `concurrent_jobs`, where the installation itself is full.
+- `neededBy` is `team`, or `reviewer` when only the workflow's reviewer needs it.
+- `jobIds` are the jobs holding it, any of the installation's, not only team runs'.
+
+**A Claude reviewer on the subscription makes a whole benchmark run one job at a time.** A job holds
+the worker if its team or its reviewer needs Claude, so with `maxConcurrent` set and no
+`ANTHROPIC_API_KEY`, one running cell refuses every other, Mistral's and Kiro's too, with
+`agent_concurrency`, whatever the limits say. To run cells side by side, set `ANTHROPIC_API_KEY`, or
+have the workflow reviewed by an agent that does not use the subscription: then only the Claude teams
+take turns. An agent's `maxConcurrent` counts the jobs it reviews too, so a limit on the reviewer is a
+limit on the whole run.
+
 **It is not queued**: nothing is kept, and it starts only when it is sent again. A harness with more
 jobs than slots keeps sending the requests that still have a throttled team until none has.
 `jobs_per_day` and `microvm_minutes` are throttled the same way, but free up only with the day or

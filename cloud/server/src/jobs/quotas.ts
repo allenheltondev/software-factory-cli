@@ -1,4 +1,4 @@
-import type { DispatchRules, Job, QuotaLimit, Quotas, TenantLimits } from '../store/store.js';
+import type { CapacityCount, DispatchRules, Job, QuotaLimit, Quotas, TenantLimits } from '../store/store.js';
 import { QUEUE_MAX_PER_TENANT } from './queue.js';
 
 /**
@@ -88,6 +88,7 @@ export function launchQuotas(defaults: Quotas, limits: TenantLimits | undefined,
 }
 
 const AGENT_LIMIT = 'agent:';
+const WORKER_LIMIT = 'worker:';
 
 /** The named limits (Store.reserveJob) of the agents a job can run that have one of their own. */
 export function agentLimits(concurrency: DispatchRules['concurrency'], agents: readonly string[]): Record<string, number> {
@@ -113,7 +114,7 @@ export function pullRequestAgents(rules: DispatchRules | undefined, repository: 
  * quota admits is assigned to the worker, as before.
  */
 export function workerLimit(concurrency: DispatchRules['concurrency'], workerId: string | undefined): Record<string, number> {
-  return concurrency?.jobs !== undefined && workerId !== undefined ? { [`worker:${workerId}`]: 1 } : {};
+  return concurrency?.jobs !== undefined && workerId !== undefined ? { [`${WORKER_LIMIT}${workerId}`]: 1 } : {};
 }
 
 /**
@@ -121,8 +122,55 @@ export function workerLimit(concurrency: DispatchRules['concurrency'], workerId:
  * and the configuration active now. Only a hint: the launch works them out again.
  */
 export function limitsOfHolds(concurrency: DispatchRules['concurrency'], holds: readonly string[]): Record<string, number> {
-  const worker = holds.find((h) => h.startsWith('worker:'));
-  return { ...agentLimits(concurrency, holds.filter((h) => h.startsWith(AGENT_LIMIT)).map((h) => h.slice(AGENT_LIMIT.length))), ...workerLimit(concurrency, worker?.slice('worker:'.length)) };
+  const worker = holds.find((h) => h.startsWith(WORKER_LIMIT));
+  return { ...agentLimits(concurrency, holds.filter((h) => h.startsWith(AGENT_LIMIT)).map((h) => h.slice(AGENT_LIMIT.length))), ...workerLimit(concurrency, worker?.slice(WORKER_LIMIT.length)) };
+}
+
+/** One full limit of a team run's refusal, as its caller is told it (docs/team-runs.md). */
+export interface SaturatedLimit {
+  /** `agent`: that agent's own maxConcurrent. `subscription`: the one worker a subscription's jobs share. */
+  kind: 'agent' | 'subscription';
+  /** The agent, or the subscription's worker. */
+  name: string;
+  /** Who in the refused job needs it: the team that writes the code, or only the workflow's reviewer. */
+  neededBy: 'team' | 'reviewer';
+  running: number;
+  max: number;
+  /** The jobs holding it. */
+  jobIds: string[];
+}
+
+/** Why the installation's own concurrency refused a team run's job: what runs, and which limits are full. */
+export interface CapacityRefusal {
+  running: number;
+  max: number;
+  saturated: SaturatedLimit[];
+}
+
+/** A refusal's count in the caller's terms. `neededBy` says who needs an agent (its name) or the subscription (undefined). */
+export function capacityRefusal(count: CapacityCount, neededBy: (agent: string | undefined) => 'team' | 'reviewer'): CapacityRefusal {
+  return {
+    running: count.running,
+    max: count.max,
+    saturated: count.full.map(({ name, running, max, jobIds }) => {
+      const worker = name.startsWith(WORKER_LIMIT);
+      const own = name.slice((worker ? WORKER_LIMIT : AGENT_LIMIT).length);
+      return { kind: worker ? 'subscription' as const : 'agent' as const, name: own, neededBy: neededBy(worker ? undefined : own), running, max, jobIds };
+    }),
+  };
+}
+
+/** The same in words. `subscription`: whose the worker is, and the key that would run its jobs without it. */
+export function capacityMessage(refusal: CapacityRefusal, subscription: { name: string; apiKey: string }): string {
+  const total = `${refusal.running} of ${refusal.max} concurrent jobs are running`;
+  if (refusal.saturated.length === 0) return `${total} for this installation: send the request again once one finishes`;
+  const full = refusal.saturated.map((l) => {
+    const who = l.neededBy === 'reviewer' ? "this team's reviewer" : 'this team';
+    return l.kind === 'agent'
+      ? `agent ${l.name}, which ${who} runs, is at its limit (${l.running} of ${l.max} running)`
+      : `${who} runs on the ${subscription.name} subscription, whose one worker runs one job at a time (${l.running} of ${l.max} running); jobs that need ${subscription.name} run side by side only on an API key (${subscription.apiKey})`;
+  });
+  return `${full.join('; ')}. ${total} for this installation. Send the request again once one of the jobs named finishes`;
 }
 
 /** Checks an admin's overrides: whole numbers from 1 to the ceiling. Returns the problems. */

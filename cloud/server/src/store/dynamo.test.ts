@@ -322,7 +322,7 @@ describe('dynamo store: named limits within the slots', () => {
     ]);
     expect(granted(rs.slice(0, 6))).toBe(3);
     expect(granted(rs.slice(6))).toBe(4);
-    expect(rs.slice(0, 6).filter((r) => !r.ok)).toEqual(Array(3).fill({ ok: false, limit: 'agent_concurrency' }));
+    expect(rs.slice(0, 6).filter((r) => !r.ok)).toEqual(Array(3).fill(expect.objectContaining({ ok: false, limit: 'agent_concurrency' })));
     expect(await store.heldLimits(55)).toEqual({ 'agent:a': 3, 'agent:b': 4 });
   });
 
@@ -330,7 +330,7 @@ describe('dynamo store: named limits within the slots', () => {
     const { reserve } = setup();
     const rs = await Promise.all(Array.from({ length: 14 }, (_, i) => reserve(`job_${i}`)));
     expect(granted(rs)).toBe(9);
-    expect(rs.filter((r) => !r.ok)).toEqual(Array(5).fill({ ok: false, limit: 'concurrent_jobs' }));
+    expect(rs.filter((r) => !r.ok)).toEqual(Array(5).fill({ ok: false, limit: 'concurrent_jobs', capacity: { running: 9, max: 9, full: [] } }));
   });
 
   it('writes no guard and no names for a job without limits', async () => {
@@ -344,7 +344,7 @@ describe('dynamo store: named limits within the slots', () => {
     const { table, reserve } = setup();
     for (let i = 0; i < 4; i++) await reserve(`job_${i}`);
     table.items.delete('TENANT#55|SLOT#0000');
-    expect(await reserve('job_next', undefined, { ...quotas, concurrentJobs: 3 })).toEqual({ ok: false, limit: 'concurrent_jobs' });
+    expect(await reserve('job_next', undefined, { ...quotas, concurrentJobs: 3 })).toEqual({ ok: false, limit: 'concurrent_jobs', capacity: { running: 3, max: 3, full: [] } });
   });
 
   it('keeps the names while the slot is held again, and frees them with it', async () => {
@@ -358,7 +358,8 @@ describe('dynamo store: named limits within the slots', () => {
     expect(kept.holds).toEqual(['agent:a']);
     expect(await store.holdSlots(kept, until + 1000)).toBe(true);
     expect(await store.heldLimits(55)).toEqual({ 'agent:a': 1 });
-    expect(await reserve('job_other', { 'agent:a': 1 })).toEqual({ ok: false, limit: 'agent_concurrency' });
+    expect(await reserve('job_other', { 'agent:a': 1 })).toEqual({ ok: false, limit: 'agent_concurrency',
+      capacity: { running: 1, max: 9, full: [{ name: 'agent:a', running: 1, max: 1, jobIds: ['job_kept'] }] } });
     await store.releaseJob(kept);
     expect(await store.heldLimits(55)).toEqual({});
     expect(await reserve('job_other', { 'agent:a': 1 })).toMatchObject({ ok: true });
@@ -1241,7 +1242,7 @@ describe('dynamo store: delivery claims and finished jobs (review fixes on #80)'
       failedThisMonth: 0,
     });
     // One at a time: a second is refused, and takes nothing.
-    expect(await reserve(55, 'job_b00000001')).toEqual({ ok: false, limit: 'concurrent_jobs' });
+    expect(await reserve(55, 'job_b00000001')).toEqual({ ok: false, limit: 'concurrent_jobs', capacity: { running: 1, max: 1, full: [] } });
     expect((await store.getUsage(55, '2026-11-20', '2026-11')).jobsToday).toBe(1);
 
     // A failed launch gives everything back, once: a repeat (a retry, a concurrent reclaim) gives nothing more.

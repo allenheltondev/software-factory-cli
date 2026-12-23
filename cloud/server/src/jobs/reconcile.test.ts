@@ -45,7 +45,7 @@ describe('quota reconciliation', () => {
     expect(after.status).toBe('launched');
     expect(after.stopRequestedAt).toBeUndefined();
     expect((await store.listPlatformSlots()).map((s) => s.jobId)).toEqual([job.jobId]);
-    expect((await store.reserveJob({ installationId: 55, jobId: 'job_other0001', holdUntil: Date.now() + 60_000, day: '2026-11-20', month: '2026-11', quotas: { ...QUOTAS, concurrentJobs: 1 } }))).toEqual({ ok: false, limit: 'concurrent_jobs' });
+    expect((await store.reserveJob({ installationId: 55, jobId: 'job_other0001', holdUntil: Date.now() + 60_000, day: '2026-11-20', month: '2026-11', quotas: { ...QUOTAS, concurrentJobs: 1 } }))).toMatchObject({ ok: false, limit: 'concurrent_jobs' });
     expect((await store.getUsage(55, '2026-11-20', '2026-11')).jobsToday).toBe(1);
   });
 

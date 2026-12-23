@@ -8,13 +8,13 @@ import type { NativeMode } from '../native/store.js';
 import { randomBytes } from 'node:crypto';
 import { claudeTakes, legacyNativeTriggers, sameNativeRepository, sameNativeTrigger, nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from '../native/route.js';
 import { hashToken, jobPaths } from '../broker/broker.js';
-import { NativeEnqueueRejectedError, type Job, type OnBehalfOf, type QuotaLimit, type Quotas, type Store } from '../store/store.js';
+import { NativeEnqueueRejectedError, type CapacityCount, type Job, type OnBehalfOf, type QuotaLimit, type Quotas, type Store } from '../store/store.js';
 import { decideDispatch, decidePullRequestDispatch, PULL_REQUEST_ACTIONS, pullRequestOfPayload } from '../tenants/dispatch.js';
 import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 import type { BundleKeys } from '../tenants/key-needs.js';
 import { safeMessage } from '../tenants/redact.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
-import { agentLimits, dayOf, installationPage, launchQuotas, monthOf, pullRequestAgents, workerLimit, type ThrottleNotice } from './quotas.js';
+import { agentLimits, capacityMessage, capacityRefusal, dayOf, installationPage, launchQuotas, monthOf, pullRequestAgents, workerLimit, type CapacityRefusal, type ThrottleNotice } from './quotas.js';
 import { TEAM_RUN_LABEL, isTeamRunLabel, type TeamRunIdentity } from '../team-runs/config.js';
 
 export type { ThrottleNotice } from './quotas.js';
@@ -315,6 +315,8 @@ export interface LaunchRequest {
     agentKeys: string[];
     /** The keys among them that only its reviewer needs, never the team: a refusal says whose they are. */
     reviewerKeys?: string[];
+    /** The agents among `agents` that only its reviewer runs, for the same reason. */
+    reviewerAgents?: string[];
     /** Every agent that workflow can run, as coder or reviewer: whose concurrency limits the job counts against. */
     agents: string[] };
   installationId: number;
@@ -373,6 +375,8 @@ export interface LaunchResult {
   /** capacity_wait: the named limits the job counts against now, and the version they were read from. */
   holds?: string[];
   configVersion?: number;
+  /** A team run's job throttled by the installation's own concurrency: what was running, and which limits were full. */
+  capacity?: CapacityRefusal;
   /** A team run's job refused for a subscription sign-in: the console page where an owner reconnects it. */
   fixUrl?: string;
   /** launch_failed: the error's class. */
@@ -915,16 +919,21 @@ export function createLauncher(deps: LaunchDeps) {
     const day = dayOf(launchedAt);
     const month = monthOf(launchedAt);
     /** The over-quota comment, once a day per issue; never for queued work (its acknowledgement says why). */
-    const throttled = async (limit: QuotaLimit | 'queue_full'): Promise<LaunchResult> => {
+    const throttled = async (limit: QuotaLimit | 'queue_full', count?: CapacityCount): Promise<LaunchResult> => {
       const issue = number;
       const first = await deps.store.recordThrottle(req.installationId, month, { repositoryId: decision.repositoryId, issue, day });
-      log({ delivery: req.deliveryId, installationId: req.installationId, repository: decision.repository, issue, throttled: limit });
+      log({ delivery: req.deliveryId, installationId: req.installationId, repository: decision.repository, issue, throttled: limit, ...(count ? { capacity: count } : {}) });
       if (first && !teamRun && !req.queued && deps.notifyThrottled) {
         await deps
           .notifyThrottled({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, issue, limit, quotas, ...(decision.pullRequest !== undefined ? { pullRequest: true } : {}) })
           .catch((err: unknown) => log({ delivery: req.deliveryId, installationId: req.installationId, warning: `could not comment on the issue: ${(err as Error)?.message}` }));
       }
-      return skip('throttled', { reason: limit });
+      if (!teamRun || !count) return skip('throttled', { reason: limit });
+      // A team run is sent again by its caller, who needs to know what it waits for: a cell can be
+      // held up by its reviewer's agent, or by the subscription's worker, with the rest idle.
+      const capacity = capacityRefusal(count, (agent) =>
+        (agent === undefined ? teamRun.reviewerKeys?.includes(claudeKey) : teamRun.reviewerAgents?.includes(agent)) ? 'reviewer' : 'team');
+      return { ...skip('throttled', { reason: limit, message: capacityMessage(capacity, { name: named, apiKey: providerKeys(provider).apiKey }) }), capacity };
     };
     // A fresh delivery of eligible work (not a console retry, a sign-in resume or a team run's job,
     // which keep their own paths) waits in the admission queue rather than being refused for capacity.
@@ -986,7 +995,7 @@ export function createLauncher(deps: LaunchDeps) {
       await releaseClaims();
       // Queued work that finds capacity gone again goes back in line (jobs/queue.ts); nothing is recorded.
       if (capacity && req.queued) return { status: 200, disposition: 'capacity_wait', reason: reserved.limit, holds, configVersion };
-      return throttled(reserved.limit);
+      return throttled(reserved.limit, reserved.capacity);
     }
     const reservation = { installationId: req.installationId, jobId, tenantSlot: reserved.tenantSlot, platformSlot: reserved.platformSlot, day, month };
 

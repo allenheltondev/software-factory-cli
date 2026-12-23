@@ -153,6 +153,32 @@ export function countHolds(holds: (readonly string[] | undefined)[]): Record<str
   return out;
 }
 
+/** A named limit (reserveJob `limits`) with no room: how many jobs hold it, the most that may, and which they are. */
+export interface FullLimit {
+  name: string;
+  running: number;
+  max: number;
+  jobIds: string[];
+}
+
+/** What a tenant had running when a concurrency limit of its own refused a launch, as counted for that refusal. */
+export interface CapacityCount {
+  /** Its concurrency slots held, and the most it may hold. */
+  running: number;
+  max: number;
+  /** The named limits that were full: empty when the tenant's own slots were. */
+  full: FullLimit[];
+}
+
+/** The count behind a refusal, from the tenant's held slots: every full limit is named, not only the first. */
+export function capacityCount(max: number, limits: Record<string, number>, held: { jobId: string; holds?: readonly string[] }[]): CapacityCount {
+  const full = Object.entries(limits)
+    .map(([name, most]) => ({ name, max: most, jobIds: held.filter((s) => s.holds?.includes(name)).map((s) => s.jobId) }))
+    .filter((l) => l.jobIds.length >= l.max)
+    .map(({ name, max: most, jobIds }) => ({ name, running: jobIds.length, max: most, jobIds }));
+  return { running: held.length, max, full };
+}
+
 /** Whether one more job would pass any of these limits. */
 export const atLimit = (limits: Record<string, number>, held: Record<string, number>): boolean =>
   Object.entries(limits).some(([name, max]) => (Object.hasOwn(held, name) ? held[name]! : 0) >= max);
@@ -969,9 +995,10 @@ export interface Store {
    * Or says which quota stopped it, and takes nothing. `limits`: named limits within the tenant's
    * slots (an agent's, a subscription worker's), each the most jobs that may hold that name at
    * once; the job takes every one of them with its slot, or is refused with `agent_concurrency`.
+   * A refusal by the tenant's own concurrency carries the count it was made on (`capacity`).
    */
   reserveJob(input: { installationId: number; jobId: string; holdUntil: number; day: string; month: string; quotas: Quotas; limits?: Record<string, number> }): Promise<
-    { ok: true; tenantSlot: number; platformSlot: number } | { ok: false; limit: QuotaLimit }
+    { ok: true; tenantSlot: number; platformSlot: number } | { ok: false; limit: QuotaLimit; capacity?: CapacityCount }
   >;
   /**
    * A launch that failed after reserveJob, or one reconciliation reclaims: takes back the day's
@@ -1447,10 +1474,12 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
     },
     async reserveJob({ installationId: id, jobId, holdUntil, day, month: m, quotas, limits = {} }) {
       const now = Date.now();
-      const tenantSlot = lowestFreeSlot([...slots.entries()].filter(([key, s]) => key.startsWith(`${id}/`) && s.expiresAt >= now).map(([key]) => Number(key.slice(`${id}/`.length))), quotas.concurrentJobs) ?? undefined;
-      if (tenantSlot === undefined) return { ok: false, limit: 'concurrent_jobs' };
+      const held = [...slots.entries()].filter(([key, s]) => key.startsWith(`${id}/`) && s.expiresAt >= now);
+      const tenantSlot = lowestFreeSlot(held.map(([key]) => Number(key.slice(`${id}/`.length))), quotas.concurrentJobs) ?? undefined;
+      const capacity = () => capacityCount(quotas.concurrentJobs, limits, held.map(([, s]) => s));
+      if (tenantSlot === undefined) return { ok: false, limit: 'concurrent_jobs', capacity: { ...capacity(), full: [] } };
       const names = Object.keys(limits);
-      if (atLimit(limits, limitsHeld(id, now))) return { ok: false, limit: 'agent_concurrency' };
+      if (atLimit(limits, limitsHeld(id, now))) return { ok: false, limit: 'agent_concurrency', capacity: capacity() };
       const platformSlot = [...Array(quotas.platformConcurrentJobs).keys()].find((n) => free(`platform/${n}`, now));
       if (platformSlot === undefined) return { ok: false, limit: 'platform_concurrency' };
       const dayKey = `${id}/${day}`;

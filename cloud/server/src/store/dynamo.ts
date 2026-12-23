@@ -41,7 +41,7 @@ import type {
   Tenant,
   TenantLimits,
 } from './store.js';
-import { atLimit, CONSOLE_START_CLAIMED_MS, consoleStartKey, countHolds, finishFields, isFailure, lowestFreeSlot, NativeEnqueueRejectedError, pausedOf } from './store.js';
+import { atLimit, capacityCount, CONSOLE_START_CLAIMED_MS, consoleStartKey, countHolds, finishFields, isFailure, lowestFreeSlot, NativeEnqueueRejectedError, pausedOf } from './store.js';
 
 const DAY_SECONDS = 24 * 3600;
 /** How long a GitHub command's audit record (and its dedupe) is kept (#135). */
@@ -241,10 +241,10 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
   const slotExtra = (key: { pk: string }, holds: string[] | undefined) => (holds?.length && key.pk !== PLATFORM ? { holds } : {});
   /** Moved on by every reservation that counts against a limit, so two cannot both pass on one count. Not a slot (`SLOT#`). */
   const limitGuardKey = (id: number) => ({ pk: `TENANT#${id}`, sk: 'SLOTLIMITS' });
-  /** A partition's unexpired slots: each one's number and the limits its job counts against. Strongly consistent. */
-  async function heldSlotItems(pk: string): Promise<{ n: number; holds?: string[] }[]> {
+  /** A partition's unexpired slots: each one's number, its job and the limits that job counts against. Strongly consistent. */
+  async function heldSlotItems(pk: string): Promise<{ n: number; jobId: string; holds?: string[] }[]> {
     const now = Math.floor(Date.now() / 1000);
-    const held: { n: number; holds?: string[] }[] = [];
+    const held: { n: number; jobId: string; holds?: string[] }[] = [];
     let ExclusiveStartKey: Record<string, unknown> | undefined;
     do {
       const page = await client.send(
@@ -258,7 +258,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       );
       for (const item of page.Items ?? []) {
         const n = Number(String(item.sk).slice('SLOT#'.length));
-        if (typeof item.ttl === 'number' && item.ttl >= now && Number.isSafeInteger(n)) held.push({ n, ...(Array.isArray(item.holds) ? { holds: item.holds.map(String) } : {}) });
+        if (typeof item.ttl === 'number' && item.ttl >= now && Number.isSafeInteger(n)) held.push({ n, jobId: String(item.jobId), ...(Array.isArray(item.holds) ? { holds: item.holds.map(String) } : {}) });
       }
       ExclusiveStartKey = page.LastEvaluatedKey;
     } while (ExclusiveStartKey);
@@ -1947,8 +1947,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         const guard = names.length ? Number((await client.send(new GetCommand({ TableName: T, Key: limitGuardKey(id), ConsistentRead: true }))).Item?.version ?? 0) : 0;
         const held = await heldSlotItems(`TENANT#${id}`);
         const tenantSlot = lowestFreeSlot(held.map((s) => s.n), quotas.concurrentJobs);
-        if (tenantSlot === null) return { ok: false, limit: 'concurrent_jobs' };
-        if (atLimit(limits, countHolds(held.map((s) => s.holds)))) return { ok: false, limit: 'agent_concurrency' };
+        if (tenantSlot === null) return { ok: false, limit: 'concurrent_jobs', capacity: capacityCount(quotas.concurrentJobs, {}, held) };
+        if (atLimit(limits, countHolds(held.map((s) => s.holds)))) return { ok: false, limit: 'agent_concurrency', capacity: capacityCount(quotas.concurrentJobs, limits, held) };
         const platformSlot = await freePlatformSlot(quotas.platformConcurrentJobs);
         if (platformSlot === null) return { ok: false, limit: 'platform_concurrency' };
         const take = (key: { pk: string; sk: string }) => ({
