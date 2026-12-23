@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { classifyCliFailure } from './usage-limit.js';
+import * as codex from '../../test/codex-stream.js';
+import { classifyCliFailure, lastWholeLines } from './usage-limit.js';
 
 const NOW = Date.parse('2026-11-18T10:00:00Z');
 
@@ -30,6 +31,49 @@ describe('classifyCliFailure', () => {
   it('does not treat authentication failures as quota exhaustion', () => {
     expect(classifyCliFailure('claude', 'Not logged in · Please run /login', NOW).kind).toBe('auth');
     expect(classifyCliFailure('codex', 'ERROR: 401 Unauthorized: invalid API key', NOW).kind).toBe('auth');
+  });
+
+  it('does not take what a Codex agent read, ran or wrote for the error that stopped it', () => {
+    const work = [
+      codex.threadStarted(),
+      codex.command('i1', 'cat client.ts', 'if (status === 429) throw new Error("Too Many Requests"); // rate limit, try again in 2 hours'),
+      codex.command('i2', 'gh auth status', 'You are not logged in', 1),
+      codex.agentMessage('i3', 'The client handles the rate limit; without credentials it is not logged in.'),
+    ];
+    const kind = (...end: Array<Record<string, unknown> | string>) => classifyCliFailure('codex', codex.stream(...work, ...end), NOW);
+    expect(kind(codex.errorEvent('model not supported'), codex.turnFailed('unexpected status 400: model not supported')).kind).toBe('other');
+    expect(kind(codex.turnFailed('stream disconnected before completion')).kind).toBe('other');
+    expect(kind().kind).toBe('other');
+    // Codex's own error still counts, with the wait it states and not one the agent read.
+    const limit = kind(codex.turnFailed('exceeded retry limit, last status: 429 Too Many Requests'));
+    expect(limit).toEqual({ kind: 'usage-limit', detail: 'exceeded retry limit, last status: 429 Too Many Requests' });
+    expect(kind(codex.errorEvent("You've hit your usage limit. Try again in 45 minutes."))).toMatchObject({ kind: 'usage-limit', retryAfterMs: 45 * 60_000 });
+    expect(kind(codex.turnFailed('Quota exceeded. Check your plan and billing details.')).kind).toBe('usage-limit');
+    expect(kind(codex.turnFailed('401 Unauthorized: invalid API key')).kind).toBe('auth');
+    // On stderr, after the events.
+    expect(kind("ERROR: You've hit your usage limit.").kind).toBe('usage-limit');
+  });
+
+  it("does not take a Claude agent's work for the error that stopped it", () => {
+    const said = JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Handled the rate limit.' }] } });
+    const result = (o: object) => `${said}\n${JSON.stringify({ type: 'result', ...o })}`;
+    expect(classifyCliFailure('claude', result({ subtype: 'error_max_turns' }), NOW).kind).toBe('other');
+    expect(classifyCliFailure('claude', result({ subtype: 'success', is_error: false, result: 'Added a usage limit.' }), NOW).kind).toBe('other');
+    expect(classifyCliFailure('claude', result({ subtype: 'success', is_error: true, result: '5-hour limit reached' }), NOW).kind).toBe('usage-limit');
+    expect(classifyCliFailure('claude', result({ subtype: 'error_during_execution', errors: ['429 Too Many Requests'] }), NOW).kind).toBe('usage-limit');
+  });
+
+  it('ignores an event cut short at either end of the output', () => {
+    const event = JSON.stringify(codex.agentMessage('i1', 'mentions a rate limit here'));
+    expect(classifyCliFailure('codex', event.slice(0, -3), NOW).kind).toBe('other');
+    const output = `${event}\nplain`;
+    expect(lastWholeLines(output, output.length - 5)).toBe('plain');
+    expect(lastWholeLines(output, 5)).toBe('plain');
+    expect(lastWholeLines(output, output.length)).toBe(output);
+  });
+
+  it('still reads an error body that is not an event', () => {
+    expect(classifyCliFailure('codex', '{"error":{"message":"Rate limit reached. Try again in 20 minutes"}}', NOW)).toMatchObject({ kind: 'usage-limit', retryAfterMs: 20 * 60_000 });
   });
 
   it('leaves generic failures alone', () => {

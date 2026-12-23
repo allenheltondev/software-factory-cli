@@ -22,6 +22,7 @@ import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_proces
 import { closeSync, openSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { consumeVibeUsage, VIBE_EXPORT_PREFIX } from '../agents/vibe-usage.js';
+import { lastWholeLines } from '../capacity/usage-limit.js';
 import { dirname, join, resolve } from 'node:path';
 import {
   getAdapter,
@@ -1341,7 +1342,7 @@ export class LiveExecutor implements Executor {
       outcome,
       ...(error ? { error } : {}),
       summary,
-      ...(cliFailureOutput && outcome === 'failed' ? { cliOutput: cliFailureOutput.slice(-RAW_OUTPUT_BYTES) } : {}),
+      ...(cliFailureOutput && outcome === 'failed' ? { cliOutput: lastWholeLines(cliFailureOutput, RAW_OUTPUT_BYTES) } : {}),
       ...(escalationRequest ? { escalationRequest } : {}),
       ...(dependency && outcome === 'succeeded' ? { dependency } : {}),
     };

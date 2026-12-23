@@ -95,23 +95,41 @@ function retryAfter(line: string, nowMs: number): number | undefined {
 
 const clean = (s: string) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
 
-/** Lines worth testing: plain lines, and the text fields of JSON error lines (Claude/Codex `--json`). */
+/**
+ * What a transcript event (Codex `--json`, Claude `stream-json`) says went wrong with the run itself:
+ * Codex's `error` and `turn.failed`, Claude's `result` when it reports an error. Every other event is
+ * the agent's work (files it read, command output, what it wrote), which can mention any error.
+ */
+function eventErrors(o: Record<string, unknown>): unknown[] {
+  if (o.type === 'error' || o.type === 'turn.failed') return [o.message, o.error, (o.error as { message?: unknown } | null | undefined)?.message];
+  if (o.type !== 'result') return [];
+  const errors = Array.isArray(o.errors) ? (o.errors as unknown[]) : [];
+  return o.is_error ? [o.result, o.error, ...errors] : errors;
+}
+
+/** Lines worth testing: plain lines, and what JSON lines report as an error (never the agent's own work). */
 function candidateLines(output: string): string[] {
   const out: string[] = [];
+  const add = (values: unknown[]) => {
+    for (const v of values) if (typeof v === 'string' && v.trim()) out.push(clean(v));
+  };
   for (const raw of output.split('\n')) {
     const line = clean(raw);
     if (!line) continue;
-    out.push(line);
-    if (line.startsWith('{')) {
-      try {
-        const o = JSON.parse(line) as Record<string, unknown>;
-        for (const v of [o.result, o.message, o.error, (o.error as Record<string, unknown> | undefined)?.message, o.detail]) {
-          if (typeof v === 'string' && v.trim()) out.push(clean(v));
-        }
-      } catch {
-        /* not JSON; the plain line stands */
-      }
+    if (!line.startsWith('{')) {
+      out.push(line);
+      continue;
     }
+    let o: Record<string, unknown>;
+    try {
+      o = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      // An event cut short is still not the CLI's error; anything else is a plain line.
+      if (!/^\{\s*"type"\s*:/.test(line)) out.push(line);
+      continue;
+    }
+    if (typeof o.type === 'string') add(eventErrors(o));
+    else add([line, o.result, o.message, o.error, (o.error as Record<string, unknown> | null | undefined)?.message, o.detail]);
   }
   return out;
 }
@@ -139,4 +157,11 @@ export function classifyCliFailure(adapter: string, output: string, nowMs: numbe
     }
   }
   return { kind: 'other', detail: '' };
+}
+
+/** The end of `output`, at most `max` characters, without a line cut at its start (half an event would read as plain text). */
+export function lastWholeLines(output: string, max: number): string {
+  if (output.length <= max) return output;
+  const end = output.slice(-max);
+  return output[output.length - max - 1] === '\n' ? end : end.slice(end.indexOf('\n') + 1);
 }
