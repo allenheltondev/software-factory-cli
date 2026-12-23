@@ -147,10 +147,12 @@ what was running and what was full when it was refused:
 ```json
 { "team": "arm-mistral", "status": 429, "disposition": "throttled", "reason": "agent_concurrency",
   "message": "this team's reviewer runs on the Claude subscription, whose one worker runs one job at a time (1 of 1 running); ...",
-  "capacity": { "running": 1, "max": 9, "saturated": [
+  "capacity": { "configVersion": 23, "running": 1, "max": 9, "saturated": [
     { "kind": "subscription", "name": "managed-55", "neededBy": "reviewer", "running": 1, "max": 1, "jobIds": ["job_..."] } ] } }
 ```
 
+- `configVersion` is the version the run is on: the one its first request pinned, which a run refused
+  before a publish keeps. Its teams and reviewer are that version's, so a new reviewer needs a new run key.
 - `running` and `max` are the installation's: its slots held, and the lower of its quota and `maxConcurrent`.
 - `saturated` has every limit that was full: an `agent` at its own `maxConcurrent`, or the
   `subscription`'s worker. It is empty for `concurrent_jobs`, where the installation itself is full.

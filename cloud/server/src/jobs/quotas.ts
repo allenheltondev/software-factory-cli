@@ -142,14 +142,17 @@ export interface SaturatedLimit {
 
 /** Why the installation's own concurrency refused a team run's job: what runs, and which limits are full. */
 export interface CapacityRefusal {
+  /** The version the job would run on, and so whose reviewer it has: its run's pinned one, not always the active one. */
+  configVersion: number;
   running: number;
   max: number;
   saturated: SaturatedLimit[];
 }
 
 /** A refusal's count in the caller's terms. `neededBy` says who needs an agent (its name) or the subscription (undefined). */
-export function capacityRefusal(count: CapacityCount, neededBy: (agent: string | undefined) => 'team' | 'reviewer'): CapacityRefusal {
+export function capacityRefusal(count: CapacityCount, configVersion: number, neededBy: (agent: string | undefined) => 'team' | 'reviewer'): CapacityRefusal {
   return {
+    configVersion,
     running: count.running,
     max: count.max,
     saturated: count.full.map(({ name, running, max, jobIds }) => {
@@ -170,7 +173,7 @@ export function capacityMessage(refusal: CapacityRefusal, subscription: { name: 
       ? `agent ${l.name}, which ${who} runs, is at its limit (${l.running} of ${l.max} running)`
       : `${who} runs on the ${subscription.name} subscription, whose one worker runs one job at a time (${l.running} of ${l.max} running); jobs that need ${subscription.name} run side by side only on an API key (${subscription.apiKey})`;
   });
-  return `${full.join('; ')}. ${total} for this installation. Send the request again once one of the jobs named finishes`;
+  return `${full.join('; ')}. This run is on config version ${refusal.configVersion}. ${total} for this installation. Send the request again once one of the jobs named finishes`;
 }
 
 /** Checks an admin's overrides: whole numbers from 1 to the ceiling. Returns the problems. */

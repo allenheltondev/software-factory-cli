@@ -922,7 +922,7 @@ export function createLauncher(deps: LaunchDeps) {
     const throttled = async (limit: QuotaLimit | 'queue_full', count?: CapacityCount): Promise<LaunchResult> => {
       const issue = number;
       const first = await deps.store.recordThrottle(req.installationId, month, { repositoryId: decision.repositoryId, issue, day });
-      log({ delivery: req.deliveryId, installationId: req.installationId, repository: decision.repository, issue, throttled: limit, ...(count ? { capacity: count } : {}) });
+      log({ delivery: req.deliveryId, installationId: req.installationId, repository: decision.repository, issue, throttled: limit, ...(count ? { capacity: count, configVersion } : {}) });
       if (first && !teamRun && !req.queued && deps.notifyThrottled) {
         await deps
           .notifyThrottled({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, issue, limit, quotas, ...(decision.pullRequest !== undefined ? { pullRequest: true } : {}) })
@@ -931,7 +931,7 @@ export function createLauncher(deps: LaunchDeps) {
       if (!teamRun || !count) return skip('throttled', { reason: limit });
       // A team run is sent again by its caller, who needs to know what it waits for: a cell can be
       // held up by its reviewer's agent, or by the subscription's worker, with the rest idle.
-      const capacity = capacityRefusal(count, (agent) =>
+      const capacity = capacityRefusal(count, configVersion, (agent) =>
         (agent === undefined ? teamRun.reviewerKeys?.includes(claudeKey) : teamRun.reviewerAgents?.includes(agent)) ? 'reviewer' : 'team');
       return { ...skip('throttled', { reason: limit, message: capacityMessage(capacity, { name: named, apiKey: providerKeys(provider).apiKey }) }), capacity };
     };

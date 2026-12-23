@@ -28,6 +28,7 @@ describe('a benchmark wave with one job running, under a global 9', () => {
   };
 
   /** Publishes the arms with a reviewer, and gives what one request of the harness does. */
+  const yamls = new Map<number, string>();
   const publish = async (reviewer: 'claude' | 'vibe', reviewerCap?: number) => {
     const published = {
       version: 1, dispatch: { allowedActors: ['pat'] }, maxConcurrent: 9,
@@ -41,6 +42,7 @@ describe('a benchmark wave with one job running, under a global 9', () => {
       dispatch: { ...dispatchRules(published, { keysFor: () => ['ANTHROPIC_API_KEY'] }), concurrency: { jobs: 9, agents: { ...CAPS, ...(reviewerCap ? { critic: reviewerCap } : {}) } } } });
     await store.markConfigReady(55, version as number);
     await store.activateConfig(55, version as number);
+    yamls.set(version as number, stringify(published));
     let vms = 0;
     const launch = createLauncher({
       store, resolveNative: async () => subscription, log: () => {}, retryDelayMs: 1, imageVersion: async () => '3', putEvent: async () => {},
@@ -49,7 +51,7 @@ describe('a benchmark wave with one job running, under a global 9', () => {
         logGroup: 'logs', brokerFunctionName: 'broker', maximumDurationSeconds: 10800, watchdogReserveSeconds: 600 },
       runMicrovm: async () => ({ microvmId: `mvm-${++vms}` }),
     });
-    const dispatch = createTeamRunDispatch({ installationId: 55, store, launch, readConfig: async () => stringify(published),
+    const dispatch = createTeamRunDispatch({ installationId: 55, store, launch, readConfig: async (_id, v) => yamls.get(v) ?? null,
       resolveCommit: async () => 'a'.repeat(40), commitAvailable: async () => true, issueOpenWithMarker: async () => true });
     return async (issue: number, arms: readonly string[]): Promise<TeamRunResult[]> => {
       const out = await dispatch({ repository: 'acme/web', issue, workflow: 'build', actor: 'pat', teams: arms.map(team), runKey: `bench:${issue}` });
@@ -86,8 +88,8 @@ describe('a benchmark wave with one job running, under a global 9', () => {
     const waves = [await run(2, ['kiro-ergo', 'flash-max']), await run(3, ['kiro-ergo', 'flash-max']), await run(4, ['kiro-ergo', 'flash-max']), await run(5, ['kiro-ergo', 'flash-max'])];
     expect(count(launched(waves.flat()))).toEqual({ 'arm-kiro-ergo': 3, 'arm-flash-max': 1 });
     expect(waves[1]![1]).toEqual({ team: 'arm-flash-max', status: 429, disposition: 'throttled', reason: 'agent_concurrency',
-      message: 'agent flash-max, which this team runs, is at its limit (2 of 2 running). 4 of 9 concurrent jobs are running for this installation. Send the request again once one of the jobs named finishes',
-      capacity: { running: 4, max: 9, saturated: [{ kind: 'agent', name: 'flash-max', neededBy: 'team', running: 2, max: 2, jobIds: [probe.jobId, waves[0]![1]!.jobId] }] } });
+      message: 'agent flash-max, which this team runs, is at its limit (2 of 2 running). This run is on config version 1. 4 of 9 concurrent jobs are running for this installation. Send the request again once one of the jobs named finishes',
+      capacity: { configVersion: 1, running: 4, max: 9, saturated: [{ kind: 'agent', name: 'flash-max', neededBy: 'team', running: 2, max: 2, jobIds: [probe.jobId, waves[0]![1]!.jobId] }] } });
     expect(waves[3]![0]!.capacity).toMatchObject({ running: 5, max: 9, saturated: [{ name: 'kiro-ergo', running: 3, max: 3 }] });
   });
 
@@ -100,9 +102,9 @@ describe('a benchmark wave with one job running, under a global 9', () => {
     expect(launched(wave)).toEqual([]);
     const worker = { kind: 'subscription', name: 'managed-55', running: 1, max: 1, jobIds: [probe.jobId] };
     expect(wave.map((r) => [r.reason, r.capacity])).toEqual(ARMS.map((arm) => ['agent_concurrency',
-      { running: 1, max: 9, saturated: [{ ...worker, neededBy: ADAPTERS[arm] === 'claude' ? 'team' : 'reviewer' }] }]));
+      { configVersion: 1, running: 1, max: 9, saturated: [{ ...worker, neededBy: ADAPTERS[arm] === 'claude' ? 'team' : 'reviewer' }] }]));
     expect(wave.at(-1)!.message).toBe("this team's reviewer runs on the Claude subscription, whose one worker runs one job at a time (1 of 1 running); " +
-      'jobs that need Claude run side by side only on an API key (ANTHROPIC_API_KEY). 1 of 9 concurrent jobs are running for this installation. Send the request again once one of the jobs named finishes');
+      'jobs that need Claude run side by side only on an API key (ANTHROPIC_API_KEY). This run is on config version 1. 1 of 9 concurrent jobs are running for this installation. Send the request again once one of the jobs named finishes');
   });
 
   it('holds only the Claude arms to the worker when the reviewer is not Claude', async () => {
@@ -121,6 +123,16 @@ describe('a benchmark wave with one job running, under a global 9', () => {
     await claudeKey();
     const both = await publish('claude', 1);
     expect((await both(3, ['flash-max']))[0]!.capacity!.saturated).toMatchObject([{ name: 'critic', running: 2, max: 1 }]);
+  });
+
+  // Publishing another reviewer reaches new runs only: one refused before it keeps the version its first request pinned.
+  it('still refuses a run first sent under a Claude reviewer once another is published, saying its version, and starts a new one', async () => {
+    const before = await publish('claude');
+    await before(1, ['flash-max']);
+    expect(launched(await before(2, ['kiro-ergo']))).toEqual([]);
+    const after = await publish('vibe');
+    expect((await after(2, ['kiro-ergo']))[0]).toMatchObject({ status: 429, capacity: { configVersion: 1, saturated: [{ kind: 'subscription', neededBy: 'reviewer' }] } });
+    expect(launched(await after(3, ['kiro-ergo']))).toEqual(['arm-kiro-ergo']);
   });
 
   it('frees the worker with its job: the next cell starts, and one more is refused again', async () => {
