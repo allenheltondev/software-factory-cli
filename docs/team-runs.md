@@ -141,7 +141,7 @@ subscription that cannot start answers `409 not_dispatched`, with a `message` an
 Those refusals, and a subscription job's `agent_concurrency`, also carry `subscription`: the state that
 caused them. `provider` (`claude` or `codex`), `readiness` (the session or worker state, such as
 `environment-retiring`, `auth-required` or `worker-starting`), `retirement` (why a session ended, such as
-`lifetime`), `activeJobId` (the team run job on the worker), `sessionsRemaining` (how many more sessions
+`lifetime`), `activeJobId` (the team run job that has the worker, or is about to start on it), `sessionsRemaining` (how many more sessions
 may start today) and `ownerAction`, whose move it is:
 
 | `ownerAction` | Reasons | What to do |

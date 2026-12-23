@@ -106,6 +106,9 @@ export function pullRequestAgents(rules: DispatchRules | undefined, repository: 
   return matching.length ? [...new Set(matching.flatMap((t) => t.agents ?? []))] : all;
 }
 
+/** The name a job on this subscription worker holds. */
+export const workerHold = (workerId: string) => `worker:${workerId}`;
+
 /**
  * A subscription worker runs one job at a time, and a job assigned to it but not started within
  * its maximum duration fails. So under a `maxConcurrent` the tenant set, one job at a time holds
@@ -114,7 +117,7 @@ export function pullRequestAgents(rules: DispatchRules | undefined, repository: 
  * queued: its caller sends it again, and is better told so than left with a job that waits hours.
  */
 export function workerLimit(concurrency: DispatchRules['concurrency'], workerId: string | undefined, teamRun = false): Record<string, number> {
-  return (concurrency?.jobs !== undefined || teamRun) && workerId !== undefined ? { [`worker:${workerId}`]: 1 } : {};
+  return (concurrency?.jobs !== undefined || teamRun) && workerId !== undefined ? { [workerHold(workerId)]: 1 } : {};
 }
 
 /**

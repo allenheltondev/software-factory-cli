@@ -631,6 +631,22 @@ describe('native worker Cloud dispatch', () => {
     expect(await beatFor(30 * 60_000)).toBe(false);
   });
 
+  it('finds a job that hangs after its usage-limit wait ended, however often its runner repeats the wait', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    const from = clock;
+    const report = () => call('progress', { progress: { phase: 'waiting', waitReason: 'usage_limit', idleSeconds: (clock - from) / 1000, waitSeconds: (from + 30 * 60_000 - clock) / 1000 } });
+    let canceled = false;
+    while (!canceled && clock < from + 3 * 3600_000) {
+      expect(await report()).toMatchObject({ ok: true });
+      canceled = await beatFor(60_000);
+    }
+    expect(canceled).toBe(true);
+    // 45 minutes after the wait ended, not after it began.
+    expect((clock - from) / 60_000).toBeCloseTo(75, 0);
+  });
+
   it('recovers a never-started queued job after replacement with a fresh per-job token and unchanged deadline', async () => {
     const job = await queued();
     await store.putJob({ ...job, native: { ...job.native!, generation: 'old-generation' } });

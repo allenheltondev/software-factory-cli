@@ -130,6 +130,13 @@ function budgetDay(registry: Registry, now: number, name = 'Claude') {
 }
 const key = { pk: 'CLAUDE_CAPACITY', sk: 'REGISTRY' };
 
+/** What a session that ran from `start` until now used of this UTC day, up to the time it reserved. */
+function secondsOnDay(lease: SessionLease, start: number | undefined, day: string, now: number): number {
+  if (start === undefined) return 0;
+  const end = Math.min(now, start + (lease.reservedSeconds ?? SESSION_SECONDS) * 1000);
+  return Math.max(0, Math.ceil((end - Math.max(start, Date.parse(day + 'T00:00:00Z'))) / 1000));
+}
+
 /**
  * One bounded, strongly consistent CAS registry. Capacity never expires via TTL or a guessed deadline.
  *
@@ -247,7 +254,7 @@ export function createClaudeAdmission(
       const books = ledger(registry, provider);
       const launches = today ? books.tenantLaunches[String(installationId)] ?? 0 : 0;
       const live = Object.values(registry.leases).filter((l) => mine(l) && l.installationId === installationId)
-        .reduce((sum, l) => sum + Math.min(l.reservedSeconds ?? SESSION_SECONDS, Math.max(0, Math.ceil((now - (l.launchedAt ?? now)) / 1000))), 0);
+        .reduce((sum, l) => sum + secondsOnDay(l, l.launchedAt, new Date(now).toISOString().slice(0, 10), now), 0);
       const seconds = (today ? books.tenants[String(installationId)] ?? 0 : 0) + live;
       return { launches, seconds, launchesRemaining: Math.max(0, Math.min((limits.tenantLaunchesPerDay ?? DEFAULT_ADMISSION.tenantLaunchesPerDay!) - launches,
         Math.floor((limits.tenantDailySeconds - seconds) / SESSION_SECONDS))) };
@@ -379,18 +386,7 @@ export function createClaudeAdmission(
         // Settle once, after physical termination (or sealing before any possible launch).
         // Active maximum-exposure holds are counted separately, even across UTC midnight.
         const start = lease.launchedAt ?? (lease.mayHaveLaunched ? lease.requestedAt : undefined);
-        const midnight = Date.parse(registry.day + 'T00:00:00Z');
-        const seconds =
-          start === undefined
-            ? 0
-            : Math.max(
-                0,
-                Math.ceil(
-                  (Math.min(now, start + (lease.reservedSeconds ?? SESSION_SECONDS) * 1000) -
-                    Math.max(start, midnight)) /
-                    1000,
-                ),
-              );
+        const seconds = secondsOnDay(lease, start, registry.day, now);
         // Settled to the lease's own provider: Claude's original counters, or Codex's.
         const books = ledger(registry, leaseProvider(lease));
         books.addSeconds(seconds);

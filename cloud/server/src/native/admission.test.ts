@@ -85,6 +85,19 @@ describe('platform-wide managed session admission', () => {
     expect((await admission.usageToday(1, now, { ...limits, tenantLaunchesPerDay: 1 })).launchesRemaining).toBe(0);
     expect((await admission.usageToday(1, now + 86400_000, limits)).launchesRemaining).toBe(3);
   });
+  it('counts of a live session across midnight only what it ran today, as its release will', async () => {
+    const fixture = admissionFixture();
+    const admission = createClaudeAdmission('test', fixture.db);
+    const limits = { concurrent: 3, dailySeconds: 100 * SESSION_SECONDS, tenantDailySeconds: 17 * 3600, tenantLaunchesPerDay: 12 };
+    const eleven = now + 23 * 3600_000;
+    await admission.reserve(1, 'late', eleven, limits);
+    await admission.launching('late', eleven);
+    const halfPast = eleven + 90 * 60_000;
+    expect(await admission.usageToday(1, halfPast, limits)).toEqual({ launches: 0, seconds: 1800, launchesRemaining: 2 });
+    await admission.release('late', halfPast);
+    expect(fixture.read()?.seconds).toBe(1800);
+    expect((await admission.usageToday(1, halfPast, limits)).seconds).toBe(1800);
+  });
   it('carries maximum-exposure holds across midnight and settles only the current day runtime', async () => {
     const fixture = admissionFixture();
     const admission = createClaudeAdmission('test', fixture.db);

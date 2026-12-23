@@ -1308,7 +1308,7 @@ async function runUpdraft(payload, stateDir, budgetMs, deadline, deps, { agentEn
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, options);
     const progress = deps.reportProgress
-      ? createProgressReporter({ send: deps.reportProgress, runsDir: path.join(stateDir, 'logs', 'runs'), log: deps.log, ...(deps.progressIntervalMs ? { intervalMs: deps.progressIntervalMs } : {}) })
+      ? createProgressReporter({ send: deps.reportProgress, logFile: path.join(stateDir, 'logs', 'updraft.log'), runsDir: path.join(stateDir, 'logs', 'runs'), log: deps.log, ...(deps.progressIntervalMs ? { intervalMs: deps.progressIntervalMs } : {}) })
       : undefined;
     progress?.start();
     let timedOut = false;
@@ -1360,7 +1360,6 @@ async function runUpdraft(payload, stateDir, budgetMs, deadline, deps, { agentEn
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
       stderrOut.write(chunk);
-      progress?.observe(chunk);
     });
 
     child.on('error', (error) => {

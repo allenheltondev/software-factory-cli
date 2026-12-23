@@ -14,7 +14,7 @@ import { SUPPORTED_AGENT_KEY_ENV } from '../tenants/agents.js';
 import type { BundleKeys } from '../tenants/key-needs.js';
 import { safeMessage } from '../tenants/redact.js';
 import { OFF_SWITCH, type KillSwitch } from './kill-switch.js';
-import { agentLimits, dayOf, installationPage, launchQuotas, monthOf, pullRequestAgents, workerLimit, type ThrottleNotice } from './quotas.js';
+import { agentLimits, dayOf, installationPage, launchQuotas, monthOf, pullRequestAgents, workerHold, workerLimit, type ThrottleNotice } from './quotas.js';
 import { TEAM_RUN_LABEL, isTeamRunLabel, type TeamRunIdentity } from '../team-runs/config.js';
 
 export type { ThrottleNotice } from './quotas.js';
@@ -133,8 +133,6 @@ export interface NativeLaunch {
    * `reconnect` when it cannot but a new session's would. Absent: it cannot.
    */
   teamRuns?(): Promise<'supported' | 'reconnect' | 'unsupported'>;
-  /** The job the worker is on now; undefined when it is free. */
-  activeJob?(): Promise<string | undefined>;
   /** New worker sessions (never jobs) the installation may still start this UTC day. */
   sessionsRemaining?(): Promise<number | undefined>;
   /** A managed session that is sealed (`environment-retiring`): why it was retired, as recorded. */
@@ -375,7 +373,7 @@ export interface SubscriptionState {
   retirement?: string;
   /** `wait`: nobody's, send the request again later. `sign-in`, `reconnect`: an owner's, at `fixUrl`. */
   ownerAction: 'sign-in' | 'reconnect' | 'wait';
-  /** The job the worker is on, when that is a team run's job too. */
+  /** The job that has the worker's one place, running or about to, when that is a team run's job too. */
   activeJobId?: string;
   /** With `sign-in` or `reconnect`: how many new sessions (each serves many jobs) may still start this UTC day. */
   sessionsRemaining?: number;
@@ -962,7 +960,7 @@ export function createLauncher(deps: LaunchDeps) {
     const day = dayOf(launchedAt);
     const month = monthOf(launchedAt);
     /** The over-quota comment, once a day per issue; never for queued work (its acknowledgement says why). */
-    const throttled = async (limit: QuotaLimit | 'queue_full'): Promise<LaunchResult> => {
+    const throttled = async (limit: QuotaLimit | 'queue_full', holders: Record<string, string[]> = {}): Promise<LaunchResult> => {
       const issue = number;
       const first = await deps.store.recordThrottle(req.installationId, month, { repositoryId: decision.repositoryId, issue, day });
       log({ delivery: req.deliveryId, installationId: req.installationId, repository: decision.repository, issue, throttled: limit });
@@ -971,11 +969,13 @@ export function createLauncher(deps: LaunchDeps) {
           .notifyThrottled({ installationId: req.installationId, repository: decision.repository, repositoryId: decision.repositoryId, issue, limit, quotas, ...(decision.pullRequest !== undefined ? { pullRequest: true } : {}) })
           .catch((err: unknown) => log({ delivery: req.deliveryId, installationId: req.installationId, warning: `could not comment on the issue: ${(err as Error)?.message}` }));
       }
-      // The usual refusal of a team run on a subscription: the worker is on another job.
-      const active = teamRun && native && limit === 'agent_concurrency' ? await native.activeJob?.().catch(() => undefined) : undefined;
-      if (!active) return skip('throttled', { reason: limit });
+      // The usual refusal of a team run on a subscription: its worker's one place is taken, from the
+      // moment a job is admitted, before the worker has picked it up. Not an agent's own limit.
+      const taken = teamRun && native ? holders[workerHold(native.route.workerId)] : undefined;
+      if (!taken) return skip('throttled', { reason: limit });
+      const active = taken[0];
       // A team run's caller is told of other team runs' jobs only.
-      const theirs = Boolean((await deps.store.getJob(active).catch(() => null))?.teamRun);
+      const theirs = active !== undefined && Boolean((await deps.store.getJob(active).catch(() => null))?.teamRun);
       return { ...skip('throttled', { reason: limit, message: `The ${logins.map((l) => providerKeys(l).name).join(' and ')} subscription runs one job at a time and is on ${theirs ? active : 'another job'}: send the request again once that finishes` }),
         subscription: { provider, ownerAction: 'wait', ...(theirs ? { activeJobId: active } : {}) } };
     };
@@ -1039,7 +1039,7 @@ export function createLauncher(deps: LaunchDeps) {
       await releaseClaims();
       // Queued work that finds capacity gone again goes back in line (jobs/queue.ts); nothing is recorded.
       if (capacity && req.queued) return { status: 200, disposition: 'capacity_wait', reason: reserved.limit, holds, configVersion };
-      return throttled(reserved.limit);
+      return throttled(reserved.limit, reserved.holders);
     }
     const reservation = { installationId: req.installationId, jobId, tenantSlot: reserved.tenantSlot, platformSlot: reserved.platformSlot, day, month };
 

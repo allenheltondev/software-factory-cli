@@ -322,7 +322,7 @@ describe('dynamo store: named limits within the slots', () => {
     ]);
     expect(granted(rs.slice(0, 6))).toBe(3);
     expect(granted(rs.slice(6))).toBe(4);
-    expect(rs.slice(0, 6).filter((r) => !r.ok)).toEqual(Array(3).fill({ ok: false, limit: 'agent_concurrency' }));
+    expect(rs.slice(0, 6).filter((r) => !r.ok)).toEqual(Array(3).fill({ ok: false, limit: 'agent_concurrency', holders: { 'agent:a': [expect.any(String), expect.any(String), expect.any(String)] } }));
     expect(await store.heldLimits(55)).toEqual({ 'agent:a': 3, 'agent:b': 4 });
   });
 
@@ -358,7 +358,7 @@ describe('dynamo store: named limits within the slots', () => {
     expect(kept.holds).toEqual(['agent:a']);
     expect(await store.holdSlots(kept, until + 1000)).toBe(true);
     expect(await store.heldLimits(55)).toEqual({ 'agent:a': 1 });
-    expect(await reserve('job_other', { 'agent:a': 1 })).toEqual({ ok: false, limit: 'agent_concurrency' });
+    expect(await reserve('job_other', { 'agent:a': 1, 'worker:w': 1 })).toEqual({ ok: false, limit: 'agent_concurrency', holders: { 'agent:a': ['job_kept'] } });
     await store.releaseJob(kept);
     expect(await store.heldLimits(55)).toEqual({});
     expect(await reserve('job_other', { 'agent:a': 1 })).toMatchObject({ ok: true });

@@ -26,6 +26,7 @@ export interface JobActivity {
   step?: 'implement' | 'review' | 'revision';
   agent?: string;
   waitReason?: 'usage_limit';
+  /** Kept once past: it is when the wait stopped counting as activity. */
   waitUntil?: number;
 }
 
@@ -33,6 +34,9 @@ const AGENT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 /** Longer than any job may run: a larger number is not an age. */
 const MAX_SECONDS = 24 * 3600;
 const seconds = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= MAX_SECONDS;
+
+/** Until when it waits, relative to the report: negative once that is over. */
+const offset = (v: unknown): v is number => typeof v === 'number' && seconds(Math.abs(v));
 
 /** A runner's report, kept only where it checks out: codes, an agent's name and two ages. */
 export function activityOf(raw: unknown, now: number): JobActivity | null {
@@ -48,7 +52,7 @@ export function activityOf(raw: unknown, now: number): JobActivity | null {
     ...(agent && (r.step === 'implement' || r.step === 'review' || r.step === 'revision') ? { step: r.step } : {}),
     ...(agent && typeof r.agent === 'string' && AGENT.test(r.agent) ? { agent: r.agent } : {}),
     ...(waiting && r.waitReason === 'usage_limit' ? { waitReason: r.waitReason } : {}),
-    ...(waiting && seconds(r.waitSeconds) ? { waitUntil: now + r.waitSeconds * 1000 } : {}),
+    ...(waiting && offset(r.waitSeconds) ? { waitUntil: now + r.waitSeconds * 1000 } : {}),
   };
 }
 
@@ -90,7 +94,7 @@ export function jobActivity(job: Job, now: number): JobActivityView | undefined 
   if (now - quietSince(a) >= STALL_WARN_MS) {
     return { state: 'stalled', message: `Nothing it does has shown for ${Math.round(idleSeconds / 60)} minutes.`, ...base, ...(job.native ? { stopsAt: iso(quietSince(a) + STALL_STOP_MS) } : {}) };
   }
-  if (a.phase === 'waiting') {
+  if (a.phase === 'waiting' && (a.waitUntil === undefined || a.waitUntil > now)) {
     return { state: 'waiting', message: `An agent hit a usage limit; the job waits for it to pass${a.waitUntil !== undefined ? ` until ${iso(a.waitUntil)}` : ''}.`, ...base,
       ...(a.waitReason ? { waitReason: a.waitReason } : {}), ...(a.waitUntil !== undefined ? { waitUntil: iso(a.waitUntil) } : {}) };
   }

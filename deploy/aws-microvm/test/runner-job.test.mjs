@@ -511,15 +511,18 @@ function brokerDeps(mode, overrides = {}) {
 
 describe.runIf(onLinuxLikeHost)('runJob, version 2: progress', () => {
   it('says what the job is doing while it runs, and a broker that fails to take it changes nothing', async () => {
-    const harness = brokerDeps('success');
+    const harness = brokerDeps('progress');
+    harness.deps.progressIntervalMs = 40;
     const reports = [];
     harness.deps.reportProgress = async (report) => { reports.push(report); throw new Error('broker unreachable'); };
     const result = await runJob(brokerRequest(), harness.deps);
     expect(result.outcome).toBe('succeeded');
     expect(reports[0]).toEqual({ phase: 'working', idleSeconds: expect.any(Number) });
+    // The step, from the log file the command writes under its state directory.
+    expect(reports).toContainEqual({ phase: 'agent', step: 'review', agent: 'codex', idleSeconds: expect.any(Number) });
     // It ends with the command: nothing is sent of a finished job.
     const sent = reports.length;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 150));
     expect(reports).toHaveLength(sent);
   });
 });

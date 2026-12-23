@@ -93,7 +93,7 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
   });
 
   it('says for each state of the session whose move it is, and dispatches again once it is reconnected mid-benchmark', async () => {
-    const binding = (readiness: NativeReadiness) => ({ ...subscription(readiness), retirement: async () => 'lifetime', sessionsRemaining: async () => 2, activeJob: async () => (await store.listActiveJobs()).find((j) => j.jobId === started1.jobId)?.jobId });
+    const binding = (readiness: NativeReadiness) => ({ ...subscription(readiness), retirement: async () => 'lifetime', sessionsRemaining: async () => 2 });
     const claudeCell = async (readiness: NativeReadiness, runKey: string): Promise<TeamRunResult> => { resolveNative.mockResolvedValue(binding(readiness)); return (await run('vibe', runKey))[1]!; };
     const started1: TeamRunResult = await claudeCell('ready', 'bench:1');
     expect(started1).toMatchObject({ disposition: 'launched' });
@@ -150,6 +150,9 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     // All three need the one worker, which runs one job at a time: the first has it, with no maxConcurrent set.
     expect(dispositions(runs)).toEqual(['launched', 'throttled', 'throttled']);
     expect(runs.slice(1).map((r) => r.reason)).toEqual(['agent_concurrency', 'agent_concurrency']);
+    // Said in the same batch, though no worker has picked the first one up yet.
+    expect((await store.getJob(runs[0]!.jobId!))!.microvmId).toBeUndefined();
+    for (const r of runs.slice(1)) expect(r.subscription).toEqual({ provider: 'claude', ownerAction: 'wait', activeJobId: runs[0]!.jobId });
     // The coder's own key still goes with the job; Claude's never does.
     expect((await store.getJob(runs[0]!.jobId!))!).toMatchObject({ native: { workerId: 'managed-55' }, agentKeys: ['MISTRAL_API_KEY'] });
   });
