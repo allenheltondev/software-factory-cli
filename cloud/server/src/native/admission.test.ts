@@ -63,7 +63,13 @@ describe('platform-wide managed session admission', () => {
       await admission.reserve(1, `attempt-${attempt}`, now, limits);
       await admission.release(`attempt-${attempt}`, now);
     }
+    expect(await admission.launchesToday(1, now)).toBe(4);
+    expect(await admission.launchesToday(2, now)).toBe(0);
+    expect(await admission.launchesToday(1, now + 86400000)).toBe(0);
+    // At the limit a new session is refused outright; nothing is held for later.
     await expect(admission.reserve(1, 'fifth', now, limits)).rejects.toThrow('launch limit');
+    expect(await admission.launchesToday(1, now)).toBe(4);
+    expect(await admission.list()).toHaveLength(0);
     await admission.reserve(2, 'other', now, limits);
     await expect(admission.reserve(3, 'platform-limit', now, limits)).rejects.toThrow('launch limit');
   });

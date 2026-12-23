@@ -409,6 +409,27 @@ describe('JobPage (#71)', () => {
     });
   });
 
+  it('says a launched job still waits, why and until when, never that it runs', async () => {
+    const wait = { reason: 'worker_busy', message: "The installation's subscription worker runs one job at a time and is on job_other000001.", waitedSeconds: 7200, position: 2, queued: 3, activeJobId: 'job_other000001', deadlineAt: NOW };
+    showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ status: 'launched', result: 'running', logs: [], durationSeconds: undefined, wait }), deliveries: [] }) }));
+    expect(await screen.findByTestId('job-wait')).toHaveTextContent(/one job at a time.*#2 of 3/);
+    expect(screen.getByTestId('job-facts')).toHaveTextContent('Waiting…');
+    expect(screen.getByTestId('job-facts')).not.toHaveTextContent('Running…');
+  });
+
+  it('never says a job that expired in the worker queue started', async () => {
+    showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ outcome: 'launch_failed', result: 'not_run', logs: [], detail: undefined, finishedAt: NOW, startedAt: undefined, durationSeconds: undefined, queuedSeconds: 10800 }), deliveries: [] }) }));
+    const facts = await screen.findByTestId('job-facts');
+    expect(facts).toHaveTextContent(/Never started \(waited 3 h/);
+    expect(facts).toHaveTextContent('Launched');
+    expect(facts).not.toHaveTextContent(/Started(?! \()/);
+  });
+
+  it('shows why a step did not succeed', async () => {
+    showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ logs: [], detail: { steps: [{ kind: 'review', agent: 'codex', outcome: 'failed', error: 'codex turn failed: Quota exceeded' }] } }), deliveries: [] }) }));
+    expect(await screen.findByTestId('step-0-error')).toHaveTextContent('codex turn failed: Quota exceeded');
+  });
+
   it('shows a running job without logs yet, and refuses a bad job id without asking', async () => {
     showJob(fakeApi({ job: vi.fn().mockResolvedValue({ job: job({ status: 'launched', result: 'running', logs: [], durationSeconds: undefined }), deliveries: [] }) }));
     expect(await screen.findByText('Logs appear when the job ends')).toBeInTheDocument();

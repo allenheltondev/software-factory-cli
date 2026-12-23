@@ -159,6 +159,7 @@ function toJobSummary(i: Record<string, unknown>): JobSummary {
     ...(typeof i.outcome === 'string' ? { outcome: i.outcome } : {}),
     ...(typeof i.configVersion === 'number' ? { configVersion: i.configVersion } : {}),
     ...(typeof i.deliveryId === 'string' ? { deliveryId: i.deliveryId } : {}),
+    ...(typeof i.startedAt === 'string' ? { startedAt: i.startedAt } : {}),
     ...(typeof i.finishedAt === 'string' ? { finishedAt: i.finishedAt } : {}),
     ...(typeof i.durationSeconds === 'number' ? { durationSeconds: i.durationSeconds } : {}),
     ...(typeof i.microvmId === 'string' ? { microvmId: i.microvmId } : {}),

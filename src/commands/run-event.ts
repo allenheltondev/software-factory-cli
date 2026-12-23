@@ -147,6 +147,11 @@ export interface RunEventJobSummary {
   runOutcome: string | null;
   /** The worker's own reason when the job did not succeed (or its publication failed). */
   error: string | null;
+  /**
+   * The last run's own error, when `error` says something else: a job put back to wait for a
+   * cooldown has "waiting: ..." there, and what its CLI said here.
+   */
+  runError?: string;
   branch: string | null;
   issueFingerprint?: string;
   baseSha: string | null;
@@ -445,6 +450,10 @@ function summarizeVerification(v: VerificationSummary | undefined): RunEventJobS
   return { passed: v.passed, commands: v.commands.map((c) => ({ command: c.command, status: c.status })) };
 }
 
+/** `runError` for a job that did not succeed, when its run's error is not what `error` says already. */
+const runErrorOf = (status: string, error: string | null, run: { error: string | null } | null | undefined) =>
+  status !== 'succeeded' && run?.error && run.error !== error ? { runError: run.error } : {};
+
 function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJobSummary {
   const job = getJob(db, jobId)!;
   const run = latestRunOfJob(db, jobId);
@@ -481,6 +490,7 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
           | undefined)
       : undefined;
     const failed = job.status === 'succeeded' && step?.state === 'failed';
+    const error = job.status === 'succeeded' ? (failed ? (step?.error ?? null) : null) : (job.statusReason ?? run?.error ?? null);
     return {
       jobId,
       workflowId: job.workflowId,
@@ -490,7 +500,8 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
       kind,
       routing,
       runOutcome: run?.outcome ?? null,
-      error: job.status === 'succeeded' ? (failed ? (step?.error ?? null) : null) : (job.statusReason ?? run?.error ?? null),
+      error,
+      ...runErrorOf(job.status, error, run),
       branch: run?.summary?.branch ?? null,
       baseSha: run?.summary?.baseSha ?? null,
       headSha: step?.head_sha ?? run?.summary?.headSha ?? null,
@@ -523,6 +534,7 @@ function summarizeJob(db: Db, config: UpdraftConfig, jobId: string): RunEventJob
     routing,
     runOutcome: run?.outcome ?? null,
     error,
+    ...runErrorOf(job.status, error, run),
     branch: run?.summary?.branch ?? pub?.branch ?? null,
     baseSha: run?.summary?.baseSha ?? null,
     ...(run?.summary?.issueFingerprint ? { issueFingerprint: run.summary.issueFingerprint } : {}),

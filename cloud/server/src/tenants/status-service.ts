@@ -2,11 +2,12 @@ import { JOB_PERMISSIONS } from '../broker/broker.js';
 import type { Caller } from '../caller.js';
 import { FlowError, type GitHubFlows, type TenantSummary } from '../flows/github.js';
 import type { RetryResult } from '../jobs/retry.js';
-import { resumeJobPause, resumeWorkflowPause, stopSubjects, type ResumeOutcome, type StopResult } from '../jobs/stop.js';
+import { resumeJobPause, resumeWorkflowPause, stopSubjects, workflowIsPaused, type ResumeOutcome, type StopResult } from '../jobs/stop.js';
 import { countBy, deliveryCounts, jobResult, notRetryableMessage, retryable, type JobResult } from '../jobs/status.js';
 import type { DeliveryRecord, JobSummary, Store, TelemetrySettings } from '../store/store.js';
 import { positions, queueView, type QueueCancelResult, type QueueView } from '../jobs/queue.js';
 import { isWaiting, type QueueEntry, type QueueStore } from '../jobs/queue-store.js';
+import { jobWait, type JobWait, type WorkerRead, type WorkerReader } from '../native/wait.js';
 import type { AgentKeyService, AgentKeyView } from './agent-key-service.js';
 import { AGENT_KEY_ENV, SUPPORTED_AGENT_KEY_ENV } from './agents.js';
 import { redact } from './redact.js';
@@ -57,6 +58,15 @@ export interface JobView extends Omit<JobSummary, 'status'> {
   status: JobSummary['status'] | 'queued';
   /** Its time in the admission queue, when it waited there (before it started, or instead). */
   queue?: QueueView;
+  /**
+   * When it was launched: for a subscription job, when it was queued on the worker. `startedAt` is
+   * when its runner started, `queuedSeconds` the time between (so far, while it waits), and
+   * `durationSeconds` the run alone. Absent for a job still in the admission queue.
+   */
+  launchedAt?: string;
+  queuedSeconds?: number;
+  /** Launched but not started: why (native/wait.ts). Absent once it has started. */
+  wait?: JobWait;
   /** An owner can cancel it while it waits. */
   canCancel?: boolean;
   canStop?: boolean;
@@ -170,6 +180,8 @@ export interface StatusServiceDeps {
   github: Pick<GitHubFlows, 'member' | 'installation' | 'repositories'>;
   agentKeys: Pick<AgentKeyService, 'list'>;
   readLog?: LogReader;
+  /** The subscription workers' rows and queues, read only: why a launched job has not started. */
+  workers?: WorkerReader;
   /** Asks the launcher to run a job's event again (jobs/retry.ts). Absent: retrying is not offered. */
   requestRetry?: (installationId: number, jobId: string, by?: string) => Promise<RetryResult>;
   requestStop?: (installationId: number, jobId: string, by: string, reason: string) => Promise<StopResult | null>;
@@ -219,7 +231,14 @@ export function conversationOf(job: JobSummary): string | undefined {
 
 export function jobView(job: JobSummary, telemetry: TelemetrySettings | null = null, { now = Date.now(), timelineTemplate = null, settingsUnavailable = false }: JobViewOptions = {}): JobView {
   const telemetryStatus: TelemetryInstallationStatus = settingsUnavailable ? 'unknown' : !telemetry?.key ? 'not_configured' : telemetry.enabled ? 'enabled' : 'paused';
-  const view: JobView = { ...job, telemetryStatus, result: jobResult(job), retryable: retryable(job), logs: job.deliveryId && job.microvmId ? (job.detail?.logs ?? []) : [] };
+  // A summary from before `startedAt` was kept: its finish less its run.
+  const startedAt = job.startedAt ?? (job.finishedAt && job.durationSeconds !== undefined ? new Date(Date.parse(job.finishedAt) - job.durationSeconds * 1000).toISOString() : undefined);
+  // It started, or it finished without ever starting: all its time was a wait.
+  const waitedUntil = startedAt ?? (job.status === 'finished' ? job.finishedAt : undefined);
+  const view: JobView = { ...job, launchedAt: job.createdAt,
+    ...(startedAt ? { startedAt } : {}),
+    ...(waitedUntil ? { queuedSeconds: Math.max(0, Math.round((Date.parse(waitedUntil) - Date.parse(job.createdAt)) / 1000)) } : {}),
+    telemetryStatus, result: jobResult(job), retryable: retryable(job), logs: job.deliveryId && job.microvmId ? (job.detail?.logs ?? []) : [] };
   if (job.issue !== undefined) view.issueUrl = `https://github.com/${job.repository}/issues/${job.issue}`;
   if (job.detail?.prUrl) view.prUrl = job.detail.prUrl;
   // A job of a pull request's event (its review loop): that pull request, whatever the run reported.
@@ -297,7 +316,7 @@ function resumed(outcome: ResumeOutcome): void {
   throw new FlowError('pause_changed', 409, 'A newer stop controls this workflow; look at it again before resuming');
 }
 
-export function createStatusService({ store, github, agentKeys, readLog, requestRetry, requestStop, workflows, queue, requestQueueCancel, resultRetentionDays = 30, timelineTemplate = null, now = Date.now, log = (e) => console.log(JSON.stringify(e)) }: StatusServiceDeps) {
+export function createStatusService({ store, github, agentKeys, readLog, requestRetry, requestStop, workflows, queue, workers, requestQueueCancel, resultRetentionDays = 30, timelineTemplate = null, now = Date.now, log = (e) => console.log(JSON.stringify(e)) }: StatusServiceDeps) {
   const view = (job: JobSummary, telemetry: TelemetrySettings | null, settingsUnavailable = false) => jobView(job, telemetry, { now: now(), timelineTemplate, settingsUnavailable });
   const settingsOf = (installationId: number) => store.getTelemetry(installationId).then((t) => ({ t, unavailable: false }), () => ({ t: null, unavailable: true }));
   const limitOf = (raw: unknown) => {
@@ -306,6 +325,39 @@ export function createStatusService({ store, github, agentKeys, readLog, request
   };
   // The queue is read for display only; a failure to read it never hides the jobs.
   const queueOf = (installationId: number): Promise<QueueEntry[]> => (queue ? queue.list(installationId, LIST_LIMIT).catch(() => []) : Promise.resolve([]));
+  /**
+   * When each launched job started, or why it has not: from its job record and its worker's queue,
+   * each worker read once. Display only: a failed read leaves the job as it was.
+   */
+  async function progressOf(installationId: number, jobs: JobSummary[]): Promise<Map<string, Pick<JobView, 'startedAt' | 'queuedSeconds' | 'wait'>>> {
+    const reads = new Map<string, Promise<WorkerRead>>();
+    const workerOf = (workerId: string) => {
+      let read = reads.get(workerId);
+      if (!read) {
+        read = workers ? Promise.all([workers.get(installationId, workerId), workers.queued(installationId, workerId)]).then(([worker, queued]) => ({ worker, queued }), () => null) : Promise.resolve(null);
+        reads.set(workerId, read);
+      }
+      return read;
+    };
+    const out = new Map<string, Pick<JobView, 'startedAt' | 'queuedSeconds' | 'wait'>>();
+    await Promise.all(jobs.filter((j) => j.status !== 'finished').map(async (summary) => {
+      try {
+        const job = await store.getJob(summary.jobId);
+        if (!job || job.installationId !== installationId) return;
+        if (job.startedAt !== undefined) {
+          out.set(job.jobId, { startedAt: new Date(job.startedAt).toISOString(), queuedSeconds: Math.max(0, Math.round((job.startedAt - Date.parse(job.createdAt)) / 1000)) });
+          return;
+        }
+        const waiting = job.native && !job.microvmId;
+        const [read, paused] = waiting ? await Promise.all([workerOf(job.native!.workerId), workflowIsPaused(store, job).catch(() => undefined)]) : [null, false];
+        const wait = jobWait(job, read, paused, now());
+        if (wait) out.set(job.jobId, { queuedSeconds: wait.waitedSeconds, wait });
+      } catch (err) {
+        log({ installationId, jobId: summary.jobId, warning: `could not read why the job waits: ${(err as Error)?.name}` });
+      }
+    }));
+    return out;
+  }
 
   return {
     async overview(caller: Caller, installationId: number): Promise<Overview> {
@@ -430,6 +482,7 @@ export function createStatusService({ store, github, agentKeys, readLog, request
       const member = await github.member(caller, installationId);
       const [jobs, settings, entries] = await Promise.all([store.listRecentJobs(installationId, limitOf(limit)), settingsOf(installationId), queueOf(installationId)]);
       const active = requestStop && member.summary.role === 'owner' ? new Set((await store.listActiveJobs()).filter((j) => j.installationId === installationId).map((j) => j.jobId)) : new Set<string>();
+      const progress = await progressOf(installationId, jobs);
       const known = new Set(jobs.map((j) => j.jobId));
       const order = positions(entries);
       const byId = new Map(entries.map((e) => [e.jobId, e]));
@@ -438,7 +491,7 @@ export function createStatusService({ store, github, agentKeys, readLog, request
         .map((e) => ({ ...queuedJobView(e, now(), order.get(e.jobId)), canCancel: !!requestQueueCancel && member.summary.role === 'owner' && e.state === 'queued' }));
       return { jobs: [...queued, ...jobs.map((j) => {
         const e = byId.get(j.jobId);
-        return { ...view(j, settings.t, settings.unavailable), ...(e ? { queue: queueView(e, now()) } : {}), canResume: member.summary.role === 'owner' && j.stop?.confirmedAt !== undefined && j.stop.resumedAt === undefined,
+        return { ...view(j, settings.t, settings.unavailable), ...progress.get(j.jobId), ...(e ? { queue: queueView(e, now()) } : {}), canResume: member.summary.role === 'owner' && j.stop?.confirmedAt !== undefined && j.stop.resumedAt === undefined,
           canStop: !!requestStop && member.summary.role === 'owner' && (j.status !== 'finished' || !!j.stop && (j.stop.confirmedAt === undefined || !!j.stop.error) || active.has(j.jobId)) };
       })] };
     },
@@ -489,8 +542,9 @@ export function createStatusService({ store, github, agentKeys, readLog, request
         conversationId ? store.listRecentJobs(installationId, LIST_LIMIT).catch(() => []) : Promise.resolve([]),
       ]);
       const conversation = recent.filter((j) => j.jobId !== job.jobId && conversationOf(j) === conversationId).map((j) => view(j, settings.t, settings.unavailable));
+      const progress = await progressOf(installationId, [job]);
       const execution = requestStop && member.summary.role === 'owner' ? await store.getJob(jobId) : null;
-      return { job: { ...view(job, settings.t, settings.unavailable), ...(entry ? { queue: queueView(entry, now()) } : {}), canResume: member.summary.role === 'owner' && job.stop?.confirmedAt !== undefined && job.stop.resumedAt === undefined,
+      return { job: { ...view(job, settings.t, settings.unavailable), ...progress.get(job.jobId), ...(entry ? { queue: queueView(entry, now()) } : {}), canResume: member.summary.role === 'owner' && job.stop?.confirmedAt !== undefined && job.stop.resumedAt === undefined,
         canStop: !!requestStop && member.summary.role === 'owner' && (job.status !== 'finished' || !!job.stop && (job.stop.confirmedAt === undefined || !!job.stop.error) || !!execution && execution.releasedAt === undefined) }, deliveries, conversation };
     },
 

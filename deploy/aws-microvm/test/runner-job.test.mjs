@@ -957,6 +957,20 @@ describe('finishDetail (#71)', () => {
     ]);
   });
 
+  it('reports why a step did not succeed, the run error first, and nothing for one that did', async () => {
+    const { finishDetail } = await import('../image/runner/job.mjs');
+    const { steps } = finishDetail({ summary: {
+      event: { name: 'issues' }, jobId: 'job_build', jobOutcome: 'succeeded', error: 'stale',
+      followOnJobs: [
+        { kind: 'review', outcome: 'deferred', error: 'waiting: codex hit a usage limit', runError: 'x'.repeat(900) },
+        { kind: 'revision', outcome: 'failed', error: 'exited with code 1', runError: null },
+      ],
+    } });
+    expect(steps[0]).not.toHaveProperty('error');
+    expect(steps[1].error).toBe('x'.repeat(500));
+    expect(steps[2].error).toBe('exited with code 1');
+  });
+
   it('reports a failed verification from whichever job failed it, and run-event\'s own outcome', async () => {
     const { finishDetail } = await import('../image/runner/job.mjs');
     const revisionFailed = {

@@ -94,6 +94,33 @@ const QUEUE_STATE: Record<NonNullable<JobView['queue']>['state'], string> = {
   expired: 'Expired before it started',
 };
 
+/** A launched job that no agent is working on yet: why, and when it runs out of time. */
+function WaitCard({ wait }: { wait: NonNullable<JobView['wait']> }) {
+  return (
+    <Card data-testid="job-wait">
+      <CardHeader>
+        <CardTitle>Not started yet</CardTitle>
+      </CardHeader>
+      <CardBody>
+        <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-[max-content_1fr]">
+          <dt className="text-muted-foreground">Why</dt>
+          <dd>{wait.message}</dd>
+          <dt className="text-muted-foreground">Waiting</dt>
+          <dd>{formatDuration(wait.waitedSeconds)}</dd>
+          {wait.position !== undefined && (
+            <>
+              <dt className="text-muted-foreground">Place on the worker</dt>
+              <dd>#{wait.position} of {wait.queued}. Jobs are not taken in the order they arrived, so this can change.</dd>
+            </>
+          )}
+          <dt className="text-muted-foreground">Time limit</dt>
+          <dd>{new Date(wait.deadlineAt).toLocaleString()}. Waiting counts towards it.</dd>
+        </dl>
+      </CardBody>
+    </Card>
+  );
+}
+
 /** The job's time in the admission queue: why it waits, its place in line, and how it ended. Never an estimated start. */
 function QueueCard({ job }: { job: JobView }) {
   const q = job.queue!;
@@ -208,6 +235,7 @@ function Loaded({ job, deliveries, conversation, api, installationId, onRefresh 
       <JobSummary job={job} installationId={installationId} api={api} onRefresh={onRefresh} onViewLogs={() => setSelectedLog(names[0])} />
 
       {job.queue && <QueueCard job={job} />}
+      {job.wait && <WaitCard wait={job.wait} />}
 
       {job.logs.length > 0 && <Logs job={job} api={api} installationId={installationId} names={names} name={logName} onSelect={setSelectedLog} />}
 
@@ -303,7 +331,11 @@ function Metric({ label, children }: { label: string; children: ReactNode }) {
 function JobSummary({ job, installationId, api, onViewLogs, onRefresh }: { job: JobView; installationId: number; api: JobApi; onViewLogs: () => void; onRefresh: () => void }) {
   const r = JOB_RESULT[job.result];
   const running = job.result === 'running';
-  const elapsed = useElapsed(job.createdAt, running);
+  // Launched, with no agent at work yet: the time so far is a wait, not a run.
+  const waiting = running && !!job.wait;
+  // Finished, with neither a start nor a run on record: it ended while it waited.
+  const neverStarted = job.status === 'finished' && !!job.finishedAt && !job.startedAt && job.durationSeconds === undefined;
+  const elapsed = useElapsed(running && !waiting ? (job.startedAt ?? job.createdAt) : job.createdAt, running);
   const loop = job.detail?.loop;
   const t = job.telemetry;
   const hasLogs = job.logs.length > 0;
@@ -333,9 +365,9 @@ function JobSummary({ job, installationId, api, onViewLogs, onRefresh }: { job: 
       <div className="mt-3 flex justify-end"><JobActions job={job} installationId={installationId} api={api} onRefresh={onRefresh} /></div>
 
       <dl className="mt-5 grid grid-cols-[repeat(auto-fit,minmax(7.5rem,1fr))] gap-3" data-testid="job-facts">
-        <Metric label={running ? 'Elapsed (live)' : 'Duration'}>{job.result === 'queued' ? 'Not started' : running ? `Running… ${elapsed !== null ? clock(elapsed * 1000) : ''}`.trim() : formatDuration(job.durationSeconds)}</Metric>
-        <Metric label={job.status === 'queued' || (job.queue && job.result !== 'running' && job.queue.state !== 'admitted') ? 'Queued' : 'Started'}>
-          <span title={exact(job.createdAt)}>{relativeTime(job.createdAt)}</span>
+        <Metric label={waiting ? 'Waiting (live)' : running ? 'Elapsed (live)' : 'Duration'}>{job.result === 'queued' ? 'Not started' : running ? `${waiting ? 'Waiting…' : 'Running…'} ${elapsed !== null ? clock(elapsed * 1000) : ''}`.trim() : neverStarted ? `Never started${job.queuedSeconds !== undefined ? ` (waited ${formatDuration(job.queuedSeconds)})` : ''}` : formatDuration(job.durationSeconds)}</Metric>
+        <Metric label={job.status === 'queued' || (job.queue && job.result !== 'running' && job.queue.state !== 'admitted') ? 'Queued' : waiting || neverStarted ? 'Launched' : 'Started'}>
+          <span title={exact(job.startedAt ?? job.createdAt)}>{relativeTime(job.startedAt ?? job.createdAt)}</span>
         </Metric>
         <Metric label="Configuration">
           {job.configVersion !== undefined ? (

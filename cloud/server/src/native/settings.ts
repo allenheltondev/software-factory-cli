@@ -22,6 +22,8 @@ export function createNativeSettingsService(d: {
     vmState?(id: number, generation?: string): Promise<string | null>;
     lifecycle?(id: number, generation?: string): Promise<{ preparing: boolean; startupFailed: boolean; retiring: boolean; retired?: boolean; retirementReason?: string; expiresAt?: string; idleExpiresAt?: string; idleSeconds?: number }>;
     policy?: { maxSessionSeconds: number; idleSeconds: number; concurrentSessions: number; tenantDailySeconds: number; platformDailySeconds: number; tenantLaunchesPerDay: number; platformLaunchesPerDay: number };
+    /** Worker environments (sessions, not jobs) started for the installation this UTC day. */
+    launchesToday?(id: number): Promise<number>;
     retire?(id: number, generation: string): Promise<boolean>;
     /** Whether the deployed image can run this provider (Codex: verified with Codex, #125). Absent: it can. */
     available?(): Promise<boolean>;
@@ -133,9 +135,11 @@ export function createNativeSettingsService(d: {
     ]);
     const stale = !worker || worker.microvmId !== r.microvmId || worker.imageVersion !== r.imageVersion || worker.fenced === true || now() - worker.heartbeatAt > 60_000;
     const managed = r !== d.route ? d.managed : undefined;
-    const [imageUpdate, pending, session, queued] = await Promise.all([
+    const [imageUpdate, pending, session, queued, launchesToday] = await Promise.all([
       upgradeOf(r, routeWorkerVersion(r, worker)), managed?.sessions.pending?.(installationId), managed?.sessions.session?.(installationId),
       worker ? d.workers.queued(r.installationId, r.workerId) : Promise.resolve([]),
+      // Shown beside the limit it counts against; unread, it is left out.
+      managed?.launchesToday?.(installationId).catch(() => undefined),
     ]);
     const upgrade = imageUpdate?.optional ? undefined : imageUpdate;
     const lifecycle = await managed?.lifecycle?.(installationId, r.generation);
@@ -156,7 +160,7 @@ export function createNativeSettingsService(d: {
       startupFailed: lifecycle?.startupFailed ?? false,
       retired: lifecycle?.retired ?? false,
       ...(lifecycle?.retirementReason ? { retirementReason: lifecycle.retirementReason } : {}),
-      ...(managed?.policy ? { connectionPolicy: { ...managed.policy, ...(lifecycle?.idleSeconds !== undefined ? { idleSeconds: lifecycle.idleSeconds } : {}) } } : {}),
+      ...(managed?.policy ? { connectionPolicy: { ...managed.policy, ...(lifecycle?.idleSeconds !== undefined ? { idleSeconds: lifecycle.idleSeconds } : {}), ...(launchesToday !== undefined ? { tenantLaunchesToday: launchesToday } : {}) } } : {}),
       ...(lifecycle?.idleExpiresAt && !lifecycle.retired ? { idleExpiresAt: lifecycle.idleExpiresAt } : {}),
       ...(recovery ? { recovery } : {}),
       ...(lifecycle?.expiresAt && !lifecycle.retired ? { sessionExpiresAt: lifecycle.expiresAt } : !lifecycle?.retired && session?.microvmId === r.microvmId ? { sessionExpiresAt: new Date(session.requestedAt + 8 * 60 * 60_000).toISOString() } : {}),
@@ -185,6 +189,9 @@ export function createNativeSettingsService(d: {
         status: stale ? 'offline' : !holdsLogin ? 'unavailable' : auth(worker),
         online: !stale,
         busy: !!(worker.active || worker.settling || queued.length > 0),
+        // One job at a time: what it is on, and how many are queued behind it.
+        ...((worker.active ?? worker.settling) ? { activeJobId: (worker.active ?? worker.settling)!.jobId } : {}),
+        queuedJobs: queued.length,
         lastHeartbeatAt: new Date(worker.heartbeatAt).toISOString(),
         workerVersion: worker.workerVersion,
         generation: r.generation ?? r.microvmId,

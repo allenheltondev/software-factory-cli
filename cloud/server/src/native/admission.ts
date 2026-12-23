@@ -232,6 +232,11 @@ export function createClaudeAdmission(
     async get(generation: string) {
       return (await read()).leases[generation];
     },
+    /** The installation's session launches counted against its daily limit so far this UTC day. */
+    async launchesToday(installationId: number, now: number): Promise<number> {
+      const registry = await read();
+      return registry.day === new Date(now).toISOString().slice(0, 10) ? ledger(registry, provider).tenantLaunches[String(installationId)] ?? 0 : 0;
+    },
     reserve(installationId: number, generation: string, now: number, limits = DEFAULT_ADMISSION, recovery = false) {
       return change(
         (registry) => {

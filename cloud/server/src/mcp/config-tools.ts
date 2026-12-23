@@ -153,7 +153,7 @@ export function registerConfigTools(r: ScopedRegistrar, { backend }: ToolContext
   r.register('config', 'get_subscription', {
     title: 'Subscription routing', annotations: READ,
     input: { installation_id: installationId, provider: z.enum(['claude', 'codex']).describe('claude (a Claude plan) or codex (a ChatGPT plan)') },
-    description: "Whether work runs on the installation's Claude or ChatGPT subscription instead of an API key, which labels it takes, and its worker's state.",
+    description: "Whether work runs on the installation's Claude or ChatGPT subscription instead of an API key, which labels it takes, and its worker's state. The worker runs one job at a time (activeJobId, queuedJobs); connectionPolicy limits worker sessions, not jobs: tenantLaunchesToday of tenantLaunchesPerDay, and concurrentSessions across the whole deployment.",
     run: async ({ installation_id, provider: p }) => get(`${await base(installation_id)}/${p}-subscription`),
   });
 

@@ -507,6 +507,12 @@ export interface QueueView {
 export interface JobView {
   /** Its time in the admission queue, when it waited there. */
   queue?: QueueView;
+  /** When it was launched and its runner started, and the seconds between (so far, while it waits). */
+  launchedAt?: string;
+  startedAt?: string;
+  queuedSeconds?: number;
+  /** Launched but not started: why. */
+  wait?: { reason: string; message: string; waitedSeconds: number; position?: number; queued?: number; activeJobId?: string; deadlineAt: string };
   /** An owner can cancel it while it waits. */
   canCancel?: boolean;
   canStop?: boolean;
@@ -652,7 +658,7 @@ export interface JobDetail {
   /** Where the review loop left the pull request. */
   loop?: { rounds: number; maxRevisions?: number; reviews: number; verdict?: 'ready-to-merge' | 'changes-requested'; stage?: LoopStage; merged?: boolean };
   /** Each step of the run, in order: the job itself, then reviews and revisions. */
-  steps?: Array<{ kind: StepKind; agent?: string; model?: string; effort?: string; outcome?: string; verificationPassed?: boolean; publication?: string }>;
+  steps?: Array<{ kind: StepKind; agent?: string; model?: string; effort?: string; outcome?: string; error?: string; verificationPassed?: boolean; publication?: string }>;
 }
 
 /**
