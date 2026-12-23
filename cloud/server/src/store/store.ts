@@ -20,6 +20,7 @@
  * uninstalled, so DynamoDB deletes the tenant and its members once the retention has passed.
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import type { JobActivity } from '../jobs/activity.js';
 import type { JobLoop, JobQuality, JobRouting, JobStep, JobTelemetryReport, JobTelemetrySnapshot, LinkDestination } from '../jobs/lifecycle.js';
 import { workflowSubjects, WorkflowPausedError } from '../jobs/workflow-gate.js';
@@ -856,8 +857,12 @@ export interface Store {
   setJobTelemetrySnapshot(jobId: string, snapshot: JobTelemetrySnapshot): Promise<boolean>;
   /** The runner's latest progress report, on a job that has not finished. */
   recordJobActivity(jobId: string, activity: JobActivity): Promise<void>;
-  /** Retires an unfinished job that shows no sign of work: as markStopping, and says why (`stalledAt`). */
-  markStalled(jobId: string, at: number): Promise<void>;
+  /**
+   * Retires a job that shows no sign of work: as markStopping, and says why (`stalledAt`). Only
+   * while `observed` is still its latest report, and nothing has finished or stopped it: false
+   * otherwise, with nothing changed, for the caller to read it again.
+   */
+  markStalled(jobId: string, observed: JobActivity, at: number): Promise<boolean>;
   /**
    * A console retry's claim on a job (jobs/retry.ts), taken before it launches anything: one
    * request at a time, and none once a retry started a job. `child` is the id the job it is about
@@ -1653,9 +1658,11 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const j = jobs.get(jobId);
       if (j && j.status !== 'finished') jobs.set(jobId, { ...j, activity: { ...activity } });
     },
-    async markStalled(jobId, at) {
+    async markStalled(jobId, observed, at) {
       const j = jobs.get(jobId);
-      if (j && j.status !== 'finished') jobs.set(jobId, { ...j, stalledAt: j.stalledAt ?? at, stopRequestedAt: j.stopRequestedAt ?? at });
+      if (!j || j.status === 'finished' || j.stopRequestedAt !== undefined || !isDeepStrictEqual(j.activity, observed)) return false;
+      jobs.set(jobId, { ...j, stalledAt: at, stopRequestedAt: at });
+      return true;
     },
     async purgeTenantPartition(id) {
       tenants.delete(id);

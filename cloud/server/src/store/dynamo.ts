@@ -985,8 +985,17 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
     async recordJobActivity(jobId, activity) {
       await updateUnfinished(jobId, 'SET activity = :a', { ':a': activity });
     },
-    async markStalled(jobId, at) {
-      await updateUnfinished(jobId, 'SET stalledAt = if_not_exists(stalledAt, :at), stopRequestedAt = if_not_exists(stopRequestedAt, :at)', { ':at': at });
+    async markStalled(jobId, observed, at) {
+      try {
+        // The whole report is compared: each has its own time, so any later one loses this.
+        await client.send(new UpdateCommand({ TableName: T, Key: { pk: `JOB#${jobId}`, sk: 'META' }, UpdateExpression: 'SET stalledAt = :at, stopRequestedAt = :at',
+          ConditionExpression: 'attribute_exists(pk) AND #status <> :finished AND attribute_not_exists(stopRequestedAt) AND activity = :observed',
+          ExpressionAttributeNames: { '#status': 'status' }, ExpressionAttributeValues: { ':at': at, ':finished': 'finished', ':observed': observed } }));
+        return true;
+      } catch (err) {
+        if (err instanceof ConditionalCheckFailedException) return false;
+        throw err;
+      }
     },
 
     async finishJob(jobId, outcome, finish) {

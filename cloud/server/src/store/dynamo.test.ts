@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createLauncher, pullRequestLease } from '../jobs/launch.js';
 import { dispatchRules } from '../tenants/dispatch.js';
 import { createNativeModeStore, createNativeStore, type Worker } from '../native/store.js';
@@ -115,6 +116,9 @@ function fakeTable() {
     }
     if (expr === 'attribute_not_exists(pk) OR jobId = :job OR #ttl < :now') {
       return !item || item.jobId === values[':job'] || (item.ttl as number) < (values[':now'] as number);
+    }
+    if (expr === 'attribute_exists(pk) AND #status <> :finished AND attribute_not_exists(stopRequestedAt) AND activity = :observed') {
+      return Boolean(item) && item!.status !== values[':finished'] && item!.stopRequestedAt === undefined && isDeepStrictEqual(item!.activity, values[':observed']);
     }
     if (expr === 'attribute_exists(pk) AND #status <> :finished') return Boolean(item) && item!.status !== values[':finished'];
     if (expr === 'jobId = :job') return Boolean(item) && item!.jobId === values[':job'];
@@ -980,8 +984,11 @@ describe('dynamo store: delivery claims and finished jobs (review fixes on #80)'
     await store.putJob(job);
     const activity = { reportedAt: 2000, lastActivityAt: 1000, phase: 'agent' as const, step: 'review' as const, agent: 'codex' };
     await store.recordJobActivity(job.jobId, activity);
-    await store.markStalled(job.jobId, 3000);
-    await store.markStalled(job.jobId, 4000);
+    // Only on the report that was judged: a later one, even with the same age, keeps the job going.
+    expect(await store.markStalled(job.jobId, { ...activity, reportedAt: 1500 }, 2500)).toBe(false);
+    expect((await store.getJob(job.jobId))?.stopRequestedAt).toBeUndefined();
+    expect(await store.markStalled(job.jobId, activity, 3000)).toBe(true);
+    expect(await store.markStalled(job.jobId, activity, 4000)).toBe(false);
     expect(await store.getJob(job.jobId)).toMatchObject({ activity, stalledAt: 3000, stopRequestedAt: 3000 });
     await store.finishJob(job.jobId, 'stalled');
     await store.recordJobActivity(job.jobId, { ...activity, reportedAt: 9000 });
