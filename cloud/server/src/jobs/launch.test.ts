@@ -482,7 +482,7 @@ describe('the launcher', () => {
     expect(await createLauncher(deps)(request({ label: { name: 'Updraft:Team-Run' } }))).toMatchObject({ disposition: 'not_dispatched' });
     expect(await createLauncher(deps)(request({ label: { name: TEAM_RUN_LABEL } }))).toMatchObject({ disposition: 'not_dispatched' });
     const resolved: string[] = [];
-    const dispatch = createTeamRunDispatch({ installationId: 55, store, launch: createLauncher(deps),
+    const dispatch = createTeamRunDispatch({ installationId: 55, stack: 'updraft-cloud', store, launch: createLauncher(deps),
       readConfig: async () => stringify(published), issueOpenWithMarker: async () => true, commitAvailable: async () => true,
       resolveCommit: async (_i, _r, _id, ref) => { resolved.push(ref); return 'a'.repeat(40); } });
     const teamRun = { repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams: ['alpha', 'beta'], runKey: 'pilot:task-1:1', tags: { benchmarkId: 'pilot', taskId: 'task-1', cohort: 'nightly' } };
@@ -500,12 +500,12 @@ describe('the launcher', () => {
     expect(runs).toHaveLength(0);
 
     const first = await dispatch(teamRun);
-    expect(first).toMatchObject({ status: 200, disposition: 'dispatched', baseSha: 'a'.repeat(40),
+    expect(first).toMatchObject({ status: 200, disposition: 'dispatched', stack: 'updraft-cloud', baseSha: 'a'.repeat(40),
       runs: [{ team: 'alpha', status: 202, disposition: 'launched' }, { team: 'beta', status: 202, disposition: 'launched' }] });
     expect(resolved).toEqual(['HEAD']);
     const jobIds = (first as { runs: { jobId: string }[] }).runs.map((r) => r.jobId);
     // Sent again as it was: each team's job is already there.
-    expect(await dispatch(teamRun)).toMatchObject({ runs: [{ team: 'alpha', disposition: 'duplicate', jobId: jobIds[0] }, { team: 'beta', disposition: 'duplicate', jobId: jobIds[1] }] });
+    expect(await dispatch(teamRun)).toMatchObject({ stack: 'updraft-cloud', runs: [{ team: 'alpha', disposition: 'duplicate', jobId: jobIds[0] }, { team: 'beta', disposition: 'duplicate', jobId: jobIds[1] }] });
     // Another run key is another job per team.
     const second = await dispatch({ ...teamRun, teams: ['alpha'], runKey: 'pilot:task-1:2', tags: { ...teamRun.tags, trial: 2 } });
     expect(second).toMatchObject({ runs: [{ team: 'alpha', status: 202 }] });

@@ -106,8 +106,10 @@ otherwise is refused with `missing_key`. Subscription jobs share one worker, whi
 time. ChatGPT-plan routing does not apply to team runs: Codex always needs `CODEX_API_KEY`. A job is not retried from the console: start
 the run again under a new run key.
 
-The answer is `200 { "disposition": "dispatched", "baseSha", "runs": [...] }`, with one entry per
-team in the order asked: `{ team, status, disposition, jobId }`. Each entry is `launched` (202),
+The answer is `200 { "disposition": "dispatched", "stack", "baseSha", "runs": [...] }`. `stack` is this
+deployment's name, the same as in its Job Finished events: two deployments that are sent the same run
+give its jobs the same ids, and `stack` tells them apart. `runs` has one entry per team in the order
+asked: `{ team, status, disposition, jobId }`. Each entry is `launched` (202),
 `duplicate` (200, the job already exists), or what the launcher refused, such as `throttled`
 (429) or `missing_key` (409).
 
