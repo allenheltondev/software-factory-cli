@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { stringify } from 'yaml';
 import { createLauncher, type LaunchDeps, type NativeLaunch, type NativeReadiness } from '../jobs/launch.js';
-import type { NativeMode } from '../native/store.js';
+import { createNativeSettingsService } from '../native/settings.js';
+import type { NativeMode, NativeModeStore, NativeStore } from '../native/store.js';
 import { createMemoryStore } from '../store/store.js';
 import { dispatchRules } from '../tenants/dispatch.js';
 import { nativeBindingOf, subscriptionCheck, teamRunCheck } from '../tenants/readiness-service.js';
@@ -207,5 +208,162 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     // Nothing was claimed for it: the same run starts it once the read works.
     claudeSubscription('ready');
     expect(dispositions(await run('vibe', `bench:${broken.length}`))).toEqual(['duplicate', 'launched', 'duplicate']);
+  });
+});
+
+/** Codex on the ChatGPT plan, by the same rule as Claude's: its own routing, once no CODEX_API_KEY is set. */
+describe('team run admission, Codex on the ChatGPT plan', () => {
+  let store: ReturnType<typeof createMemoryStore>;
+  let started: string[];
+  let resolveCodex: ReturnType<typeof vi.fn<NonNullable<LaunchDeps['resolveCodex']>>>;
+  let resolveNative: ReturnType<typeof vi.fn<NonNullable<LaunchDeps['resolveNative']>>>;
+  let notifyRefused: ReturnType<typeof vi.fn<NonNullable<LaunchDeps['notifyRefused']>>>;
+
+  const login = (provider: 'claude' | 'codex', readiness: NativeReadiness = 'ready', over: Partial<NativeLaunch> = {}): NativeLaunch => ({
+    route: { installationId: 55, workerId: 'managed-55', microvmId: 'mvm-shared', imageVersion: '7', generation: 'gen', controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root' },
+    provider,
+    secret: async () => 'shared-scoped-worker-secret-0123456789',
+    mode: async () => ({ enabled: true, revision: 1, routingVersion: provider === 'codex' ? 9 : 4, ...(provider === 'codex' ? { triggers: [LABEL] } : { all: true, excluded: [] }) }),
+    workerMode: async () => ({ enabled: true, revision: 1, routingVersion: 4 }),
+    readiness: async () => readiness,
+    teamRuns: async () => 'supported',
+    ...over,
+  });
+
+  /** The asked teams, each reviewed by `reviewer`. */
+  const run = async (runKey = 'bench:1', reviewer: 'codex' | 'vibe' = 'codex', teams = ['arm-mistral']): Promise<TeamRunResult[]> => {
+    const published = {
+      version: 1, dispatch: { allowedActors: ['pat'] },
+      agents: { flash: { adapter: 'vibe' }, sonnet: { adapter: 'claude' }, critic: { adapter: reviewer } },
+      pools: { 'arm-mistral': { agents: ['flash'] }, 'arm-claude': { agents: ['sonnet'] }, 'bench-reviewers': { agents: ['critic'] } },
+      actions: { build: { prompt: 'prompts/build.md', reviewPrompt: 'prompts/review.md', revisePrompt: 'prompts/revise.md' } },
+      repositories: { 'acme/web': { id: 9, review: { pool: 'bench-reviewers' },
+        workflows: [{ id: 'build', action: 'build', pool: 'arm-claude', trigger: { event: 'issue.labeled', label: LABEL.label } }] } },
+    };
+    const version = await store.createConfigVersion(55, { sha256: reviewer, files: ['config.yaml'], publishedAt: '', publishedBy: 's',
+      dispatch: dispatchRules(published, { keysFor: () => ['ANTHROPIC_API_KEY'] }) });
+    await store.markConfigReady(55, version as number);
+    await store.activateConfig(55, version as number);
+    const launch = createLauncher({
+      store, resolveNative, resolveCodex, notifyRefused, log: () => {}, retryDelayMs: 1, imageVersion: async () => '3', putEvent: async () => {},
+      quotas: { concurrentJobs: 20, jobsPerDay: 1000, microvmMinutesPerMonth: 100_000, platformConcurrentJobs: 20 },
+      settings: { region: 'us-east-1', bucket: 'b', imageArn: 'arn:image', executionRoleArn: 'arn:role', ingressConnectorArn: 'arn:in', egressConnectorArn: 'arn:out',
+        logGroup: 'logs', brokerFunctionName: 'broker', consoleOrigin: 'https://updraft.example', maximumDurationSeconds: 10800, watchdogReserveSeconds: 600 },
+      runMicrovm: async (input) => { started.push(input.clientToken); return { microvmId: `mvm-${started.length}` }; },
+    });
+    const out = await createTeamRunDispatch({ installationId: 55, store, launch, readConfig: async () => stringify(published),
+      resolveCommit: async () => 'a'.repeat(40), commitAvailable: async () => true, issueOpenWithMarker: async () => true,
+    })({ repository: 'acme/web', issue: 12, workflow: 'build', actor: 'pat', teams, runKey });
+    if (!('runs' in out)) throw new Error(JSON.stringify(out));
+    return out.runs;
+  };
+
+  beforeEach(async () => {
+    store = createMemoryStore();
+    started = [];
+    resolveCodex = vi.fn(async () => login('codex'));
+    resolveNative = vi.fn(async () => login('claude'));
+    notifyRefused = vi.fn(async () => {});
+    await store.putTenantWithMember(
+      { installationId: 55, accountId: 1, accountLogin: 'acme', accountType: 'Organization', status: 'active', createdAt: '', createdBy: 's' },
+      { installationId: 55, sub: 's', role: 'owner', githubUserId: 1, githubLogin: 'pat', addedAt: '' },
+    );
+    await store.putAgentKeyMeta(55, { name: 'MISTRAL_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+  });
+
+  it('runs a job reviewed by Codex on the shared worker, on the Codex login only, without CODEX_API_KEY', async () => {
+    const [cell] = await run();
+    expect(cell).toMatchObject({ disposition: 'launched' });
+    expect(await store.getJob(cell!.jobId!)).toMatchObject({ native: { workerId: 'managed-55', logins: ['codex'], codexRoutingVersion: 9 }, agentKeys: ['MISTRAL_API_KEY'] });
+    expect(started).toEqual([]);
+    expect(resolveNative).not.toHaveBeenCalled();
+  });
+
+  it('runs a Claude team reviewed by Codex on both logins', async () => {
+    const [cell] = await run('bench:1', 'codex', ['arm-claude']);
+    expect(await store.getJob(cell!.jobId!)).toMatchObject({ native: { logins: ['claude', 'codex'] }, agentKeys: [] });
+  });
+
+  it('uses a set CODEX_API_KEY instead, and never reads the plan', async () => {
+    await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+    const [cell] = await run();
+    const job = await store.getJob(cell!.jobId!);
+    expect(job!.native).toBeUndefined();
+    expect([...job!.agentKeys!].sort()).toEqual(['CODEX_API_KEY', 'MISTRAL_API_KEY']);
+    expect(resolveCodex).not.toHaveBeenCalled();
+  });
+
+  it('never reads the plan for a job that runs no Codex', async () => {
+    expect((await run('bench:1', 'vibe'))[0]).toMatchObject({ disposition: 'launched' });
+    expect(resolveCodex).not.toHaveBeenCalled();
+  });
+
+  it('asks for the sign-in, naming Codex and the reviewer, and starts the same run after it', async () => {
+    resolveCodex.mockResolvedValue(login('codex', 'auth-required'));
+    expect((await run())[0]).toMatchObject({ status: 409, disposition: 'not_dispatched', reason: 'sign_in_required', fixUrl: PAGE,
+      message: `This team's reviewer runs on the Codex subscription, which is signed out. Reconnect Codex at ${PAGE}, then send the request again` });
+    // Claude connected does not make up for it, and the message is Codex's.
+    expect((await run('bench:2', 'codex', ['arm-claude']))[0]).toMatchObject({ reason: 'sign_in_required', message: expect.stringMatching(/^This team's reviewer runs on the Codex/) });
+    resolveCodex.mockResolvedValue(login('codex'));
+    expect((await run())[0]).toMatchObject({ disposition: 'launched' });
+  });
+
+  it('is refused for the key when its trigger is not chosen for the plan, or Codex routing is off', async () => {
+    for (const [i, mode] of [{ enabled: true, triggers: [] }, { enabled: false, triggers: [LABEL] }].entries()) {
+      resolveCodex.mockResolvedValue(login('codex', 'ready', { mode: async () => ({ revision: 1, routingVersion: 9, ...mode }) }));
+      expect((await run(`bench:${i}`))[0]).toMatchObject({ disposition: 'missing_key', message: "CODEX_API_KEY is not set: add it under Agent keys (this team's reviewer needs it)" });
+    }
+  });
+
+  // #268 review: the published workflow needs only Claude's key; the team run's reviewer brings Codex.
+  it('runs on a trigger chosen on the ChatGPT page though its own workflow runs no Codex', async () => {
+    let saved: NativeMode = { enabled: false, revision: 0, routingVersion: 9 };
+    resolveCodex.mockImplementation(async () => login('codex', 'ready', { mode: async () => saved }));
+    expect((await run())[0]).toMatchObject({ disposition: 'missing_key' });
+    const tenant = (await store.getTenant(55))!;
+    const settings = createNativeSettingsService({
+      provider: 'codex', store,
+      github: { member: async () => ({ tenant, summary: { role: 'owner' } }), configContext: async () => ({ tenant, repositories: [{ id: 9 }] }) } as unknown as Parameters<typeof createNativeSettingsService>[0]['github'],
+      mode: { snapshot: async () => saved, setEnabled: async (_id: number, _worker: string, enabled: boolean, next: { triggers?: NativeMode['triggers'] }) => {
+        saved = { ...saved, enabled, ...(next.triggers ? { triggers: next.triggers } : {}) };
+        return true;
+      } } as unknown as NativeModeStore,
+      workers: { get: async () => null, queued: async () => [] } as unknown as NativeStore,
+      managed: { route: async () => login('codex').route, start: async () => {}, sessions: { get: async () => undefined }, grant: () => undefined },
+    });
+    const caller = { sub: 's' } as Parameters<typeof settings.view>[0];
+    const { availableTriggers: offered } = await settings.view(caller, 55) as { availableTriggers: (typeof LABEL)[] };
+    expect(offered).toEqual([LABEL]);
+    expect(await settings.update(caller, 55, true, offered)).toMatchObject({ enabled: true, triggers: [LABEL], teamRunsOnly: [LABEL] });
+    expect(saved.triggers).toEqual([{ ...LABEL, teamRunsOnly: true }]);
+    const [cell] = await run();
+    expect(await store.getJob(cell!.jobId!)).toMatchObject({ native: { logins: ['codex'] }, agentKeys: ['MISTRAL_API_KEY'] });
+  });
+
+  it('names every key when the worker image cannot run team runs', async () => {
+    const old = { teamRuns: async () => 'unsupported' as const };
+    resolveCodex.mockResolvedValue(login('codex', 'ready', old));
+    expect((await run())[0]).toMatchObject({ reason: 'worker_image_unsupported', message: expect.stringMatching(/^This team's reviewer runs on the Codex .*Or add CODEX_API_KEY under Agent keys$/) });
+    resolveNative.mockResolvedValue(login('claude', 'ready', old));
+    expect((await run('bench:2', 'codex', ['arm-claude']))[0]).toMatchObject({ reason: 'worker_image_unsupported', message: expect.stringMatching(/^This team runs .*Or add ANTHROPIC_API_KEY and CODEX_API_KEY under Agent keys$/) });
+  });
+
+  it('is refused, with no comment on the issue, on an image that cannot run Codex', async () => {
+    resolveCodex.mockResolvedValue(login('codex', 'ready', { unavailable: 'No Codex on this image.' }));
+    expect((await run())[0]).toMatchObject({ status: 409, reason: 'worker_image_unsupported', message: 'No Codex on this image.' });
+    expect(notifyRefused).not.toHaveBeenCalled();
+    expect(await store.listRefusals(55, 10)).toEqual([expect.objectContaining({ reason: 'No Codex on this image.' })]);
+  });
+
+  it('is refused, never moved to a key, when any read of the plan fails', async () => {
+    const fails = async () => { throw new Error('slow down'); };
+    resolveCodex.mockImplementation(fails);
+    for (const [i, read] of ([undefined, 'mode', 'workerMode', 'readiness', 'teamRuns', 'secret'] as const).entries()) {
+      if (read) resolveCodex.mockResolvedValue(login('codex', 'ready', { [read]: fails }));
+      const [cell] = await run(`bench:${i}`);
+      expect(cell, read).toMatchObject({ reason: 'native_worker_unavailable', message: "This team's reviewer runs on the Codex subscription, which could not be read just now: send the request again shortly" });
+      expect(cell).not.toHaveProperty('jobId');
+    }
+    expect(started).toEqual([]);
   });
 });

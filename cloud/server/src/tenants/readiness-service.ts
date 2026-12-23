@@ -426,7 +426,7 @@ export function subscriptionsTaking(bindings: SubscriptionBindings, name: string
   const { claude, codex } = bindings;
   return [
     ...(claude?.enabled && claudeTakes(claude.all ? claude : claude.explicitTriggers ? { triggers: claude.triggers } : undefined, claude.triggers, at, keys) ? ['claude' as const] : []),
-    ...(codex?.enabled && keys?.includes('CODEX_API_KEY') && codex.triggers.some((n) => sameNativeTrigger(n, at)) ? ['codex' as const] : []),
+    ...(codex?.enabled && keys?.includes('CODEX_API_KEY') && codex.triggers.some((n) => !n.teamRunsOnly && sameNativeTrigger(n, at)) ? ['codex' as const] : []),
   ];
 }
 

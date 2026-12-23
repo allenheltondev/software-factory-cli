@@ -321,6 +321,8 @@ export interface NativeClaudeView {
   codexHeld?: NativeClaudeTrigger[];
   /** Claude's page: listed triggers chosen on the ChatGPT page, held for it even while its routing is off. */
   codexSaved?: NativeClaudeTrigger[];
+  /** Codex's page: offered triggers that are for team runs only: chosen, or to choose, while their own workflow runs no Codex. */
+  teamRunsOnly?: NativeClaudeTrigger[];
   configured: boolean;
   enabled: boolean;
   repository?: string;

@@ -66,14 +66,20 @@ export function createNativeSettingsService(d: {
   const modeId = (r: NativeRoute) => r !== d.route && d.modeWorkerId ? d.modeWorkerId(r.installationId) : r.workerId;
   /** This page's login on the worker: on a shared worker each login has its own state. */
   const auth = (w: Worker) => loginState(w, provider);
-  /** Published triggers whose workflows need this provider's key; `shared`: some also need the other's. */
-  async function availableTriggers(tenant?: Tenant): Promise<(NativeTrigger & { shared: boolean })[]> {
+  /**
+   * Published triggers whose workflows need this provider's key; `shared`: some also need the other's.
+   * Codex's page offers the rest too, `forTeamRuns`: a team run replaces the workflow's team, and so
+   * may bring Codex to a trigger whose own workflow runs none (docs/team-runs.md). Its ordinary jobs are
+   * unaffected: dispatch asks what the job itself needs. Claude's page has every Claude workflow for that.
+   */
+  async function availableTriggers(tenant?: Tenant): Promise<(NativeTrigger & { shared: boolean; forTeamRuns: boolean })[]> {
     if (!d.store || tenant?.activeConfigVersion === undefined) return [];
     const config = await d.store.getConfigVersion(tenant.installationId, tenant.activeConfigVersion, { consistent: true });
     return Object.entries(config?.dispatch?.repositories ?? {}).flatMap(([repository, rule]) => {
       if (rule.paused) return [];
       const mine = rule.triggers.filter((t) => (t.keys ?? rule.keys)?.includes(keys.apiKey));
-      return [...new Set(mine.map((t) => t.label))].map((label) => ({ repository, repositoryId: rule.id, label,
+      return [...new Set((provider === 'codex' ? rule.triggers : mine).map((t) => t.label))].map((label) => ({ repository, repositoryId: rule.id, label,
+        forTeamRuns: !mine.some((t) => t.label === label),
         shared: mine.some((t) => t.label === label && !!(t.keys ?? rule.keys)?.includes(otherKey)) }));
     });
   }
@@ -83,22 +89,21 @@ export function createNativeSettingsService(d: {
    * workflow needs that provider's key too); the holds are read only while that routing is on.
    */
   /**
-   * `offered`: what this provider's list of picks may choose: every trigger whose workflows need
-   * this provider's key, less those `reserved` (saved picks of the other subscription a workflow
+   * `offered`: what this provider's list of picks may choose: every available trigger, less those `reserved` (saved picks of the other subscription a workflow
    * there could run on, kept while its routing is off). `eligible`: all of them: Claude's page may
    * keep any on the API key, since a reserved label can also carry another actor's workflow only
    * Claude can take (route.ts, claudeTakes; Codex still takes its own). `held`: the reserved ones
-   * that route to the other subscription today (its routing on).
+   * that route to the other subscription today (its routing on). `teamRunsOnly`: see availableTriggers.
    */
-  async function triggerChoices(tenant?: Tenant): Promise<{ offered: NativeTrigger[]; eligible: NativeTrigger[]; reserved: NativeTrigger[]; held: NativeTrigger[] }> {
+  async function triggerChoices(tenant?: Tenant): Promise<{ offered: NativeTrigger[]; eligible: NativeTrigger[]; reserved: NativeTrigger[]; held: NativeTrigger[]; teamRunsOnly: NativeTrigger[] }> {
     const all = await availableTriggers(tenant);
-    const strip = (list: typeof all) => list.map(({ shared: _shared, ...t }) => t);
+    const strip = (list: typeof all) => list.map(({ shared: _shared, forTeamRuns: _forTeamRuns, ...t }) => t);
     const none: NativeHold = { triggers: [], enabled: false };
     // An unreadable hold reserves nothing, and its picks are checked again when it is turned on.
     const hold = d.otherTriggers && tenant ? await d.otherTriggers(tenant.installationId).catch(() => none) : none;
-    const isReserved = (t: (typeof all)[number]) => t.shared && hold.triggers.some((other) => sameNativeTrigger(other, t));
+    const isReserved = (t: (typeof all)[number]) => t.shared && hold.triggers.some((other) => !other.teamRunsOnly && sameNativeTrigger(other, t));
     const reserved = strip(all.filter(isReserved));
-    return { offered: strip(all.filter((t) => !isReserved(t))), eligible: strip(all), reserved, held: hold.enabled ? reserved : [] };
+    return { offered: strip(all.filter((t) => !isReserved(t))), eligible: strip(all), reserved, held: hold.enabled ? reserved : [], teamRunsOnly: strip(all.filter((t) => t.forTeamRuns)) };
   }
 
   /**
@@ -174,7 +179,7 @@ export function createNativeSettingsService(d: {
       enabled: mode.enabled,
       managed: Boolean(d.managed && r !== d.route),
       browserLogin: Boolean(r === d.route ? d.loginGrant : d.managed) && membership?.summary?.role === 'owner' && membership?.tenant?.status === 'active',
-      triggers: mode.triggers ?? legacyNativeTriggers(r),
+      triggers: mode.triggers?.map(({ teamRunsOnly: _teamRunsOnly, ...t }) => t) ?? legacyNativeTriggers(r),
       // Claude's page: every Claude workflow uses the subscription, less these (route.ts, claudeTakes).
       ...(provider === 'claude' ? { all: mode.all === true, excluded: mode.excluded ?? [] } : {}),
       // Claude's page lists every Claude trigger, marking those whose Codex workflows the ChatGPT
@@ -182,7 +187,13 @@ export function createNativeSettingsService(d: {
       availableTriggers: provider === 'claude' ? available.eligible : available.offered,
       // `codexHeld`: Codex's workflows there run on the ChatGPT plan now; `codexSaved`: chosen on the
       // ChatGPT page, held for it even while its routing is off, so Claude's picks cannot take them.
-      ...(provider === 'claude' ? { codexHeld: available.held, codexSaved: available.reserved } : {}),
+      ...(provider === 'claude' ? { codexHeld: available.held, codexSaved: available.reserved } : {
+        // As saved, for a pick; as it would be saved, for the rest.
+        teamRunsOnly: available.offered.filter((t) => {
+          const saved = mode.triggers?.find((pick) => sameNativeTrigger(pick, t));
+          return saved ? saved.teamRunsOnly === true : available.teamRunsOnly.some((only) => sameNativeTrigger(only, t));
+        }),
+      }),
       repository: r.repository,
       labels: r.labels,
       worker: worker ? {
@@ -309,7 +320,7 @@ export function createNativeSettingsService(d: {
       const unique = (list: NativeTrigger[]) => list.filter((item, index) => list.findIndex((trigger) => sameNativeTrigger(trigger, item)) === index);
       const firstChoice = provider === 'claude' && enabled && !selection && !everyWorkflow && !mode.all && mode.triggers === undefined && legacyNativeTriggers(r).length === 0;
       const all = everyWorkflow ? true : selection ? false : mode.all === true || firstChoice;
-      const triggers = all ? undefined : selection ? unique(selection) : mode.triggers;
+      let triggers = all ? undefined : selection ? unique(selection) : mode.triggers;
       const excluded = everyWorkflow ? unique(everyWorkflow.excluded) : mode.excluded ?? [];
       if (selection || everyWorkflow) {
         const choices = await triggerChoices(context.tenant);
@@ -320,6 +331,15 @@ export function createNativeSettingsService(d: {
         const excludable = within(choices.eligible);
         if (selection?.some((item) => !offered(item))) {
           throw new FlowError('invalid_settings', 409, 'Choose triggers from reachable repositories in the active configuration');
+        }
+        // A pick saved for ordinary jobs stays one though its workflow runs no Codex now: pull requests
+        // it started may still be open, and dispatch keeps those off an API key.
+        if (selection && provider === 'codex') {
+          triggers = triggers!.map(({ repositoryId, repository, label }) => {
+            const t = { repositoryId, repository, label };
+            const only = choices.teamRunsOnly.some((x) => sameNativeTrigger(x, t)) && !mode.triggers?.some((x) => !x.teamRunsOnly && sameNativeTrigger(x, t));
+            return only ? { ...t, teamRunsOnly: true as const } : t;
+          });
         }
         // An exclusion already saved may name a trigger since unpublished: it is kept, never refused.
         if (everyWorkflow?.excluded.some((item) => !excludable(item) && !(mode.excluded ?? []).some((kept) => sameNativeTrigger(kept, item)))) {
@@ -334,7 +354,7 @@ export function createNativeSettingsService(d: {
       // label, and only Claude's would run, so say which and how to settle it rather than enable.
       if (enabled && !selection && !all && triggers?.length) {
         const { reserved } = await triggerChoices(context.tenant);
-        const clash = triggers.filter((t) => reserved.some((other) => sameNativeTrigger(other, t)));
+        const clash = triggers.filter((t) => !t.teamRunsOnly && reserved.some((other) => sameNativeTrigger(other, t)));
         if (clash.length) {
           const other = provider === 'claude' ? 'ChatGPT' : 'Claude';
           throw new FlowError('invalid_settings', 409, `${clash.map((t) => `${t.repository} · ${t.label}`).join(', ')} ${clash.length > 1 ? 'are' : 'is'} also chosen on the ${other} page. Clear ${clash.length > 1 ? 'them' : 'it'} there or here, then turn this subscription on.`);

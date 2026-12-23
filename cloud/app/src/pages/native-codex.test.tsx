@@ -28,6 +28,13 @@ function show(api: ReturnType<typeof fakeApi>, path = '/installations/55/codex')
 const focus = () => act(async () => { window.dispatchEvent(new Event('focus')); });
 
 describe('Connect ChatGPT', () => {
+  it('offers a trigger whose own workflow runs no Codex, marked as for team runs only', async () => {
+    const bench = { ...trigger, label: 'bench' };
+    show(fakeApi({ nativeCodex: async () => ({ ...signedOut, availableTriggers: [trigger, bench], teamRunsOnly: [bench] }) }));
+    expect(await screen.findByRole('checkbox', { name: 'acme/web · bench (team runs only)' })).toBeEnabled();
+    expect(screen.getByRole('checkbox', { name: 'acme/web · updraft' })).toBeEnabled();
+  });
+
   it('connects through the Codex API only and opens the private device-code frame', async () => {
     const user = userEvent.setup();
     let current: NativeClaudeView = signedOut;

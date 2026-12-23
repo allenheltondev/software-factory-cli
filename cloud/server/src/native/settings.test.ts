@@ -225,7 +225,35 @@ describe('Claude subscription mode in the installation app', () => {
     configContext.mockResolvedValue({});
   });
 
-  it('offers a Codex page only Codex workflow triggers, never one Claude\'s subscription holds (#125)', async () => {
+  it('saves a pick as for team runs only while its workflow runs no Codex, and never narrows an ordinary one', async () => {
+    const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
+    member.mockResolvedValue({ tenant, summary: { role: 'owner' } });
+    configContext.mockResolvedValue({ tenant, repositories: [{ id: 9 }] });
+    let keys = ['ANTHROPIC_API_KEY'];
+    let saved: Awaited<ReturnType<NativeModeStore['snapshot']>> = { enabled: false, revision: 0 };
+    const kept: NativeModeStore = { ...mode, snapshot: async () => saved,
+      setEnabled: async (_, __, on, next) => { saved = { ...saved, enabled: on, ...(next.triggers ? { triggers: next.triggers } : {}) }; return true; } };
+    const api = createNativeSettingsService({ github, mode: kept, workers, now: () => now, provider: 'codex',
+      store: { getConfigVersion: (async () => ({ dispatch: { repositories: { 'acme/web': { id: 9, keys, triggers: [{ label: 'updraft' }] } } } })) as never },
+      managed: { route: async () => ({ ...route, workerId: 'managed-55' }), start: async () => {}, sessions: { get: async () => undefined }, grant: () => undefined } });
+    const pick = { repositoryId: 9, repository: 'acme/web', label: 'updraft' };
+    // The view gives picks back as the API takes them.
+    expect(await api.update(caller, 55, true, [pick])).toMatchObject({ triggers: [pick], teamRunsOnly: [pick] });
+    expect(saved.triggers).toEqual([{ ...pick, teamRunsOnly: true }]);
+    // The workflow gains Codex: still for team runs only, and said so, until the list is saved again.
+    keys = ['CODEX_API_KEY'];
+    expect(await api.view(caller, 55)).toMatchObject({ teamRunsOnly: [pick] });
+    expect(await api.update(caller, 55, true, [pick])).toMatchObject({ teamRunsOnly: [] });
+    expect(saved.triggers).toEqual([pick]);
+    // It loses Codex again: pull requests it started on the plan may be open, so it stays an ordinary pick.
+    keys = ['ANTHROPIC_API_KEY'];
+    await api.update(caller, 55, true, [pick]);
+    expect(saved.triggers).toEqual([pick]);
+    member.mockResolvedValue(undefined);
+    configContext.mockResolvedValue({});
+  });
+
+  it('offers a Codex page every published trigger but one Claude\'s subscription holds, marking those only a team run brings Codex to (#125, #268)', async () => {
     const tenant = { installationId: 55, activeConfigVersion: 3, status: 'active' };
     const codexRoute: NativeRoute = { installationId: 55, workerId: 'managed-codex-55', microvmId: 'mvm-codex', imageVersion: '4', generation: 'g',
       controlSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:updraft/native-workers/root' };
@@ -237,12 +265,13 @@ describe('Claude subscription mode in the installation app', () => {
       'acme/both': { id: 10, keys: ['ANTHROPIC_API_KEY', 'CODEX_API_KEY'], triggers: [{ label: 'updraft' }, { label: 'review', keys: ['CODEX_API_KEY'] }] },
     } } });
     const claudeHolds = [{ repository: 'acme/both', repositoryId: 10, label: 'updraft' }];
+    const benchmarkOnly = { repository: 'acme/claude', repositoryId: 9, label: 'updraft' };
     const grant = vi.fn(() => async () => ({ url: 'wss://worker.on.aws/codex-login', token: 'sample', port: 8082 }));
     const service = createNativeSettingsService({ github, mode, workers, store: { getConfigVersion }, now: () => now, provider: 'codex',
       otherTriggers: async () => ({ triggers: claudeHolds, enabled: true }),
       managed: { route: async () => codexRoute, start: async () => {}, sessions: { get: async () => undefined }, grant } });
     const view = await service.view(caller, 55);
-    expect(view).toMatchObject({ provider: 'codex', managed: true, availableTriggers: [{ repository: 'acme/both', repositoryId: 10, label: 'review' }],
+    expect(view).toMatchObject({ provider: 'codex', managed: true, availableTriggers: [benchmarkOnly, { repository: 'acme/both', repositoryId: 10, label: 'review' }], teamRunsOnly: [benchmarkOnly],
       worker: { status: 'auth-required', online: true } });
     // Sanitized status only: nothing about the login itself.
     expect(JSON.stringify(view)).not.toMatch(/token|auth\.json|device/i);
