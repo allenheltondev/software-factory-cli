@@ -29,6 +29,7 @@ minute), and **Revoke** refuses it at once. Up to 10 keys per installation.
 | Route | Scope |
 | --- | --- |
 | `GET /api/team-runs/catalog` | `team-runs:read` |
+| `GET /api/team-runs/jobs/{jobId}` | `team-runs:read` |
 | `POST /api/team-runs` | `team-runs:start` |
 
 ```http
@@ -203,6 +204,21 @@ commit and runs its own tests on it, outside Updraft. A job that opened no pull 
 **Keep grading material out of reach.** Hidden tests and reference solutions belong in a
 repository this installation's GitHub App cannot read. A job's agents work with the
 installation's token, so anything that token can fetch is not hidden from them.
+
+## How a job went
+
+`GET /api/team-runs/jobs/{jobId}`, with a key that has `team-runs:read`, answers for one job by the
+`jobId` its team run was given:
+- `{ "status": 200, "jobId", "state": "running" }` until it finishes;
+- `{ "status": 200, "jobId", "state": "finished", "job": {...} }` after: `job` is exactly the detail of its
+  Job Finished event;
+- `404 job_not_found` for any other id: one of another installation, a job that is no team run, or a
+  job whose summary has expired (they are kept 30 days).
+
+It reads only, and works whether or not the installation publishes Job Finished events
+([cloud/README.md](../cloud/README.md#job-finished-events-v1)): that setting decides what goes on the
+account's event bus, and this answers only a holder of the installation's own key about team runs.
+A caller that missed an event asks here.
 
 ## The catalog
 

@@ -8,7 +8,7 @@ type Api = Pick<ApiClient, 'teamRunKeys' | 'createTeamRunKey' | 'revokeTeamRunKe
 type Load = { state: 'loading' } | { state: 'ok'; view: TeamRunKeysView } | { state: 'error'; message: string };
 
 const SCOPE_HELP: Record<TeamRunScope, string> = {
-  'team-runs:read': 'GET /api/team-runs/catalog',
+  'team-runs:read': 'GET /api/team-runs/catalog and /api/team-runs/jobs/:jobId',
   'team-runs:start': 'POST /api/team-runs',
 };
 

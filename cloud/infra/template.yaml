@@ -737,6 +737,8 @@ Resources:
           JOB_IMAGE_ARN: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${AWS::StackName}-job
           JOB_IMAGE_VERSION_PARAMETER: !Sub /updraft/${AWS::StackName}/job-image-version
           EXECUTION_ROLE_ARN: !GetAtt MicrovmExecutionRole.Arn
+          # A team run job is answered under the stack name its Job Finished event carries (team-runs/job-status.ts).
+          STACK_NAME: !Ref AWS::StackName
           NATIVE_WORKER_ROUTE: !Ref NativeWorkerRoute
           NATIVE_MANAGED_IMAGE_ARN: !If [ManagedClaude, !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:microvm-image:${ManagedClaudeImageName}', ""]
           NATIVE_MANAGED_IMAGE_VERSION: !Ref ManagedClaudeImageVersion
@@ -842,6 +844,15 @@ Resources:
           Properties:
             RestApiId: !Ref UpdraftApi
             Path: /api/team-runs/catalog
+            Method: get
+            Auth:
+              Authorizer: NONE
+        # How one team run job went (server/src/team-runs/job-status.ts).
+        TeamRunJob:
+          Type: Api
+          Properties:
+            RestApiId: !Ref UpdraftApi
+            Path: /api/team-runs/jobs/{jobId}
             Method: get
             Auth:
               Authorizer: NONE

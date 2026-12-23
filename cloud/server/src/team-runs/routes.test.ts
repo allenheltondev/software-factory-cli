@@ -33,7 +33,7 @@ describe('team run routes (#241)', () => {
   });
 
   it('checks the key on every team run route', async () => {
-    for (const [resource, method] of [['/api/team-runs/catalog', 'GET'], ['/api/team-runs', 'POST']] as const) {
+    for (const [resource, method] of [['/api/team-runs/catalog', 'GET'], ['/api/team-runs/jobs/{jobId}', 'GET'], ['/api/team-runs', 'POST']] as const) {
       const res = await handler(event(resource, method));
       expect(res.statusCode).toBe(401);
       expect(JSON.parse(res.body)).toEqual({ disposition: 'unauthorized' });
