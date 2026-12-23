@@ -335,6 +335,7 @@ describe('team run admission, Codex on the ChatGPT plan', () => {
     const { availableTriggers: offered } = await settings.view(caller, 55) as { availableTriggers: (typeof LABEL)[] };
     expect(offered).toEqual([LABEL]);
     expect(await settings.update(caller, 55, true, offered)).toMatchObject({ enabled: true, triggers: [LABEL], teamRunsOnly: [LABEL] });
+    expect(saved.triggers).toEqual([{ ...LABEL, teamRunsOnly: true }]);
     const [cell] = await run();
     expect(await store.getJob(cell!.jobId!)).toMatchObject({ native: { logins: ['codex'] }, agentKeys: ['MISTRAL_API_KEY'] });
   });

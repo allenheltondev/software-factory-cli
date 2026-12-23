@@ -65,6 +65,26 @@ describe('Codex subscription routing', () => {
     };
   });
 
+  it('ignores a pick for team runs only in ordinary work: its issues, and pull requests whose job is no longer kept (#268)', async () => {
+    const version = await store.createConfigVersion(55, { sha256: 'loop', files: [], publishedBy: 's', publishedAt: '', dispatch: dispatchRules({
+      dispatch: { allowedActors: ['pat'] }, repositories: { 'acme/web': { id: 9, review: true, revise: true, workflows: [{ trigger: { label: 'updraft' } }] } },
+    }, { keysFor: () => ['CODEX_API_KEY'] }) });
+    await store.markConfigReady(55, version as number);
+    await store.activateConfig(55, version as number);
+    await store.putAgentKeyMeta(55, { name: 'CODEX_API_KEY', updatedAt: 't', updatedBy: 'pat' });
+    const payload = { action: 'submitted', review: { state: 'changes_requested' }, pull_request: { number: 40, head: { ref: 'updraft/issue-12-job_abc' } }, sender: { login: 'pat' }, repository: { id: 9, full_name: 'acme/web' } };
+    const orphan = (deliveryId: string) => ({ installationId: 55, deliveryId, eventName: 'pull_request_review', body: JSON.stringify(payload), payload }) as LaunchRequest;
+    // An ordinary pick may have started it on the plan: refused, never moved to the key.
+    deps.resolveCodex = async () => binding('codex');
+    expect(await createLauncher(deps)(orphan('pr-1'))).toMatchObject({ disposition: 'not_dispatched', reason: 'native_workflow_unknown' });
+    deps.resolveCodex = async () => binding('codex', { triggers: [{ ...trigger, teamRunsOnly: true as const }] as never });
+    expect(await createLauncher(deps)(orphan('pr-2'))).toMatchObject({ disposition: 'launched' });
+    const issue = await createLauncher(deps)(request());
+    expect(issue).toMatchObject({ disposition: 'launched' });
+    expect((await store.getJob(issue.jobId!))!).toMatchObject({ agentKeys: ['CODEX_API_KEY'] });
+    expect((await store.getJob(issue.jobId!))!.native).toBeUndefined();
+  });
+
   it('runs a Codex workflow on the shared session with no Codex key set, and hands the job no CODEX_API_KEY', async () => {
     await publish(['CODEX_API_KEY', 'KIRO_API_KEY']);
     await store.putAgentKeyMeta(55, { name: 'KIRO_API_KEY', updatedAt: 't', updatedBy: 'pat' });

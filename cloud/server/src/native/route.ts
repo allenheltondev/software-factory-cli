@@ -8,6 +8,12 @@ export interface NativeTrigger {
   repositoryId: number;
   repository: string;
   label: string;
+  /**
+   * Codex's saved picks only: chosen while the label's own workflow ran no Codex, so for team runs that
+   * bring it (settings.ts). It never routes an ordinary job, even once the workflow gains Codex, until
+   * the list is saved again: so no ordinary pull request can have started on the plan through it.
+   */
+  teamRunsOnly?: true;
 }
 
 /** Operator-pinned worker identity. Older deployments may also have a static trigger allowlist. */

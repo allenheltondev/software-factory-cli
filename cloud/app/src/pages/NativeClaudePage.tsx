@@ -858,7 +858,7 @@ function SubscriptionConnectionPage({ api, source, provider: t, section }: { api
                           <span>
                             {trigger.repository} · {trigger.label}
                             {!available.has(key) && ' (no longer published)'}
-                            {teamRunsOnly.has(key) && ' (team runs only: its own workflow runs no Codex)'}
+                            {teamRunsOnly.has(key) && ' (team runs only)'}
                             {available.has(key) &&
                               (routing.all
                                 ? codexHeld.has(key) && ' · its Codex workflows use the ChatGPT plan'

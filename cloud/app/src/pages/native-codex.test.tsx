@@ -31,7 +31,7 @@ describe('Connect ChatGPT', () => {
   it('offers a trigger whose own workflow runs no Codex, marked as for team runs only', async () => {
     const bench = { ...trigger, label: 'bench' };
     show(fakeApi({ nativeCodex: async () => ({ ...signedOut, availableTriggers: [trigger, bench], teamRunsOnly: [bench] }) }));
-    expect(await screen.findByRole('checkbox', { name: 'acme/web · bench (team runs only: its own workflow runs no Codex)' })).toBeEnabled();
+    expect(await screen.findByRole('checkbox', { name: 'acme/web · bench (team runs only)' })).toBeEnabled();
     expect(screen.getByRole('checkbox', { name: 'acme/web · updraft' })).toBeEnabled();
   });
 

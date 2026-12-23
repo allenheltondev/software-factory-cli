@@ -534,7 +534,8 @@ export function createLauncher(deps: LaunchDeps) {
         log({ delivery: req.deliveryId, installationId: req.installationId, warning: 'codex routing unavailable', name: (err as Error)?.name ?? 'error' });
       }
     }
-    const codexTriggers = codexMode?.triggers ?? [];
+    // A pick for team runs only routes no ordinary job, nor says an ordinary pull request may be Codex's.
+    const codexTriggers = (codexMode?.triggers ?? []).filter((t) => teamRun || !t.teamRunsOnly);
     let workerId = req.retryRuntime?.workerId;
     // The logins pinned work keeps: its origin's (a console retry's job, a pull request's opener).
     let pinnedLogins: NativeProvider[] | undefined = req.retryRuntime?.logins ? orderLogins(req.retryRuntime.logins) : undefined;
