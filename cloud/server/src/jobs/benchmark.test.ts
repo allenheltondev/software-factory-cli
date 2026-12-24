@@ -16,13 +16,15 @@ it('keeps review attempts separate from verdicts and queue time separate from ex
   ]);
   expect(benchmark({ ...job, detail: { steps, loop: { reviews: 0, rounds: 0 } } })).toMatchObject({
     queue_wait_seconds: 3600, run_duration_seconds: 120, files_changed: 2, additions: 8, deletions: 1, commits: 1,
-    tool_calls: null, review_cycles: 2, no_submission_reason: null,
+    tool_calls: null, review_attempts: 2, review_cycles: 0, revision_rounds: 0, no_submission_reason: null,
     steps: [{ tool_calls: null }, { model: 'gpt-5', failure_reason: 'auth' }, { failure_reason: 'usage_cap' }],
   });
 });
 
 it.each([
-  ['failed', 'usage limit exceeded', 'usage_cap'],
+  ['failed', 'Quota exceeded. Check your plan and billing details.', 'billing'],
+  ['failed', '429: insufficient_quota', 'billing'],
+  ['failed', "You've hit your usage limit", 'usage_cap'],
   ['failed', 'exit 1', 'agent_failure'],
   ['succeeded', undefined, 'publication_skipped'],
 ])('reports missing publication for %s %s', (outcome, error, expected) => {

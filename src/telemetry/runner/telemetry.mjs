@@ -1106,9 +1106,11 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     }
     // Classify the CLI's error without retaining provider text or request content.
     if (ev.type === 'turn.failed' || ev.type === 'error' || ev.item?.type === 'error') {
-      const message = ev.error?.message ?? ev.message ?? ev.item?.message;
-      if (typeof message === 'string') {
-        if (/unauthorized|authentication|invalid api key|not logged in|\b401\b/i.test(message)) summary.failureReason = 'auth';
+      const message = ev.error?.message ?? ev.message ?? ev.item?.message ?? '';
+      if (ev.error?.code === 'insufficient_quota') summary.failureReason = 'billing';
+      if (typeof message === 'string' && summary.failureReason !== 'billing') {
+        if (/\binsufficient_quota\b|\bquota\b.*\bcheck your plan and billing\b/i.test(message)) summary.failureReason = 'billing';
+        else if (/unauthorized|authentication|invalid api key|not logged in|\b401\b/i.test(message)) summary.failureReason = 'auth';
         else if (/quota|usage (cap|limit)|rate.limit|out of credits|\b429\b/i.test(message)) summary.failureReason = 'usage_cap';
       }
     }

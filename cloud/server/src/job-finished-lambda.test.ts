@@ -139,10 +139,10 @@ describe('quality signals', () => {
   const checks = { errors: 0, warnings: 4 };
   const withQuality = (quality: Record<string, Attribute>): SummaryItem => ({ ...row, detail: { M: { ...row.detail.M, quality: { M: quality } } } });
 
-  it('publishes an old job with no quality data exactly as before', () => {
+  it('publishes null timings and no quality data for an old job', () => {
     expect(JSON.stringify(jobFinishedDetail(row, 'test'))).toBe(
       '{"schemaVersion":1,"stack":"test","tenantId":"42","jobId":"job_example","kind":"implement","repository":"example/repo","issue":17,'
-      + `"createdAt":"${time}","finishedAt":"${time}","status":"finished","outcome":"succeeded",`
+      + `"createdAt":"${time}","finishedAt":"${time}","queueWaitSeconds":null,"runSeconds":null,"reviewAttempts":0,"status":"finished","outcome":"succeeded",`
       + '"steps":[{"kind":"implement","model":"model-1","modelSource":"response","usage":{"inputTokens":123}}],"retriedAs":null}',
     );
     expect(jobFinishedDetail(row, 'test')).not.toHaveProperty('quality');
@@ -184,6 +184,33 @@ describe('quality signals', () => {
       return jobFinishedDetail({ ...row, detail: toAttribute(kept) }, 'test');
     };
 
+    it('publishes Nimbus timing and PR metrics and separates attempts from verdicts', async () => {
+      const kept = brokerFinishDetail({ repository: 'example/repo' }, {
+        prUrl: 'https://github.com/example/repo/pull/9',
+        loop: { rounds: 1, reviews: 1 },
+        steps: [
+          { kind: 'implement', change: { files: 9 } },
+          { kind: 'review', outcome: 'succeeded' },
+          { kind: 'revision', change: { files: 2, insertions: 12, deletions: 4, commits: 3 } },
+          { kind: 'review', outcome: 'failed', failureReason: 'billing', error: 'private' },
+        ],
+      });
+      const image = { ...row, startedAt: { S: '2026-11-24T00:01:00Z' }, finishedAt: { S: '2026-11-24T00:01:42.500Z' }, detail: toAttribute(kept) };
+      const jobs = await enrichFinishedJobs([{ ...record, dynamodb: { ...record.dynamodb, NewImage: image } }], 'test', async () => true);
+      expect(jobs).toHaveLength(1);
+      await publishFinishedJobs(jobs, async ([entry]) => {
+        const event = JSON.parse(entry!.Detail);
+        expect(event).toMatchObject({
+          queueWaitSeconds: 60, runSeconds: 42.5, reviewAttempts: 2, loop: { reviews: 1, rounds: 1 },
+          pr: { filesChanged: 2, additions: 12, deletions: 4, commits: 3 },
+        });
+        expect(event.steps[3].failureReason).toBe('billing');
+        expect(entry!.Detail).not.toContain('private');
+        return {};
+      });
+      expect(jobFinishedDetail(row, 'test')).toMatchObject({ queueWaitSeconds: null, runSeconds: null });
+    });
+
     it('carries all four parts, and nothing the runner sent beside them (an old hiddenTests)', () => {
       expect(published({ quality: { acceptance, findings, tests, checks }, hiddenTests: { status: 'passed', total: 1 } })?.quality)
         .toEqual({ acceptance, findings, tests, checks });
@@ -223,7 +250,7 @@ describe('pr.headSha (#244)', () => {
   });
 
   it('omits it when the job recorded no head', () => {
-    expect(jobFinishedDetail(withPr({}), 'test')?.pr).toEqual({ url: prUrl, number: 9 });
+    expect(jobFinishedDetail(withPr({}), 'test')?.pr).toEqual({ url: prUrl, number: 9, filesChanged: null, additions: null, deletions: null, commits: null });
   });
 
   it('is kept by the broker only as 40 lowercase hex, and only with the pull request', () => {

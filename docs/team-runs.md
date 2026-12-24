@@ -241,6 +241,13 @@ are in `steps`. The review's counts are in `quality.acceptance` and `quality.fin
 team run job's review also scores the code on the rubric (`quality.rubric`: `implementation`,
 `tests`, `security`, `conventions`, 0 to 4 each).
 
+Both the event and the finished job status include `queueWaitSeconds` from launch to runner
+start and `runSeconds` from runner start to finish. Missing timestamps give null intervals.
+`reviewAttempts` counts this job’s reviewer steps, including failures and deferrals. Use
+`loop.reviews` for recorded verdicts and `loop.rounds` for revision rounds.
+`pr.filesChanged`, `pr.additions`, `pr.deletions` and `pr.commits` describe the last writer’s
+diff against its base, including tracked working tree changes. Unknown counts are null.
+
 `pr.headSha` is the pull request head the job left. A harness that grades the work fetches that
 commit and runs its own tests on it, outside Updraft. A job that opened no pull request has no
 `pr`.

@@ -49,7 +49,7 @@ export interface JobStep {
   model?: string;
   effort?: string;
   modelSource?: 'configured' | 'response';
-  failureReason?: 'usage_cap' | 'auth';
+  failureReason?: 'usage_cap' | 'billing' | 'auth';
   measuredTools?: boolean;
   change?: { files?: number; insertions?: number; deletions?: number; commits?: number };
   usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; costUsd?: number; toolCalls?: number; toolErrors?: number; durationMs?: number };
@@ -149,7 +149,7 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
     if (typeof r.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+[\]-]{0,127}$/.test(r.model)) step.model = r.model;
     if (typeof r.effort === 'string' && AGENT.test(r.effort)) step.effort = r.effort;
     if (step.model && (r.modelSource === 'configured' || r.modelSource === 'response')) step.modelSource = r.modelSource;
-    if (r.failureReason === 'auth' || r.failureReason === 'usage_cap') step.failureReason = r.failureReason;
+    if (r.failureReason === 'billing' || r.failureReason === 'auth' || r.failureReason === 'usage_cap') step.failureReason = r.failureReason;
     if (r.measuredTools === true) step.measuredTools = true;
     if (r.change && typeof r.change === 'object') {
       const change: NonNullable<JobStep['change']> = {};

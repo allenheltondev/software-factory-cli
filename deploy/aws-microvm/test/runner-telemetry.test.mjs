@@ -1262,14 +1262,18 @@ describe('benchmark observations', () => {
   });
 });
 
-it('retains the Codex reviewer model and only a failure category from stream errors', async () => {
+it.each([
+  ['Quota exceeded. Check your plan and billing details.', 'billing'],
+  ['429: insufficient_quota', 'billing'],
+  ["You've hit your usage limit", 'usage_cap'],
+])('retains the Codex reviewer model and classifies %s', async (message, category) => {
   const t = setup();
   await t.step('run_1', [header({ adapter: 'codex', kind: 'review' }),
     '{"type":"turn.started","model":"review-model"}',
-    '{"type":"turn.failed","error":{"message":"quota exceeded private-text"}}',
+    JSON.stringify({ type: 'turn.failed', error: { message: message + ' private-text' } }),
     '---- end of agent output ----', 'outcome: failed', ''].join('\n'), 100);
   const telemetry = await t.tracer.stop({ outcome: 'failed' });
   const detail = finishDetail({ summary: { jobId: 'job_ev9001', kind: 'review', outcome: 'failed', runId: 'run_1' }, telemetry });
-  expect(detail.steps[0]).toMatchObject({ model: 'review-model', failureReason: 'usage_cap' });
+  expect(detail.steps[0]).toMatchObject({ model: 'review-model', failureReason: category });
   expect(JSON.stringify(detail.steps)).not.toContain('private-text');
 });
