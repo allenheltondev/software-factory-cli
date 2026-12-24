@@ -1,3 +1,4 @@
+import { benchmark } from '../jobs/benchmark.js';
 import { JOB_PERMISSIONS } from '../broker/broker.js';
 import type { Caller } from '../caller.js';
 import { FlowError, type GitHubFlows, type TenantSummary } from '../flows/github.js';
@@ -59,6 +60,7 @@ export interface JobView extends Omit<JobSummary, 'status'> {
   status: JobSummary['status'] | 'queued';
   /** Its time in the admission queue, when it waited there (before it started, or instead). */
   queue?: QueueView;
+  benchmark?: ReturnType<typeof benchmark>;
   /**
    * When it was launched: for a subscription job, when it was queued on the worker. `startedAt` is
    * when its runner started, `queuedSeconds` the time between (so far, while it waits), and
@@ -547,7 +549,8 @@ export function createStatusService({ store, github, agentKeys, readLog, request
       const conversation = recent.filter((j) => j.jobId !== job.jobId && conversationOf(j) === conversationId).map((j) => view(j, settings.t, settings.unavailable));
       const progress = await progressOf(installationId, [job]);
       const execution = requestStop && member.summary.role === 'owner' ? await store.getJob(jobId) : null;
-      return { job: { ...view(job, settings.t, settings.unavailable), ...progress.get(job.jobId), ...(entry ? { queue: queueView(entry, now()) } : {}), canResume: member.summary.role === 'owner' && job.stop?.confirmedAt !== undefined && job.stop.resumedAt === undefined && job.stop.paused?.length !== 0,
+      const live = progress.get(job.jobId);
+      return { job: { ...view(job, settings.t, settings.unavailable), ...live, benchmark: benchmark({ ...job, ...live }), ...(entry ? { queue: queueView(entry, now()) } : {}), canResume: member.summary.role === 'owner' && job.stop?.confirmedAt !== undefined && job.stop.resumedAt === undefined && job.stop.paused?.length !== 0,
         canStop: !!requestStop && member.summary.role === 'owner' && (job.status !== 'finished' || !!job.stop && (job.stop.confirmedAt === undefined || !!job.stop.error) || !!execution && execution.releasedAt === undefined) }, deliveries, conversation };
     },
 

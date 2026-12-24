@@ -650,6 +650,9 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
   let responseModel;
   let hasTokenUsage = false;
   let vibeUsage;
+  let reportedCalls;
+  let reportedErrors;
+  let streamObserved = false;
   /** When the run's first line was read: its preparation (prompt, worktree) starts then. */
   let firstAt = null;
   let prepareSpan = null;
@@ -1098,6 +1101,17 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
   }
 
   function onCodex(ev, at) {
+    if (ev.type === 'thread.started' || ev.type === 'turn.started' || ev.type === 'turn.completed') {
+      if (typeof ev.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+_-]{0,127}$/.test(ev.model)) responseModel = ev.model;
+    }
+    // Classify the CLI's error without retaining provider text or request content.
+    if (ev.type === 'turn.failed' || ev.type === 'error' || ev.item?.type === 'error') {
+      const message = ev.error?.message ?? ev.message ?? ev.item?.message;
+      if (typeof message === 'string') {
+        if (/unauthorized|authentication|invalid api key|not logged in|\b401\b/i.test(message)) summary.failureReason = 'auth';
+        else if (/quota|usage (cap|limit)|rate.limit|out of credits|\b429\b/i.test(message)) summary.failureReason = 'usage_cap';
+      }
+    }
     if (ev.type === 'thread.started' && agentSpan) {
       agentSpan.attributes['gen_ai.agent.id'] = typeof ev.thread_id === 'string' ? ev.thread_id : undefined;
       return;
@@ -1268,11 +1282,12 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     if ((m = /^ {2}commits since base: (\d+)/.exec(line))) change.commits = Number(m[1]);
     else if ((m = /^ {2}changed files \(.*\): (\d+)$/.exec(line))) {
       change.files = Number(m[1]);
+      if (change.files === 0) change.insertions = change.deletions = 0;
       summarySection = 'stat';
-    } else if (summarySection === 'stat' && (m = /^ {2}(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/.exec(line))) {
+    } else if (summarySection === 'stat' && (m = /^ {2,4}(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/.exec(line))) {
       change.insertions = Number(m[2] ?? 0);
       change.deletions = Number(m[3] ?? 0);
-    } else if (summarySection === 'stat' && (m = /^ {2}(\S.*?)\s+\|\s+(\d+|Bin)\b/.exec(line))) {
+    } else if (summarySection === 'stat' && (m = /^ {2,4}(\S.*?)\s+\|\s+(\d+|Bin)\b/.exec(line))) {
       const lines = m[2] === 'Bin' ? 0 : Number(m[2]);
       if (change.paths.length < 50) change.paths.push(m[1].slice(0, 512));
       if (isTestPath(m[1])) {
@@ -1324,6 +1339,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         const cost = Number.isFinite(data.costUsd) && data.costUsd >= 0 ? data.costUsd : undefined;
         const input = count(data.inputTokens);
         const output = count(data.outputTokens);
+        reportedCalls = count(data.toolCalls);
+        reportedErrors = count(data.toolErrors);
         vibeUsage = {
           'gen_ai.usage.input_tokens': input,
           'gen_ai.usage.output_tokens': output,
@@ -1541,6 +1558,24 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       if (phase === 'agent' && isJsonLine(line)) {
         const ev = parseJson(line);
         if (!ev || typeof ev.type !== 'string') return;
+        // Kiro defaults to plain text. Only read explicit structured run totals.
+        if (h.adapter === 'kiro') {
+          if (!['completion', 'result', 'error'].includes(ev.type)) return;
+          const model = ev.model ?? ev.model_id;
+          if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+_-]{0,127}$/.test(model)) responseModel = model;
+          const count = (v) => Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+          const u = ev.usage ?? {};
+          reportedCalls = count(ev.tool_calls ?? u.tool_calls);
+          reportedErrors = count(ev.tool_errors ?? u.tool_errors);
+          summary.inputTokens = count(u.input_tokens);
+          summary.outputTokens = count(u.output_tokens);
+          hasTokenUsage = summary.inputTokens !== undefined || summary.outputTokens !== undefined;
+          const cost = ev.total_cost_usd ?? ev.cost_usd ?? u.cost_usd;
+          if (Number.isFinite(cost) && cost >= 0) summary.costUsd = cost;
+          return;
+        }
+        if (h.adapter === 'vibe') return;
+        streamObserved ||= ['assistant', 'result', 'turn.completed', 'item.completed'].includes(ev.type);
         if (h.adapter === 'codex' || ev.type.includes('.')) onCodex(ev, at);
         else onClaude(ev, at);
         return;
@@ -1575,13 +1610,13 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
           // Input tokens served from the provider's prompt cache: part of inputTokens, not added to it.
           cachedInputTokens: hasTokenUsage ? ((vibeUsage ? vibeUsage['gen_ai.usage.cache_read.input_tokens'] : summary.cachedInputTokens) ?? undefined) : undefined,
           costUsd: summary.costUsd ?? undefined,
-          toolCalls: summary.tools,
-          toolErrors: summary.toolErrors,
+          toolCalls: streamObserved ? summary.tools : reportedCalls,
+          toolErrors: streamObserved ? summary.toolErrors : reportedErrors,
           durationMs: Math.max(0, Math.round((agentSpan.end ?? at) - agentSpan.start)),
         };
         Object.assign(agentSpan.attributes, {
-          'updraft.agent.tool_calls': summary.tools,
-          'updraft.agent.tool_errors': summary.toolErrors,
+          'updraft.agent.tool_calls': summary.usage.toolCalls,
+          'updraft.agent.tool_errors': summary.usage.toolErrors,
           'updraft.agent.compactions': compactions || undefined,
           ...behavior.attributes(agentSpan.start, agentSpan.end ?? at),
           'gen_ai.usage.input_tokens': summary.inputTokens || undefined,
@@ -1956,8 +1991,8 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
         // that did would read as an observed total. Absent otherwise.
         ...(cachedKnown(runSummaries) ? { cachedInputTokens: runSummaries.reduce((n, r) => n + (r.cachedInputTokens ?? 0), 0) } : {}),
         ...(costs.length ? { costUsd: Math.round(costs.reduce((n, r) => n + r.costUsd, 0) * 10_000) / 10_000 } : {}),
-        toolCalls: runSummaries.reduce((n, r) => n + (r.tools ?? 0), 0),
-        toolErrors: runSummaries.reduce((n, r) => n + (r.toolErrors ?? 0), 0),
+        toolCalls: runSummaries.reduce((n, r) => n + (r.usage?.toolCalls ?? 0), 0),
+        toolErrors: runSummaries.reduce((n, r) => n + (r.usage?.toolErrors ?? 0), 0),
         thrashing: runSummaries.some((r) => r.thrashing),
         durationMs: Math.max(0, Math.round(now() - startedAt)),
       };

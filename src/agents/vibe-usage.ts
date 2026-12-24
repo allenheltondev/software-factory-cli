@@ -12,6 +12,8 @@ interface VibeRunUsage {
   usage?: { input_tokens?: unknown; output_tokens?: unknown; cached_input_tokens?: unknown };
   cost_usd?: unknown;
   steps?: unknown;
+  tool_calls?: unknown;
+  tool_errors?: unknown;
 }
 
 async function removeExport(directory: string, log: Pick<Logger, 'warn'>): Promise<void> {
@@ -77,6 +79,8 @@ export async function consumeVibeUsage(directory: string, log: Pick<Logger, 'war
       outputTokens: sum((run) => count(run?.usage?.output_tokens)),
       cacheReadTokens: sum((run) => count(run?.usage?.cached_input_tokens)),
       costUsd: sum((run) => money(run?.cost_usd), money),
+      toolCalls: sum((run) => count(run?.tool_calls)),
+      toolErrors: sum((run) => count(run?.tool_errors)),
       modelSteps: sum((run) => count(run?.steps)),
     };
     if (Object.values(usage).some((value) => value !== undefined)) return `vibe usage: ${JSON.stringify(usage)}`;

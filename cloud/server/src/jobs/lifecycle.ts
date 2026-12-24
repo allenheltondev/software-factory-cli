@@ -49,6 +49,9 @@ export interface JobStep {
   model?: string;
   effort?: string;
   modelSource?: 'configured' | 'response';
+  failureReason?: 'usage_cap' | 'auth';
+  measuredTools?: boolean;
+  change?: { files?: number; insertions?: number; deletions?: number; commits?: number };
   usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; costUsd?: number; toolCalls?: number; toolErrors?: number; durationMs?: number };
   /** How the step ended (succeeded, failed, canceled, superseded, ...). */
   outcome?: string;
@@ -146,6 +149,16 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
     if (typeof r.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+[\]-]{0,127}$/.test(r.model)) step.model = r.model;
     if (typeof r.effort === 'string' && AGENT.test(r.effort)) step.effort = r.effort;
     if (step.model && (r.modelSource === 'configured' || r.modelSource === 'response')) step.modelSource = r.modelSource;
+    if (r.failureReason === 'auth' || r.failureReason === 'usage_cap') step.failureReason = r.failureReason;
+    if (r.measuredTools === true) step.measuredTools = true;
+    if (r.change && typeof r.change === 'object') {
+      const change: NonNullable<JobStep['change']> = {};
+      for (const key of ['files', 'insertions', 'deletions', 'commits'] as const) {
+        const value = count((r.change as Record<string, unknown>)[key], 1_000_000_000);
+        if (value !== undefined) change[key] = value;
+      }
+      if (Object.keys(change).length) step.change = change;
+    }
     if (r.usage && typeof r.usage === 'object') {
       const u = r.usage as Record<string, unknown>;
       const usage: NonNullable<JobStep['usage']> = {};

@@ -902,6 +902,9 @@ export function finishDetail(result) {
       return {
         kind,
         agent: j.agent ?? undefined,
+        ...(run?.change ? { change: run.change } : {}),
+        ...(run?.usage?.toolCalls !== undefined || run?.usage?.toolErrors !== undefined ? { measuredTools: true } : {}),
+        ...(run?.failureReason && (outcome === 'failed' || outcome === 'deferred') ? { failureReason: run.failureReason } : {}),
         // The job's own outcome: the summary's top-level `outcome` is the whole event's (its worst job).
         outcome,
         ...(error ? { error: error.slice(0, STEP_ERROR_CHARS) } : {}),

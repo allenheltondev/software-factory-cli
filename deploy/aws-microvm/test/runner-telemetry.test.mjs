@@ -1236,3 +1236,40 @@ describe('the OTLP exporter', () => {
     expect(exporter.stats).toMatchObject({ exported: 2, failed: 1 });
   });
 });
+
+describe('benchmark observations', () => {
+  it.each([
+    ['kiro', 'Done', '', {}],
+    ['kiro', '{"type":"completion","model_id":"ergo","usage":{"input_tokens":9,"output_tokens":3},"cost_usd":0.02,"tool_calls":4,"tool_errors":1}', '', { inputTokens: 9, outputTokens: 3, costUsd: 0.02, toolCalls: 4, toolErrors: 1 }],
+    ['vibe', 'Done', 'vibe usage: {"modelSteps":2}', {}],
+    ['vibe', 'Done', 'vibe usage: {"toolCalls":3,"toolErrors":0}', { toolCalls: 3, toolErrors: 0 }],
+    ['claude', '{"type":"result","subtype":"success"}', '', { toolCalls: 0, toolErrors: 0 }],
+    ['codex', '{"type":"turn.completed"}', '', { toolCalls: 0, toolErrors: 0 }],
+  ])('%s reads only observed usage from %s %s', async (adapter, output, report, expected) => {
+    const t = setup();
+    await t.step('run_1', [header({ adapter, model: 'configured' }), output, '---- end of agent output ----',
+      'exit: code 0 after 4s', report, 'summary:', '  commits since base: 2', '  changed files (diff): 1',
+      '    1 file changed, 5 insertions(+), 2 deletions(-)', 'outcome: succeeded', ''].join('\n'), 100);
+    const telemetry = await t.tracer.stop({ outcome: 'succeeded' });
+    const [step] = finishDetail({ summary: { event: { name: 'issues' }, jobId: 'job_ev9001', runId: 'run_1' }, telemetry }).steps;
+    expect(step.change).toMatchObject({ files: 1, commits: 2, insertions: 5, deletions: 2 });
+    expect(step.usage.toolCalls).toBe(expected.toolCalls);
+    expect(step.usage.toolErrors).toBe(expected.toolErrors);
+    if (expected.costUsd) {
+      expect(step.model).toBe('ergo');
+      expect(step.usage).toMatchObject(expected);
+    }
+  });
+});
+
+it('retains the Codex reviewer model and only a failure category from stream errors', async () => {
+  const t = setup();
+  await t.step('run_1', [header({ adapter: 'codex', kind: 'review' }),
+    '{"type":"turn.started","model":"review-model"}',
+    '{"type":"turn.failed","error":{"message":"quota exceeded private-text"}}',
+    '---- end of agent output ----', 'outcome: failed', ''].join('\n'), 100);
+  const telemetry = await t.tracer.stop({ outcome: 'failed' });
+  const detail = finishDetail({ summary: { jobId: 'job_ev9001', kind: 'review', outcome: 'failed', runId: 'run_1' }, telemetry });
+  expect(detail.steps[0]).toMatchObject({ model: 'review-model', failureReason: 'usage_cap' });
+  expect(JSON.stringify(detail.steps)).not.toContain('private-text');
+});

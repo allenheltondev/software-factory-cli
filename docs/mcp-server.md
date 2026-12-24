@@ -147,6 +147,17 @@ the person belongs to one installation.
 | `update_telemetry` / `set_package_registries` / `set_subscription_routing` | `config:write` | Telemetry on or off (and content capture), registry hosts (owners), subscription routing on or off. |
 | `get_insights` | `insights:read` | Outcomes over a window (`24h`, `7d`, `30d`, `90d`, `all`), as `updraft stats` gives them. |
 
+### Comparing jobs
+
+After launch, `get_job` includes `job.benchmark`. Use these nullable measurements for comparisons.
+Older telemetry totals can contain zero placeholders or partial sums.
+
+- `launched_at`, `started_at`, and `finished_at` are recorded timestamps. `queue_wait_seconds` covers launch to runner start. `run_duration_seconds` covers runner start to finish.
+- `steps` lists each adapter, agent, model and source, duration, outcome, failure reason and redacted error. `tool_calls`, `tool_errors`, `input_tokens`, `output_tokens` and `cost_usd` are available per step and summed only when every step reports the metric. Plain Kiro output can leave usage unknown. A configured model may differ from the model the provider served.
+- `review_cycles` counts review attempts, including failed and deferred steps. `revision_rounds` counts revision steps. The existing loop counts describe recorded verdicts and revision history.
+- `files_changed`, `additions`, `deletions` and `commits` describe the last implementation or revision diff against its base, including tracked working tree changes. Individual diffs are in `job.detail.steps[].change`.
+- `no_submission_reason` explains a finished issue job without a submission, including `usage_cap`, `auth`, `publication_skipped` and `agent_failure`. The existing `job.result` retains its original meaning.
+
 ### Waiting and running
 
 `status: launched` means the job was handed to where it runs, not that an agent is at work. A
