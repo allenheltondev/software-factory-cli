@@ -86,6 +86,7 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
       inputTokens: telemetry.inputTokens, outputTokens: telemetry.outputTokens,
       ...(telemetry.cachedInputTokens !== undefined ? { cachedInputTokens: telemetry.cachedInputTokens } : {}),
       costUsd: telemetry.costUsd,
+      ...(telemetry.credits !== undefined ? { credits: telemetry.credits } : {}),
       toolCalls: telemetry.toolCalls, toolErrors: telemetry.toolErrors, durationMs: telemetry.durationMs,
     },
     retriedAs: row.retriedAs?.S ?? null,

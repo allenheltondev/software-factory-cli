@@ -16,10 +16,28 @@ describe('local agent telemetry from the OTEL_EXPORTER_OTLP_* variables', () => 
         OTEL_EXPORTER_OTLP_TRACES_HEADERS: 'x-team=b',
         OTEL_SERVICE_NAME: 'factory',
       }),
-    ).toEqual({ tracesUrl: 'http://localhost:4318/v1/traces', headers: { authorization: 'Bearer abc123456', 'x-team': 'b' }, serviceName: 'factory', captureContent: false });
+    ).toEqual({ tracesUrl: 'http://localhost:4318/v1/traces', headers: { authorization: 'Bearer abc123456', 'x-team': 'b' },
+      logs: { url: 'http://localhost:4318/v1/logs', headers: { authorization: 'Bearer abc123456', 'x-team': 'a' } },
+      metrics: { url: 'http://localhost:4318/v1/metrics', headers: { authorization: 'Bearer abc123456', 'x-team': 'a' } },
+      serviceName: 'factory',
+      captureContent: false,
+    });
     expect(localTelemetryFromEnv({ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://x:4318', OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'https://otlp.example.com/custom/traces' })?.tracesUrl).toBe('https://otlp.example.com/custom/traces');
     expect(localTelemetryFromEnv({ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://x:4318', OTEL_RESOURCE_ATTRIBUTES: 'service.name=from-resource,team=a' })?.serviceName).toBe('from-resource');
     expect(localTelemetryFromEnv({ OTEL_EXPORTER_OTLP_ENDPOINT: 'http://x:4318', OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: 'true' })?.captureContent).toBe(true);
+  });
+
+  it('sends logs and metrics by their own variables, and not when only a traces endpoint is named', () => {
+    const base = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://localhost:4318' };
+    const only = localTelemetryFromEnv({ OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'http://localhost:4318/v1/traces' });
+    expect(only).not.toHaveProperty('logs');
+    expect(only).not.toHaveProperty('metrics');
+    const off = localTelemetryFromEnv({ ...base, OTEL_LOGS_EXPORTER: 'none', OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'https://m.example.com/custom', OTEL_EXPORTER_OTLP_METRICS_HEADERS: 'x-key=m' });
+    expect(off).not.toHaveProperty('logs');
+    expect(off?.metrics).toEqual({ url: 'https://m.example.com/custom', headers: { 'x-key': 'm' } });
+    const warnings: string[] = [];
+    expect(localTelemetryFromEnv({ ...base, OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: 'grpc' }, (m) => warnings.push(m))).not.toHaveProperty('logs');
+    expect(warnings).toEqual([expect.stringMatching(/logs is grpc/)]);
   });
 
   it('is off without an endpoint, when disabled, inside the microVM runner, or for a protocol it does not speak', () => {

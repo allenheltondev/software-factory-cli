@@ -4,7 +4,7 @@
 // The runner is root and the agents are not, so nothing is installed in or asked of an agent.
 // Instead the runner reads what Updraft already writes: every run's run.log, which holds the
 // worker's header (job, issue, trigger, agent, profile), the agent's own machine-readable output
-// (Claude Code `--output-format stream-json`, Codex `exec --json`), and the worker's verification
+// (Claude Code and Kiro `--output-format stream-json`, Codex `exec --json`), and the worker's verification
 // markers. It tails those files while the job runs, so each event is timed when it is written,
 // and turns them into spans:
 //
@@ -144,6 +144,43 @@ export function otlpRequest(spans, resource) {
   return { resourceSpans: [{ resource: { attributes: attributes(resource) }, scopeSpans: [{ scope: SCOPE, spans: spans.map(toOtlpSpan) }] }] };
 }
 
+const SEVERITY = { info: { severityNumber: 9, severityText: 'INFO' }, error: { severityNumber: 17, severityText: 'ERROR' } };
+
+/** An OTLP/HTTP logs request body for these records ({ at, body, error?, traceId, spanId, attributes }). */
+export function otlpLogsRequest(records, resource) {
+  const logRecords = records.map((r) => ({
+    timeUnixNano: nanos(r.at),
+    observedTimeUnixNano: nanos(r.at),
+    ...(r.error ? SEVERITY.error : SEVERITY.info),
+    body: { stringValue: r.body },
+    attributes: attributes(r.attributes),
+    traceId: r.traceId,
+    spanId: r.spanId,
+    flags: 1,
+  }));
+  return { resourceLogs: [{ resource: { attributes: attributes(resource) }, scopeLogs: [{ scope: SCOPE, logRecords }] }] };
+}
+
+/**
+ * An OTLP/HTTP metrics request body for these points ({ name, unit, value, start, at, attributes }).
+ * Gauges: each point is one finished job's (or run's) own measurement, in a series of its own, and
+ * every OTLP metrics backend takes one (some refuse delta sums).
+ */
+export function otlpMetricsRequest(points, resource) {
+  const byName = new Map();
+  for (const p of points) {
+    const metric = byName.get(p.name) ?? { name: p.name, unit: p.unit, gauge: { dataPoints: [] } };
+    byName.set(p.name, metric);
+    metric.gauge.dataPoints.push({
+      startTimeUnixNano: nanos(p.start),
+      timeUnixNano: nanos(p.at),
+      ...(Number.isInteger(p.value) ? { asInt: String(p.value) } : { asDouble: p.value }),
+      attributes: attributes(p.attributes),
+    });
+  }
+  return { resourceMetrics: [{ resource: { attributes: attributes(resource) }, scopeMetrics: [{ scope: SCOPE, metrics: [...byName.values()] }] }] };
+}
+
 /**
  * An exporter that sends nothing: with no destination, the tracer still reads the run logs for
  * the console's own view of the job (its marks and totals), and every span stays here.
@@ -154,15 +191,15 @@ export function createLocalExporter() {
 }
 
 /**
- * How many spans of a 200 answer's batch the receiver rejected: OTLP's partial success
- * (`{"partialSuccess":{"rejectedSpans":"<n>"}}`, an int64 as a string in JSON). 0 for an empty or
+ * How many items of a 200 answer's batch the receiver rejected: OTLP's partial success
+ * (`{"partialSuccess":{"rejectedSpans":"<n>"}}`, or its logs or metrics `field`, an int64 as a string in JSON). 0 for an empty or
  * unreadable body; at most the batch.
  */
-async function rejectedSpans(res, size) {
+async function rejectedItems(res, size, field = 'rejectedSpans') {
   try {
     const text = typeof res.text === 'function' ? await res.text() : '';
     if (!text) return 0;
-    const n = Number(JSON.parse(text)?.partialSuccess?.rejectedSpans ?? 0);
+    const n = Number(JSON.parse(text)?.partialSuccess?.[field] ?? 0);
     return Number.isFinite(n) && n > 0 ? Math.min(size, Math.floor(n)) : 0;
   } catch {
     return 0;
@@ -173,8 +210,10 @@ async function rejectedSpans(res, size) {
  * Sends finished spans in batches (OTLP/HTTP, JSON encoding) to `<endpoint>/v1/traces` (or to the
  * endpoint itself when it ends in /v1/traces), with the key in `headerName` (`x-honeycomb-team` by
  * default) and any other `headers`. Never throws: a failure is counted and logged, and the job goes on.
+ * `logs` and `metrics` ({ url, headers? }) are where `report` sends those signals, with their own
+ * `headers` in place of the traces' when given; without one, that signal is not sent.
  */
-export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName = 'x-honeycomb-team', headers: extraHeaders = {}, resource, redact = (t) => t, fetch: fetchImpl = globalThis.fetch, log = () => {}, timeoutMs = 10_000, now = Date.now }) {
+export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName = 'x-honeycomb-team', headers: extraHeaders = {}, logs = null, metrics = null, resource, redact = (t) => t, fetch: fetchImpl = globalThis.fetch, log = () => {}, timeoutMs = 10_000, now = Date.now }) {
   const queue = [];
   /*
    * Parent spans end after their children, so they would be queued behind them: behind a long
@@ -251,7 +290,7 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
         if (res.ok) {
           // OTLP answers a partial success with 200 and how many spans it rejected, not which:
           // then none of the batch counts as accepted, for a link.
-          const rejected = await rejectedSpans(res, batch.length);
+          const rejected = await rejectedItems(res, batch.length);
           stats.exported += batch.length - rejected;
           if (rejected) {
             stats.failed += rejected;
@@ -276,6 +315,38 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
     }
     stats.failed += batch.length;
     log(`agent telemetry: ${batch.length} span(s) not sent (${stats.lastError})`);
+  }
+
+  /** One logs or metrics request, tried up to 3 times by `until`. Counted apart from the spans. */
+  async function sendSignal(name, target, items, request, field, until) {
+    if (!target || !items.length) return;
+    let problem = 'out of time';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const time = Math.min(timeoutMs, until - Date.now());
+      if (time <= 0) break;
+      try {
+        const res = await fetchImpl(target.url, {
+          method: 'POST',
+          headers: { ...(target.headers ?? extraHeaders), 'content-type': 'application/json', ...(apiKey ? { [headerName]: apiKey } : {}) },
+          body: JSON.stringify(request(items.map((i) => ({ ...i, ...(i.body ? { body: redact(i.body) } : {}), attributes: redactAttributes(i.attributes, redact) })), cleanResource)),
+          redirect: 'manual',
+          signal: AbortSignal.timeout(time),
+        });
+        if (res.ok) {
+          const rejected = await rejectedItems(res, items.length, field);
+          log(`agent telemetry: ${items.length - rejected} of ${items.length} ${name} sent`);
+          return;
+        }
+        problem = `HTTP ${res.status}`;
+        if (res.status < 500 && res.status !== 429) break;
+      } catch (error) {
+        problem = error?.name === 'TimeoutError' ? 'timeout' : (error?.name ?? 'error');
+      }
+      const wait = 500 * attempt * attempt;
+      if (attempt === 3 || wait >= until - Date.now()) break;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    log(`agent telemetry: ${items.length} ${name} not sent (${problem})`);
   }
 
   const queued = () => top.length + parents.length + queue.length;
@@ -334,6 +405,14 @@ export function createExporter({ endpoint, tracesUrl = null, apiKey, headerName 
       previous.abort();
       await sending.catch(() => {});
       await flush();
+    },
+    /** Sends the finished job's log records and metric points, within `budgetMs`. Never throws. */
+    async report({ records = [], points = [] }, budgetMs) {
+      const until = Date.now() + Math.max(0, budgetMs);
+      await Promise.all([
+        sendSignal('log record(s)', logs, records, otlpLogsRequest, 'rejectedLogRecords', until),
+        sendSignal('metric point(s)', metrics, points, otlpMetricsRequest, 'rejectedDataPoints', until),
+      ]).catch((error) => log(`agent telemetry: ${error?.message ?? error}`));
     },
     pending: queued,
     /** Whether Honeycomb accepted this span: false while it is queued, and when its batch failed or was dropped. */
@@ -1059,6 +1138,112 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     }
   }
 
+  /** Classify what a CLI said stopped it, without retaining its text. */
+  function classifyFailure(message) {
+    if (typeof message !== 'string' || summary.failureReason === 'billing') return;
+    if (/\binsufficient_quota\b|\bquota\b.*\bcheck your plan and billing\b/i.test(message)) summary.failureReason = 'billing';
+    else if (/unauthorized|authentication|invalid api key|not logged in|\b401\b/i.test(message)) summary.failureReason = 'auth';
+    else if (/quota|usage (cap|limit)|rate.limit|out of credits|\b429\b/i.test(message)) summary.failureReason = 'usage_cap';
+  }
+
+  // ---- Kiro chat --output-format stream-json ---------------------------------------------------
+
+  /** ACP tool kinds, as the tool whose arguments and category describe the same thing. */
+  const KIRO_TOOLS = { execute: 'Bash', read: 'Read', edit: 'Edit', search: 'Grep', fetch: 'WebFetch' };
+  const kiroEnded = new Set();
+  /** Whether the agent ended with a Kiro call that never said how it ended: its errors are then unknown. */
+  let kiroUnfinished = false;
+
+  /**
+   * One stream-json record (its shape: src/agents/adapters/kiro.ts). Kiro reports its model,
+   * credits and tool calls, but neither token counts nor a cost in dollars: those stay unknown.
+   */
+  function onKiro(ev, at) {
+    const data = ev.data && typeof ev.data === 'object' ? ev.data : {};
+    // Only V3's records are known to report every tool call, so only there does none mean zero.
+    if (ev.type === 'runStarted' && data.engine === 'v3') streamObserved = true;
+    if (ev.type === 'runError') {
+      classifyFailure(data.message);
+      if (agentSpan) {
+        agentSpan.error = true;
+        agentSpan.attributes['error.type'] = 'runError';
+      }
+      return;
+    }
+    const u = data.update;
+    if (ev.type !== 'sessionUpdate' || !u || typeof u !== 'object') return;
+    if (agentSpan && typeof data.sessionId === 'string') agentSpan.attributes['gen_ai.agent.id'] ??= data.sessionId;
+    if (u.sessionUpdate === 'config_option_update') {
+      const model = (Array.isArray(u.configOptions) ? u.configOptions : []).find((o) => o?.id === 'model')?.currentValue;
+      if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+_-]{0,127}$/.test(model)) {
+        responseModel = model;
+        if (agentSpan) agentSpan.attributes['gen_ai.response.model'] = model;
+      }
+      return;
+    }
+    const info = u.sessionUpdate === 'session_info_update' ? u._meta?.kiro : null;
+    if (info?.kind === 'session_usage' && Array.isArray(info.credits)) {
+      // The session's running total: the last one counts.
+      const credits = info.credits.find((c) => c?.unit === 'credit')?.usage;
+      if (Number.isFinite(credits) && credits >= 0) summary.credits = credits;
+      return;
+    }
+    if (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update') return;
+    const id = u.toolCallId;
+    if (typeof id !== 'string' || kiroEnded.has(id)) return;
+    streamObserved = true;
+    const input = u.rawInput && typeof u.rawInput === 'object' ? u.rawInput : {};
+    let open = tools.get(id);
+    if (!open) {
+      // Some calls are only ever updated: the first record of an id opens it, whichever it is.
+      const kind = typeof u.kind === 'string' && /^[a-z_]{1,32}$/.test(u.kind) ? u.kind : typeof input.command === 'string' ? 'execute' : 'other';
+      const name = KIRO_TOOLS[kind] ?? kind;
+      const file = Array.isArray(u.locations) ? u.locations[0]?.path : undefined;
+      const detail = claudeToolAttributes(name, { command: input.command, file_path: file, path: file, url: input.url }, roots());
+      open = {
+        name,
+        category: detail['updraft.tool.category'],
+        command: typeof input.command === 'string' ? input.command : undefined,
+        span: {
+          traceId,
+          spanId: newSpanId(),
+          parentSpanId: agentSpan?.spanId ?? rootSpanId,
+          name: `execute_tool ${kind}`,
+          kind: KIND_INTERNAL,
+          start: at,
+          attributes: {
+            ...base(laneName()),
+            'gen_ai.operation.name': 'execute_tool',
+            'gen_ai.tool.name': kind,
+            'gen_ai.tool.call.id': id,
+            'gen_ai.tool.type': 'function',
+            'gen_ai.tool.call.arguments': content(input),
+            ...detail,
+          },
+        },
+      };
+      tools.set(id, open);
+      // Counted as it starts: a run stopped during a call still made it.
+      summary.tools += 1;
+    }
+    if (u.status !== 'completed' && u.status !== 'failed') return;
+    tools.delete(id);
+    kiroEnded.add(id);
+    const failed = u.status === 'failed';
+    const result = u.rawOutput && typeof u.rawOutput === 'object' ? u.rawOutput : {};
+    const text = [result.output, result.message].find((t) => typeof t === 'string') ?? '';
+    const a = open.span.attributes;
+    Object.assign(a, resultAttributes(open.category, open.name, text, failed, a['updraft.tool.command.programs']));
+    if (Number.isSafeInteger(result.exitCode)) a['updraft.tool.exit_code'] = result.exitCode;
+    if (failed) {
+      open.span.error = true;
+      a['error.type'] = 'tool_error';
+      summary.toolErrors += 1;
+    } else a['gen_ai.tool.call.result'] = content(text);
+    behavior.tool({ category: open.category, name: open.name, attrs: a, command: open.command, failed, start: open.span.start, end: at });
+    finish(open.span, at);
+  }
+
   // ---- Codex exec --json ---------------------------------------------------------------------
 
   const codexTool = (item) => {
@@ -1106,13 +1291,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     }
     // Classify the CLI's error without retaining provider text or request content.
     if (ev.type === 'turn.failed' || ev.type === 'error' || ev.item?.type === 'error') {
-      const message = ev.error?.message ?? ev.message ?? ev.item?.message ?? '';
       if (ev.error?.code === 'insufficient_quota') summary.failureReason = 'billing';
-      if (typeof message === 'string' && summary.failureReason !== 'billing') {
-        if (/\binsufficient_quota\b|\bquota\b.*\bcheck your plan and billing\b/i.test(message)) summary.failureReason = 'billing';
-        else if (/unauthorized|authentication|invalid api key|not logged in|\b401\b/i.test(message)) summary.failureReason = 'auth';
-        else if (/quota|usage (cap|limit)|rate.limit|out of credits|\b429\b/i.test(message)) summary.failureReason = 'usage_cap';
-      }
+      classifyFailure(ev.error?.message ?? ev.message ?? ev.item?.message);
     }
     if (ev.type === 'thread.started' && agentSpan) {
       agentSpan.attributes['gen_ai.agent.id'] = typeof ev.thread_id === 'string' ? ev.thread_id : undefined;
@@ -1477,6 +1657,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       if (key !== '') finish(ctx.span, at);
     }
     closeTurn(at, null, false);
+    if (h.adapter === 'kiro' && tools.size) kiroUnfinished = true;
     for (const t of tools.values()) {
       // A tool still open when the agent ended: it never answered.
       t.span.error = true;
@@ -1560,22 +1741,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       if (phase === 'agent' && isJsonLine(line)) {
         const ev = parseJson(line);
         if (!ev || typeof ev.type !== 'string') return;
-        // Kiro defaults to plain text. Only read explicit structured run totals.
-        if (h.adapter === 'kiro') {
-          if (!['completion', 'result', 'error'].includes(ev.type)) return;
-          const model = ev.model ?? ev.model_id;
-          if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+_-]{0,127}$/.test(model)) responseModel = model;
-          const count = (v) => Number.isSafeInteger(v) && v >= 0 ? v : undefined;
-          const u = ev.usage ?? {};
-          reportedCalls = count(ev.tool_calls ?? u.tool_calls);
-          reportedErrors = count(ev.tool_errors ?? u.tool_errors);
-          summary.inputTokens = count(u.input_tokens);
-          summary.outputTokens = count(u.output_tokens);
-          hasTokenUsage = summary.inputTokens !== undefined || summary.outputTokens !== undefined;
-          const cost = ev.total_cost_usd ?? ev.cost_usd ?? u.cost_usd;
-          if (Number.isFinite(cost) && cost >= 0) summary.costUsd = cost;
-          return;
-        }
+        if (h.adapter === 'kiro') return onKiro(ev, at);
         if (h.adapter === 'vibe') return;
         streamObserved ||= ['assistant', 'result', 'turn.completed', 'item.completed'].includes(ev.type);
         if (h.adapter === 'codex' || ev.type.includes('.')) onCodex(ev, at);
@@ -1612,13 +1778,15 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
           // Input tokens served from the provider's prompt cache: part of inputTokens, not added to it.
           cachedInputTokens: hasTokenUsage ? ((vibeUsage ? vibeUsage['gen_ai.usage.cache_read.input_tokens'] : summary.cachedInputTokens) ?? undefined) : undefined,
           costUsd: summary.costUsd ?? undefined,
+          credits: summary.credits,
           toolCalls: streamObserved ? summary.tools : reportedCalls,
-          toolErrors: streamObserved ? summary.toolErrors : reportedErrors,
+          toolErrors: kiroUnfinished ? undefined : streamObserved ? summary.toolErrors : reportedErrors,
           durationMs: Math.max(0, Math.round((agentSpan.end ?? at) - agentSpan.start)),
         };
         Object.assign(agentSpan.attributes, {
           'updraft.agent.tool_calls': summary.usage.toolCalls,
           'updraft.agent.tool_errors': summary.usage.toolErrors,
+          'updraft.agent.reported_credits': summary.credits,
           'updraft.agent.compactions': compactions || undefined,
           ...behavior.attributes(agentSpan.start, agentSpan.end ?? at),
           'gen_ai.usage.input_tokens': summary.inputTokens || undefined,
@@ -1643,6 +1811,124 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       }
     },
   };
+}
+
+/**
+ * What the runs' agents reported of `key` (a RunSummary.usage key), added up; undefined when a
+ * run whose agent started did not report it. A sum over the others would read as an observed
+ * total, and zero as a measurement. A run whose agent never started used nothing.
+ */
+function reportedTotal(runSummaries, key) {
+  const ran = runSummaries.filter((r) => r.usage);
+  if (!ran.length || ran.some((r) => typeof r.usage[key] !== 'number')) return undefined;
+  return ran.reduce((n, r) => n + r.usage[key], 0);
+}
+
+/**
+ * The credits of the Kiro runs, the only agent that bills in them: the others have none to report,
+ * so they do not make the total unknown. Undefined when a Kiro run did not report its own.
+ * The console's benchmark adds them up the same way (cloud/server/src/jobs/benchmark.ts).
+ */
+function creditsOf(runSummaries) {
+  const credits = reportedTotal(runSummaries.filter((r) => r.adapter === 'kiro'), 'credits');
+  return credits === undefined ? undefined : Math.round(credits * 10_000) / 10_000;
+}
+
+/** The job's totals: what every run cost and did. Each is absent when it is not known, never zero. */
+function totalsOf(runSummaries, durationMs) {
+  const cachedKnown = runSummaries.some((r) => typeof r.cachedInputTokens === 'number')
+    && runSummaries.every((r) => typeof r.cachedInputTokens === 'number' || !((r.inputTokens ?? 0) + (r.outputTokens ?? 0)));
+  const costs = runSummaries.filter((r) => typeof r.costUsd === 'number');
+  const credits = creditsOf(runSummaries);
+  return {
+    runs: runSummaries.length,
+    // Each absent when some run did not report it: unknown, never zero.
+    ...Object.fromEntries(['inputTokens', 'outputTokens', 'toolCalls', 'toolErrors'].map((key) => [key, reportedTotal(runSummaries, key)]).filter(([, value]) => value !== undefined)),
+    // Only when every run with token usage reported its cache reads: a sum over the runs
+    // that did would read as an observed total. Absent otherwise.
+    ...(cachedKnown ? { cachedInputTokens: runSummaries.reduce((n, r) => n + (r.cachedInputTokens ?? 0), 0) } : {}),
+    ...(costs.length ? { costUsd: Math.round(costs.reduce((n, r) => n + r.costUsd, 0) * 10_000) / 10_000 } : {}),
+    ...(credits !== undefined ? { credits } : {}),
+    thrashing: runSummaries.some((r) => r.thrashing),
+    durationMs: Math.max(0, Math.round(durationMs)),
+  };
+}
+
+/** The measurements of a job and of each agent run, by usage key: metric suffix and unit. */
+const MEASURES = {
+  runs: ['runs', '{run}'],
+  durationMs: ['duration_ms', 'ms'],
+  inputTokens: ['input_tokens', '{token}'],
+  outputTokens: ['output_tokens', '{token}'],
+  cachedInputTokens: ['cached_input_tokens', '{token}'],
+  costUsd: ['cost_usd', '{USD}'],
+  credits: ['credits', '{credit}'],
+  toolCalls: ['tool_calls', '{call}'],
+  toolErrors: ['tool_errors', '{error}'],
+};
+
+/** `usage`'s known values as `<prefix>.<suffix>`: one not reported is absent, never zero. */
+function measured(prefix, usage) {
+  return Object.entries(MEASURES)
+    .filter(([key]) => typeof usage?.[key] === 'number' && Number.isFinite(usage[key]))
+    .map(([key, [suffix, unit]]) => ({ name: `${prefix}.${suffix}`, unit, value: usage[key] }));
+}
+
+/**
+ * A finished job as OTLP log records and metric points: one record for the job and one for each
+ * agent run, on their spans, and a gauge point for every measurement in them. The names are the
+ * same in both, and not the spans', so a query over the spans never counts a value twice.
+ */
+function jobSignals({ traces, totals, traceId, rootSpanId, startedAt, at, outcome, job }) {
+  const records = [];
+  const points = [];
+  const add = ({ event, prefix, usage, body, error, spanId, start, end, dimensions, details }) => {
+    const values = measured(prefix, usage);
+    records.push({ at: end, body, error, traceId, spanId, attributes: { 'event.name': event, ...dimensions, ...details, ...Object.fromEntries(values.map((v) => [v.name, v.value])) } });
+    for (const v of values) points.push({ ...v, start, at: end, attributes: dimensions });
+  };
+  for (const t of traces) {
+    const s = t.summary;
+    const span = t.marks.find((m) => m.kind === 'agent');
+    // A run whose agent never started has nothing to report: its failure is the job's.
+    if (!s.usage || !span) continue;
+    const runOutcome = s.outcome ?? 'unknown';
+    add({
+      event: 'updraft.agent.run',
+      prefix: 'updraft.agent.run',
+      usage: s.usage,
+      body: `agent run ${runOutcome}`,
+      error: runOutcome !== 'succeeded',
+      spanId: span.spanId,
+      start: span.at,
+      end: span.end ?? at,
+      dimensions: {
+        'updraft.run.id': t.header.runId,
+        'updraft.job.id': t.header.jobId,
+        'updraft.job.kind': t.header.kind,
+        'updraft.repository': t.header.repository,
+        'updraft.agent.profile': t.header.agent,
+        'updraft.agent.adapter': t.header.adapter,
+        'updraft.agent.model': s.model,
+        'updraft.run.outcome': runOutcome,
+      },
+      details: { 'updraft.agent.model_source': s.modelSource, 'updraft.agent.effort': s.effort, 'updraft.agent.failure_reason': s.failureReason, 'gen_ai.conversation.id': t.conversationId, 'updraft.issue': t.header.issue },
+    });
+  }
+  const seen = (key) => [...new Set(traces.map((t) => (key === 'model' ? t.summary.model : t.header[key])).filter(Boolean))];
+  add({
+    event: 'updraft.job',
+    prefix: 'updraft.job',
+    usage: totals,
+    body: `job ${outcome ?? 'unknown'}`,
+    error: outcome !== 'succeeded',
+    spanId: rootSpanId,
+    start: startedAt,
+    end: at,
+    dimensions: { 'updraft.job.outcome': outcome, 'updraft.repository': traces[0]?.header.repository, 'updraft.job.id': traces[0]?.header.jobId },
+    details: { ...job, 'updraft.job.models': seen('model'), 'updraft.job.adapters': seen('adapter') },
+  });
+  return { records, points };
 }
 
 /**
@@ -1874,6 +2160,7 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
       const runnerMarks = [];
       /** The conversation the job's span was sent in, for the finish report. */
       let sentConversationId;
+      let signals = null;
       try {
         await schedulePoll();
         const at = now();
@@ -1905,7 +2192,6 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
           }
           // The job in one wide event: what every run cost, changed and decided.
           const runSummaries = traces.map((t) => t.summary);
-          const sum = (f) => runSummaries.reduce((n, r) => n + (f(r) ?? 0), 0);
           const lastReview = [...runSummaries].reverse().find((r) => r.review)?.review ?? null;
           const lastChange = [...runSummaries].reverse().find((r) => r.change)?.change ?? null;
           const costs = runSummaries.filter((r) => typeof r.costUsd === 'number');
@@ -1937,11 +2223,12 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
               'updraft.runs.kinds': [...new Set(runSummaries.map((r) => r.kind).filter(Boolean))],
               'updraft.runs.failed': runSummaries.filter((r) => r.outcome && r.outcome !== 'succeeded').length,
               'updraft.agent.thrashing': runSummaries.some((r) => r.thrashing),
-              'gen_ai.usage.input_tokens': sum((r) => r.inputTokens) || undefined,
-              'gen_ai.usage.output_tokens': sum((r) => r.outputTokens) || undefined,
+              'gen_ai.usage.input_tokens': reportedTotal(runSummaries, 'inputTokens'),
+              'gen_ai.usage.output_tokens': reportedTotal(runSummaries, 'outputTokens'),
               'updraft.agent.reported_cost_usd': costs.length ? costs.reduce((n, r) => n + r.costUsd, 0) : undefined,
-              'updraft.agent.tool_calls': sum((r) => r.tools),
-              'updraft.agent.tool_errors': sum((r) => r.toolErrors),
+              'updraft.agent.tool_calls': reportedTotal(runSummaries, 'toolCalls'),
+              'updraft.agent.tool_errors': reportedTotal(runSummaries, 'toolErrors'),
+              'updraft.agent.reported_credits': creditsOf(runSummaries),
               'updraft.review.verdict': lastReview?.verdict,
               'updraft.review.findings': lastReview?.findings,
               'updraft.review.outcome': lastReview?.outcome,
@@ -1953,8 +2240,16 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
               ...(failed ? { 'error.type': outcome ?? 'unknown' } : {}),
             },
           }, 'top');
+          if (exporter.report) {
+            signals = jobSignals({
+              traces, totals: totalsOf(runSummaries, at - startedAt), traceId, rootSpanId, startedAt, at, outcome,
+              job: { 'gen_ai.conversation.id': conversationId, 'updraft.delivery.id': deliveryId, 'updraft.event.name': eventName, 'updraft.issue': traces[0]?.header.issue },
+            });
+          }
         }
-        await Promise.race([exporter.shutdown ? exporter.shutdown(budgetMs) : exporter.flush(), new Promise((r) => setTimeout(r, budgetMs).unref?.())]);
+        const spansSent = exporter.shutdown ? exporter.shutdown(budgetMs) : exporter.flush();
+        // Beside the spans, never before them: a destination that takes only traces delays none.
+        await Promise.race([Promise.all([spansSent, signals && exporter.report(signals, budgetMs)]), new Promise((r) => setTimeout(r, budgetMs).unref?.())]);
       } catch (error) {
         log(`agent telemetry: ${error?.message ?? error}`);
       }
@@ -1979,25 +2274,10 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
       } catch (error) {
         log(`agent telemetry: ${error?.message ?? error}`);
       }
-      // The job's totals, for the console without any destination: what every run cost and did.
-      const cachedKnown = (list) => list.some((r) => typeof r.cachedInputTokens === 'number')
-        && list.every((r) => typeof r.cachedInputTokens === 'number' || !((r.inputTokens ?? 0) + (r.outputTokens ?? 0)));
+      // The job's totals, for the console without any destination.
       const runSummaries = [...runs.values()].map((r) => r.trace.summary);
-      const costs = runSummaries.filter((r) => typeof r.costUsd === 'number');
       const adapters = [...new Set(runSummaries.map((r) => r.adapter).filter((a) => typeof a === 'string' && a !== ''))].sort();
-      const totals = {
-        runs: runSummaries.length,
-        inputTokens: runSummaries.reduce((n, r) => n + (r.inputTokens ?? 0), 0),
-        outputTokens: runSummaries.reduce((n, r) => n + (r.outputTokens ?? 0), 0),
-        // Only when every run with token usage reported its cache reads: a sum over the runs
-        // that did would read as an observed total. Absent otherwise.
-        ...(cachedKnown(runSummaries) ? { cachedInputTokens: runSummaries.reduce((n, r) => n + (r.cachedInputTokens ?? 0), 0) } : {}),
-        ...(costs.length ? { costUsd: Math.round(costs.reduce((n, r) => n + r.costUsd, 0) * 10_000) / 10_000 } : {}),
-        toolCalls: runSummaries.reduce((n, r) => n + (r.usage?.toolCalls ?? 0), 0),
-        toolErrors: runSummaries.reduce((n, r) => n + (r.usage?.toolErrors ?? 0), 0),
-        thrashing: runSummaries.some((r) => r.thrashing),
-        durationMs: Math.max(0, Math.round(now() - startedAt)),
-      };
+      const totals = totalsOf(runSummaries, now() - startedAt);
       return {
         traceId,
         rootSpanId,

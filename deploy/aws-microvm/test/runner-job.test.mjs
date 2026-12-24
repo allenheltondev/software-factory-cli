@@ -541,9 +541,11 @@ describe.runIf(onLinuxLikeHost)('runJob, version 2: agent telemetry', () => {
     const result = await runJob(brokerRequest({ telemetry }), harness.deps);
     expect(result.outcome).toBe('succeeded');
     expect(posts.length).toBeGreaterThan(0);
+    // The signals go side by side, in no order.
+    posts.sort((a, b) => Number(b.url.endsWith('/v1/traces')) - Number(a.url.endsWith('/v1/traces')));
     expect(posts[0].url).toBe('https://api.honeycomb.io/v1/traces');
     expect(posts[0].headers['x-honeycomb-team']).toBe('hcaik_01honeycombsecretvalue');
-    const spans = posts.flatMap((p) => p.body.resourceSpans[0].scopeSpans[0].spans);
+    const spans = posts.filter((p) => p.body.resourceSpans).flatMap((p) => p.body.resourceSpans[0].scopeSpans[0].spans);
     expect(spans.map((s) => s.name).filter((n) => !n.startsWith('runner ') && !n.startsWith('updraft ')).sort()).toEqual(['chat claude-x', 'execute_tool Bash', 'invoke_agent implement / claude', 'invoke_workflow updraft']);
     // The runner's own steps, under the job's span, which starts with the job (before the tracer did).
     const root = spans.find((s) => s.name === 'invoke_workflow updraft');
@@ -559,6 +561,13 @@ describe.runIf(onLinuxLikeHost)('runJob, version 2: agent telemetry', () => {
     expect(bodies).toContain('echo [redacted]');
     expect(bodies).not.toContain('sk-ant-tenant');
     expect(bodies).not.toContain('hcaik_01honeycombsecretvalue');
+    // The job's log records and metrics, beside its trace, with the same key.
+    const [logs] = posts.filter((p) => p.url === 'https://api.honeycomb.io/v1/logs');
+    const [metrics] = posts.filter((p) => p.url === 'https://api.honeycomb.io/v1/metrics');
+    for (const p of [logs, metrics]) expect(p.headers['x-honeycomb-team']).toBe('hcaik_01honeycombsecretvalue');
+    expect(logs.body.resourceLogs[0].resource.attributes).toEqual(resource);
+    expect(logs.body.resourceLogs[0].scopeLogs[0].logRecords.map((r) => r.body.stringValue)).toEqual(['agent run succeeded', 'job succeeded']);
+    expect(metrics.body.resourceMetrics[0].scopeMetrics[0].metrics.map((m) => m.name)).toContain('updraft.job.tool_calls');
     // The finish reports the trace, for the console's link to it.
     expect(harness.finishDetails[0].telemetry).toMatchObject({ traceId: expect.stringMatching(/^[0-9a-f]{32}$/), spans: spans.length, exported: spans.length, failed: 0 });
     // And the spans worth a link: here, the agent's, a span that was sent.
@@ -579,7 +588,7 @@ describe.runIf(onLinuxLikeHost)('runJob, version 2: agent telemetry', () => {
     };
     const result = await runJob(brokerRequest({ telemetry }), harness.deps);
     expect(result.outcome).toBe('runner_error');
-    const spans = posts.flatMap((p) => p.resourceSpans[0].scopeSpans[0].spans);
+    const spans = posts.filter((p) => p.resourceSpans).flatMap((p) => p.resourceSpans[0].scopeSpans[0].spans);
     const root = spans.find((s) => s.name === 'invoke_workflow updraft');
     expect(root.status.code).toBe(2);
     expect(root.attributes).toContainEqual({ key: 'gen_ai.conversation.id', value: { stringValue: expect.stringMatching(/^delivery\//) } });
@@ -604,7 +613,7 @@ describe.runIf(onLinuxLikeHost)('runJob, version 2: agent telemetry', () => {
     expect(record.env.OTEL_LOG_TOOL_DETAILS).toBeUndefined();
     expect(record.env.OTEL_EXPORTER_OTLP_HEADERS).toBeUndefined();
     expect(JSON.stringify(record)).not.toContain('hcaik_01honeycombsecretvalue');
-    const spans = posts.flatMap((p) => p.resourceSpans[0].scopeSpans[0].spans);
+    const spans = posts.filter((p) => p.resourceSpans).flatMap((p) => p.resourceSpans[0].scopeSpans[0].spans);
     const agent = spans.find((s) => s.name === 'invoke_agent implement / claude');
     expect(agent.events.map((e) => e.name)).toEqual(['claude_code.api_error', 'claude_code.api_request']);
     const attrs = Object.fromEntries(agent.attributes.map((a) => [a.key, a.value]));
@@ -638,10 +647,14 @@ describe.runIf(onLinuxLikeHost)('runJob, version 2: agent telemetry', () => {
     expect((await runJob(brokerRequest({ telemetry: otlp }), harness.deps)).outcome).toBe('succeeded');
     expect(resolved).toEqual(['otlp.example.com']);
     expect(posts.length).toBeGreaterThan(0);
+    // The signals go side by side, in no order.
+    posts.sort((a, b) => Number(b.url.endsWith('/v1/traces')) - Number(a.url.endsWith('/v1/traces')));
     expect(posts[0].url).toBe('https://otlp.example.com/otlp/v1/traces');
     expect(posts[0].init.headers).toMatchObject({ authorization: secret });
     expect(posts[0].init.headers).not.toHaveProperty('x-honeycomb-team');
     expect(posts[0].init.redirect).toBe('manual');
+    expect([...new Set(posts.map((p) => p.url))].sort()).toEqual(['logs', 'metrics', 'traces'].map((s) => `https://otlp.example.com/otlp/v1/${s}`));
+    for (const p of posts) expect(p.init).toMatchObject({ redirect: 'manual', headers: { authorization: secret } });
     // Neither the whole value nor its token is in what was sent or logged.
     const out = JSON.stringify(posts.map((p) => p.init.body)) + JSON.stringify(harness.finishDetails);
     expect(out).not.toContain('otlp-secret-token-value-123');
@@ -660,6 +673,8 @@ describe.runIf(onLinuxLikeHost)('runJob, version 2: agent telemetry', () => {
     const cloudwatch = { ...telemetry, provider: 'cloudwatch', endpoint: 'https://xray.us-west-2.amazonaws.com', header: 'authorization' };
     expect((await runJob(brokerRequest({ telemetry: cloudwatch }), harness.deps)).outcome).toBe('succeeded');
     expect(posts[0].url).toBe('https://xray.us-west-2.amazonaws.com/v1/traces');
+    // The X-Ray key is for traces only.
+    expect(new Set(posts.map((p) => p.url)).size).toBe(1);
     // Where it sent, for the broker to keep that destination's links with the job.
     expect(harness.finishDetails[0].telemetry.sentTo).toEqual({ provider: 'cloudwatch', host: 'xray.us-west-2.amazonaws.com' });
     expect(posts[0].init.headers).toMatchObject({ authorization: 'Bearer AbCdEfGhIjKlMnOpQrStUv0123' });

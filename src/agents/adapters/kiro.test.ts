@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { AgentExit, InvocationRequest } from './adapter.js';
 import { kiroAdapter, kiroArgsChooseHarness, kiroSupportsV3 } from './kiro.js';
 import { getAdapter, implementedAdapters } from './registry.js';
+import { classifyCliFailure } from '../../capacity/usage-limit.js';
+import { parseVerdict } from '../verdict.js';
 
 function request(o: Partial<InvocationRequest> = {}): InvocationRequest {
   return {
@@ -15,7 +18,10 @@ function request(o: Partial<InvocationRequest> = {}): InvocationRequest {
   };
 }
 
-const DEFAULT_ARGS = ['chat', '--no-interactive', '--v3', '--trust-all-tools'];
+const STREAM = ['--output-format', 'stream-json'];
+const DEFAULT_ARGS = ['chat', '--no-interactive', '--v3', '--trust-all-tools', ...STREAM];
+/** Written by the real kiro-cli 3.5.0 (test/fixtures/kiro/README.md). */
+const fixture = (name: string) => readFileSync(new URL(`../../../test/fixtures/kiro/${name}`, import.meta.url), 'utf8');
 const args = (extraArgs: string[]) => kiroAdapter.buildInvocation(request({ extraArgs })).args;
 
 const exit = (output: string, code: number | null = 0, signal: NodeJS.Signals | null = null): AgentExit => ({
@@ -52,20 +58,21 @@ describe('kiro adapter: invocation', () => {
   });
 
   it('a trust flag in the config args replaces the full-auto default', () => {
-    expect(args(['--trust-tools=read_file,grep_search'])).toEqual(['chat', '--no-interactive', '--v3', '--trust-tools=read_file,grep_search']);
-    expect(args(['--trust-tools', 'read_file'])).toEqual(['chat', '--no-interactive', '--v3', '--trust-tools', 'read_file']);
-    expect(args(['--trust-all-tools'])).toEqual(['chat', '--no-interactive', '--v3', '--trust-all-tools']);
+    expect(args(['--trust-tools=read_file,grep_search'])).toEqual(['chat', '--no-interactive', '--v3', ...STREAM, '--trust-tools=read_file,grep_search']);
+    expect(args(['--trust-tools', 'read_file'])).toEqual(['chat', '--no-interactive', '--v3', ...STREAM, '--trust-tools', 'read_file']);
+    expect(args(['--trust-all-tools'])).toEqual(['chat', '--no-interactive', '--v3', ...STREAM, '--trust-all-tools']);
   });
 
   it('a harness flag in the config args replaces --v3 (they conflict)', () => {
-    expect(args(['--v2'])).toEqual(['chat', '--no-interactive', '--trust-all-tools', '--v2']);
-    expect(args(['--agent-engine', 'v2'])).toEqual(['chat', '--no-interactive', '--trust-all-tools', '--agent-engine', 'v2']);
-    expect(args(['--agent-engine=v3'])).toEqual(['chat', '--no-interactive', '--trust-all-tools', '--agent-engine=v3']);
+    expect(args(['--v2'])).toEqual(['chat', '--no-interactive', '--trust-all-tools', ...STREAM, '--v2']);
+    expect(args(['--agent-engine', 'v2'])).toEqual(['chat', '--no-interactive', '--trust-all-tools', ...STREAM, '--agent-engine', 'v2']);
+    expect(args(['--agent-engine=v3'])).toEqual(['chat', '--no-interactive', '--trust-all-tools', ...STREAM, '--agent-engine=v3']);
   });
 
-  it('does not repeat --no-interactive, and passes an --output-format through', () => {
-    expect(args(['--no-interactive'])).toEqual(['chat', '--v3', '--trust-all-tools', '--no-interactive']);
-    expect(args(['--output-format', 'stream-json'])).toEqual([...DEFAULT_ARGS, '--output-format', 'stream-json']);
+  it('does not repeat --no-interactive, and an --output-format in the config args replaces stream-json', () => {
+    expect(args(['--no-interactive'])).toEqual(['chat', '--v3', '--trust-all-tools', ...STREAM, '--no-interactive']);
+    expect(args(['--output-format', 'text'])).toEqual(['chat', '--no-interactive', '--v3', '--trust-all-tools', '--output-format', 'text']);
+    expect(args(['--output-format=stream-json'])).toEqual(['chat', '--no-interactive', '--v3', '--trust-all-tools', '--output-format=stream-json']);
   });
 });
 
@@ -90,9 +97,9 @@ describe('kiro adapter: version baseline', () => {
 });
 
 describe('kiro adapter: results', () => {
-  it('exit 0 succeeds; the summary is left to the last output lines', () => {
+  it('exit 0 succeeds; plain text leaves the summary to the last output lines', () => {
     expect(kiroAdapter.interpretExit!(exit('Added the roster page and its tests.\n'))).toEqual({ outcome: 'succeeded' });
-    expect(kiroAdapter.summarizeOutput).toBeUndefined();
+    expect(kiroAdapter.summarizeOutput!('Added the roster page and its tests.\n')).toBeNull();
   });
 
   it('exit 1 fails with its documented meaning and the last thing Kiro printed', () => {
@@ -143,7 +150,51 @@ describe('kiro streams', () => {
     expect(kiroAdapter.buildInvocation(request({ extraArgs: ['--v2', '--trust-tools=read_file'] })).separateStderr).toBe(true);
   });
 
-  it('reads the whole stdout as the message: no finalMessage that could drop text', () => {
-    expect(kiroAdapter.finalMessage).toBeUndefined();
+  it('reads the whole stdout as the message when the output is plain text', () => {
+    expect(kiroAdapter.finalMessage!('Done.\n{"a":1}\nUPDRAFT-VERDICT: ready-to-merge\n')).toBeUndefined();
+    expect(kiroAdapter.observedModel!('model: claude\n')).toBeNull();
+  });
+});
+
+describe('kiro adapter: stream-json, as kiro-cli 3.5.0 wrote it', () => {
+  const run = fixture('stream-json-3.5.0.jsonl');
+  const failed = fixture('stream-json-error-3.5.0.jsonl');
+  const chunk = (text: string, kiro: Record<string, unknown>) =>
+    JSON.stringify({ type: 'sessionUpdate', data: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, _meta: { kiro } } } });
+  const finished = JSON.stringify({ type: 'runFinished', data: { sessionId: 's', status: 'success', stopReason: 'end_turn' } });
+
+  it('reads what the agent said, a message to a line, so a verdict is a line of its own', () => {
+    expect(kiroAdapter.finalMessage!(run)).toBe('Reading the file.\nAll done.\nUPDRAFT-VERDICT: ready-to-merge');
+    expect(parseVerdict(kiroAdapter.finalMessage!(run)!)).toMatchObject({ ok: true, verdict: 'ready-to-merge' });
+  });
+
+  it('reads the session model', () => {
+    expect(kiroAdapter.observedModel!(run)).toBe('claude-sonnet-4.5');
+    expect(kiroAdapter.observedModel!(failed)).toBeNull();
+  });
+
+  it("leaves a sub-agent's words out of the message", () => {
+    const out = [chunk('UPDRAFT-VERDICT: changes-requested', { replayId: 'a', agentSubtaskId: 'x' }), chunk('Fine.\nUPDRAFT-', { replayId: 'b' }), chunk('VERDICT: ready-to-merge', { replayId: 'b' }), finished].join('\n');
+    expect(kiroAdapter.finalMessage!(out)).toBe('Fine.\nUPDRAFT-VERDICT: ready-to-merge');
+  });
+
+  it('summarizes with the message and how the run ended', () => {
+    expect(kiroAdapter.summarizeOutput!(run)).toEqual(['Reading the file.', 'All done.', 'UPDRAFT-VERDICT: ready-to-merge', expect.stringMatching(/^kiro: success, session sess_/)]);
+    expect(kiroAdapter.summarizeOutput!(chunk('Partly there', { replayId: 'a' }))).toEqual(['Partly there', 'kiro: no run result, session s']);
+  });
+
+  it('a failed run has no final message, and its reason is the error Kiro reported', () => {
+    expect(kiroAdapter.finalMessage!(failed)).toBeNull();
+    const { error } = kiroAdapter.interpretExit!(exit(`${failed}\nWarning: a diagnostic\n`, 1));
+    expect(error).toContain('general failure');
+    expect(error).toContain('Kiro could not load the available models. Please try again.');
+  });
+
+  it("only Kiro's own error counts as a usage limit, never what a tool printed", () => {
+    const tool = run.replaceAll('a.txt', 'usage limit reached');
+    expect(tool).not.toBe(run);
+    expect(classifyCliFailure('kiro', tool).kind).toBe('other');
+    const limit = JSON.stringify({ type: 'runError', data: { stage: 'prompt', message: 'You have reached your monthly request limit' } });
+    expect(classifyCliFailure('kiro', `${tool}\n${limit}`).kind).toBe('usage-limit');
   });
 });
