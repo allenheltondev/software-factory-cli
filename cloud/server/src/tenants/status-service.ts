@@ -603,7 +603,7 @@ export function createStatusService({ store, github, agentKeys, readLog, request
      * only way once the stopped job's records have expired. `expected` is the pause the owner saw,
      * so a newer stop is never lifted by mistake.
      */
-    async resumeWorkflow(caller: Caller, installationId: number, workflowId: string, expected?: { jobId: string; at: number; subject?: number }): Promise<{ resumed: true }> {
+    async resumeWorkflow(caller: Caller, installationId: number, workflowId: string, expected?: { jobId: string; at: number; subject?: number }, idempotent = false) {
       const member = await github.member(caller, installationId);
       if (member.summary.role !== 'owner') throw new FlowError('not_authorized', 403, 'Only an installation owner may resume stopped automation');
       const m = /^([0-9]{1,20})-[ip]([0-9]{1,10})$/.exec(workflowId);
@@ -613,10 +613,15 @@ export function createStatusService({ store, github, agentKeys, readLog, request
       const subject = expected?.subject ?? Number(m[2]);
       const by = member.githubLogin ?? caller.sub;
       // The pause resumed: the one named, or the one held now (what resumeWorkflowPause lifts).
-      const held = expected ?? (await store.getWorkflowPause(installationId, Number(m[1]), subject).catch(() => null));
-      resumed(await resumeWorkflowPause(store, { installationId, repositoryId: Number(m[1]), subject, ...(expected ? { expected: { jobId: expected.jobId, at: expected.at } } : {}), by, at: now() }));
+      const repositoryId = Number(m[1]);
+      if (!Number.isSafeInteger(repositoryId) || repositoryId <= 0 || !subject) throw new FlowError('not_found', 404, 'There is no such workflow in this installation');
+      const held = expected ?? await store.getWorkflowPause(installationId, repositoryId, subject);
+      // Pin the first read so a new stop racing this request is never cleared.
+      const outcome = held ? await resumeWorkflowPause(store, { installationId, repositoryId, subject, expected: held, by, at: now() }) : 'not_paused';
+      if (idempotent && outcome === 'not_paused') return { workflowId, resumed: false, priorState: 'unpaused' };
+      resumed(outcome);
       if (held) await workflows?.resumed({ installationId, workflowId }, { jobId: held.jobId, at: held.at }, by);
-      return { resumed: true };
+      return { workflowId, resumed: true, priorState: 'paused' };
     },
 
     /** The end of one of a job's logs. The job is looked up in the tenant's own partition, so another tenant's log cannot be named. */

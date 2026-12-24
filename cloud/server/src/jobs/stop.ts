@@ -25,7 +25,7 @@ export async function workflowPause(store: Pick<Store, 'getWorkflowPause'>, job:
     const pause = await store.getWorkflowPause(job.installationId, job.repositoryId, subject);
     // A GitHub `pause` (#135) holds what has not started; a job that started before it runs its step to the end.
     if (pause?.control?.kind === 'pause' && job.startedAt !== undefined && job.startedAt < pause.at) continue;
-    if (pause && pause.jobId !== job.resumeOf) return pause;
+    if (pause && pause.jobId !== job.resumeOf) return { ...pause, subject };
   }
   return null;
 }

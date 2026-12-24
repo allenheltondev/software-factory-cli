@@ -112,7 +112,7 @@ function setup({ directory = { mayUse: async () => true } as UserDirectory | nul
   const github = {
     status: record('status', () => ({ configured: true, linked: { githubLogin: 'pat', githubUserId: 1 }, tenants: [{ installationId: 7, accountLogin: 'acme', accountType: 'Organization', status: 'active', role: 'owner' }] })),
     startIssue: record('startIssue', () => ({ repository: 'acme/app', issue: 12, label: 'ready', requestedBy: 'pat', appliedBy: 'updraft[bot]' })),
-    repositories: record('repositories', () => ({ repositories: [] })),
+    repositories: record('repositories', () => ({ repositories: [{ id: 9, fullName: 'acme/app' }] })),
   } as unknown as GitHubFlows;
   const status = {
     jobs: record('jobs', () => ({ jobs: [
@@ -121,6 +121,7 @@ function setup({ directory = { mayUse: async () => true } as UserDirectory | nul
     ] })),
     queue: record('queue', () => ({ queue: [{ jobId: 'job_queued001', status: 'queued', repository: 'acme/app', issue: 13 }] })),
     retry: record('retry', () => { throw new FlowError('not_retryable', 409, 'This job finished its work; there is nothing to retry'); }),
+    resumeWorkflow: record('resumeWorkflow', (_, workflowId) => ({ workflowId, resumed: false, priorState: 'unpaused' })),
     stop: record('stop', () => { throw new Error('the database is on fire'); }),
     overview: record('overview', () => ({ ok: true })),
   } as unknown as StatusService;
@@ -216,6 +217,22 @@ describe('the MCP endpoint', () => {
     expect(start.caller).toEqual({ sub: 'user-1', email: 'pat@example.com', via: 'assistant' });
     expect(start.args).toEqual([7, { repository: 'acme/app', issue: 12, label: 'ready' }]);
     expect(seen.every((s) => s.caller.groups === undefined && s.caller.via === 'assistant')).toBe(true);
+    await client.close();
+  });
+
+  it('resumes by instance or repository and issue, rejecting ambiguous targets', async () => {
+    const { app, keys, seen } = setup();
+    const client = await connect(app, await keyFor(keys, ['jobs:write']));
+    const resume = (args: Record<string, unknown>) => client.callTool({ name: 'resume_workflow', arguments: args });
+    for (const args of [{ workflow_id: '9-i12' }, { installation_id: 7, repository: 'Acme/App', issue: 12 }]) {
+      expect((await resume(args)).structuredContent).toEqual({ workflowId: '9-i12', priorState: 'unpaused', resumed: false });
+    }
+    for (const args of [{}, { repository: 'acme/app' }, { repository: 'acme/other', issue: 12 }, { workflow_id: '9-i12', issue: 13 }]) {
+      expect((await resume(args)).isError).toBe(true);
+    }
+    expect(seen.filter(s => s.method === 'resumeWorkflow').map(s => s.args)).toEqual([
+      [7, '9-i12', undefined, true], [7, '9-i12', undefined, true],
+    ]);
     await client.close();
   });
 

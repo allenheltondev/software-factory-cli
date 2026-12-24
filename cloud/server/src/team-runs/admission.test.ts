@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { stringify } from 'yaml';
+import { createJobStopper } from '../jobs/stop.js';
+import { createStatusService } from '../tenants/status-service.js';
 import { createLauncher, type LaunchDeps, type NativeLaunch, type NativeReadiness } from '../jobs/launch.js';
 import { createNativeSettingsService } from '../native/settings.js';
 import type { NativeMode, NativeModeStore, NativeStore } from '../native/store.js';
@@ -70,6 +72,41 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
   });
 
   const claudeSubscription = (...args: Parameters<typeof subscription>) => resolveNative.mockResolvedValue(subscription(...args));
+
+  it('stops a subscription trial without blocking the next trial on the same issue and team', async () => {
+    claudeSubscription('ready');
+    const first = (await run())[1]!;
+    expect(first.disposition).toBe('launched');
+    const stopper = createJobStopper({
+      store, native: { stop: async () => true }, terminateMicrovm: vi.fn(), microvmState: async () => 'TERMINATED', log: () => {},
+    });
+    expect(await stopper.request(55, first.jobId!, 'pat', 'stalled')).toMatchObject({ state: 'canceled', stop: { paused: [] } });
+    expect(await store.getWorkflowPause(55, 9, 12)).toBeNull();
+    const second = (await run('vibe', 'bench:2'))[1]!;
+    expect(second).toMatchObject({ disposition: 'launched', team: first.team });
+    expect(second.jobId).not.toBe(first.jobId);
+  });
+
+  it('names a legacy issue pause and admits the same refused trial after an owner resumes it', async () => {
+    claudeSubscription('ready');
+    await store.pauseWorkflowSubjects(55, 9, { jobId: 'job_oldtrial', at: 1000, by: 'pat', confirmedAt: 2000 }, [12]);
+    const refused = (await run('vibe', 'bench:2'))[1]!;
+    expect(refused).toMatchObject({ status: 409, reason: 'workflow_paused', workflowId: '9-i12',
+      message: expect.stringContaining('resume_workflow with installation_id=55 and workflow_id="9-i12"') });
+    expect(refused.jobId).toBeUndefined();
+    const service = createStatusService({
+      store, agentKeys: { list: vi.fn() },
+      github: { installation: vi.fn(), repositories: vi.fn(), member: async () => ({
+        tenant: (await store.getTenant(55))!, githubLogin: 'pat',
+        summary: { installationId: 55, accountLogin: 'acme', accountType: 'Organization', status: 'active', role: 'owner' },
+      }) },
+    });
+    const resume = () => service.resumeWorkflow({ sub: 's' }, 55, refused.workflowId!, undefined, true);
+    expect(await resume()).toMatchObject({ resumed: true, priorState: 'paused' });
+    expect(await resume()).toMatchObject({ resumed: false, priorState: 'unpaused' });
+    expect(started).toEqual([]);
+    expect((await run('vibe', 'bench:2'))[1]).toMatchObject({ disposition: 'launched', team: refused.team });
+  });
 
   it('starts the Mistral and Kiro cells and refuses only the Claude one, to reconnect, while its environment is retired', async () => {
     claudeSubscription('environment-retiring');

@@ -175,6 +175,38 @@ describe('status and diagnostics (#71)', () => {
       expect(await s.post('55/workflows/9-i12/resume')).toMatchObject({ status: 200 });
     });
 
+    it('keeps the owner and stop fences when resuming idempotently', async () => {
+      const path = '55/workflows/9-i12/resume';
+      const body = { idempotent: true };
+      const editor = await setup({ role: 'editor' });
+      expect(await editor.post(path, body)).toMatchObject({ status: 403 });
+      const s = await setup();
+      expect(await s.post(path, body)).toMatchObject({ status: 200, body: { resumed: false, priorState: 'unpaused' } });
+      const j = job();
+      await s.store.putJob(j);
+      await s.store.requestJobStop(j, { requestedAt: 1000, by: 'Pat', reason: 'stop' }, [12]);
+      expect(await s.post(path, body)).toMatchObject({ status: 409, body: { error: 'stop_pending' } });
+      await s.store.finishJob(j.jobId, 'canceled');
+      await s.store.recordJobStop(j, { confirmedAt: 2000 });
+      expect(await s.post(path, body)).toMatchObject({ status: 200, body: { resumed: true, priorState: 'paused' } });
+      expect(await s.post(path, body)).toMatchObject({ status: 200, body: { resumed: false, priorState: 'unpaused' } });
+    });
+
+    it('does not clear a new pause that arrives during an idempotent resume', async () => {
+      const s = await setup();
+      await stopped(s);
+      const newer = job({ jobId: 'job_status0009', deliveryId: 'd-9' });
+      await s.store.putJob(newer);
+      const read = s.store.getWorkflowPause.bind(s.store);
+      vi.spyOn(s.store, 'getWorkflowPause').mockImplementationOnce(async (...args) => {
+        const held = await read(...args);
+        await s.store.requestJobStop(newer, { requestedAt: 5000, by: 'Sam', reason: 'again' }, [12]);
+        return held;
+      });
+      expect(await s.post('55/workflows/9-i12/resume', { idempotent: true })).toMatchObject({ status: 409, body: { error: 'pause_changed' } });
+      expect(await read(55, 9, 12)).toMatchObject({ jobId: newer.jobId });
+    });
+
     it('never lifts a newer stop: the pause the owner saw must still be the one there', async () => {
       const s = await setup(); const j = await stopped(s); expire(s.store, 'both', j.jobId);
       const newer = job({ jobId: 'job_status0009', deliveryId: 'd-9' }); await s.store.putJob(newer);
