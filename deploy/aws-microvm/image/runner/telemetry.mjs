@@ -4,7 +4,7 @@
 // The runner is root and the agents are not, so nothing is installed in or asked of an agent.
 // Instead the runner reads what Updraft already writes: every run's run.log, which holds the
 // worker's header (job, issue, trigger, agent, profile), the agent's own machine-readable output
-// (Claude Code `--output-format stream-json`, Codex `exec --json`), and the worker's verification
+// (Claude Code and Kiro `--output-format stream-json`, Codex `exec --json`), and the worker's verification
 // markers. It tails those files while the job runs, so each event is timed when it is written,
 // and turns them into spans:
 //
@@ -1059,6 +1059,109 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     }
   }
 
+  /** Classify what a CLI said stopped it, without retaining its text. */
+  function classifyFailure(message) {
+    if (typeof message !== 'string' || summary.failureReason === 'billing') return;
+    if (/\binsufficient_quota\b|\bquota\b.*\bcheck your plan and billing\b/i.test(message)) summary.failureReason = 'billing';
+    else if (/unauthorized|authentication|invalid api key|not logged in|\b401\b/i.test(message)) summary.failureReason = 'auth';
+    else if (/quota|usage (cap|limit)|rate.limit|out of credits|\b429\b/i.test(message)) summary.failureReason = 'usage_cap';
+  }
+
+  // ---- Kiro chat --output-format stream-json ---------------------------------------------------
+
+  /** ACP tool kinds, as the tool whose arguments and category describe the same thing. */
+  const KIRO_TOOLS = { execute: 'Bash', read: 'Read', edit: 'Edit', search: 'Grep', fetch: 'WebFetch' };
+  const kiroEnded = new Set();
+
+  /**
+   * One stream-json record (its shape: src/agents/adapters/kiro.ts). Kiro reports its model,
+   * credits and tool calls, but neither token counts nor a cost in dollars: those stay unknown.
+   */
+  function onKiro(ev, at) {
+    const data = ev.data && typeof ev.data === 'object' ? ev.data : {};
+    // Only V3's records are known to report every tool call, so only there does none mean zero.
+    if (ev.type === 'runStarted' && data.engine === 'v3') streamObserved = true;
+    if (ev.type === 'runError') {
+      classifyFailure(data.message);
+      if (agentSpan) {
+        agentSpan.error = true;
+        agentSpan.attributes['error.type'] = 'runError';
+      }
+      return;
+    }
+    const u = data.update;
+    if (ev.type !== 'sessionUpdate' || !u || typeof u !== 'object') return;
+    if (agentSpan && typeof data.sessionId === 'string') agentSpan.attributes['gen_ai.agent.id'] ??= data.sessionId;
+    if (u.sessionUpdate === 'config_option_update') {
+      const model = (Array.isArray(u.configOptions) ? u.configOptions : []).find((o) => o?.id === 'model')?.currentValue;
+      if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+_-]{0,127}$/.test(model)) {
+        responseModel = model;
+        if (agentSpan) agentSpan.attributes['gen_ai.response.model'] = model;
+      }
+      return;
+    }
+    const info = u.sessionUpdate === 'session_info_update' ? u._meta?.kiro : null;
+    if (info?.kind === 'session_usage' && Array.isArray(info.credits)) {
+      // The session's running total: the last one counts.
+      const credits = info.credits.find((c) => c?.unit === 'credit')?.usage;
+      if (Number.isFinite(credits) && credits >= 0) summary.credits = credits;
+      return;
+    }
+    if (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update') return;
+    const id = u.toolCallId;
+    if (typeof id !== 'string' || kiroEnded.has(id)) return;
+    streamObserved = true;
+    const input = u.rawInput && typeof u.rawInput === 'object' ? u.rawInput : {};
+    let open = tools.get(id);
+    if (!open) {
+      // Some calls are only ever updated: the first record of an id opens it, whichever it is.
+      const kind = typeof u.kind === 'string' && /^[a-z_]{1,32}$/.test(u.kind) ? u.kind : typeof input.command === 'string' ? 'execute' : 'other';
+      const name = KIRO_TOOLS[kind] ?? kind;
+      const file = Array.isArray(u.locations) ? u.locations[0]?.path : undefined;
+      const detail = claudeToolAttributes(name, { command: input.command, file_path: file, path: file, url: input.url }, roots());
+      open = {
+        name,
+        category: detail['updraft.tool.category'],
+        command: typeof input.command === 'string' ? input.command : undefined,
+        span: {
+          traceId,
+          spanId: newSpanId(),
+          parentSpanId: agentSpan?.spanId ?? rootSpanId,
+          name: `execute_tool ${kind}`,
+          kind: KIND_INTERNAL,
+          start: at,
+          attributes: {
+            ...base(laneName()),
+            'gen_ai.operation.name': 'execute_tool',
+            'gen_ai.tool.name': kind,
+            'gen_ai.tool.call.id': id,
+            'gen_ai.tool.type': 'function',
+            'gen_ai.tool.call.arguments': content(input),
+            ...detail,
+          },
+        },
+      };
+      tools.set(id, open);
+    }
+    if (u.status !== 'completed' && u.status !== 'failed') return;
+    tools.delete(id);
+    kiroEnded.add(id);
+    summary.tools += 1;
+    const failed = u.status === 'failed';
+    const result = u.rawOutput && typeof u.rawOutput === 'object' ? u.rawOutput : {};
+    const text = [result.output, result.message].find((t) => typeof t === 'string') ?? '';
+    const a = open.span.attributes;
+    Object.assign(a, resultAttributes(open.category, open.name, text, failed, a['updraft.tool.command.programs']));
+    if (Number.isSafeInteger(result.exitCode)) a['updraft.tool.exit_code'] = result.exitCode;
+    if (failed) {
+      open.span.error = true;
+      a['error.type'] = 'tool_error';
+      summary.toolErrors += 1;
+    } else a['gen_ai.tool.call.result'] = content(text);
+    behavior.tool({ category: open.category, name: open.name, attrs: a, command: open.command, failed, start: open.span.start, end: at });
+    finish(open.span, at);
+  }
+
   // ---- Codex exec --json ---------------------------------------------------------------------
 
   const codexTool = (item) => {
@@ -1106,13 +1209,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
     }
     // Classify the CLI's error without retaining provider text or request content.
     if (ev.type === 'turn.failed' || ev.type === 'error' || ev.item?.type === 'error') {
-      const message = ev.error?.message ?? ev.message ?? ev.item?.message ?? '';
       if (ev.error?.code === 'insufficient_quota') summary.failureReason = 'billing';
-      if (typeof message === 'string' && summary.failureReason !== 'billing') {
-        if (/\binsufficient_quota\b|\bquota\b.*\bcheck your plan and billing\b/i.test(message)) summary.failureReason = 'billing';
-        else if (/unauthorized|authentication|invalid api key|not logged in|\b401\b/i.test(message)) summary.failureReason = 'auth';
-        else if (/quota|usage (cap|limit)|rate.limit|out of credits|\b429\b/i.test(message)) summary.failureReason = 'usage_cap';
-      }
+      classifyFailure(ev.error?.message ?? ev.message ?? ev.item?.message);
     }
     if (ev.type === 'thread.started' && agentSpan) {
       agentSpan.attributes['gen_ai.agent.id'] = typeof ev.thread_id === 'string' ? ev.thread_id : undefined;
@@ -1560,22 +1658,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       if (phase === 'agent' && isJsonLine(line)) {
         const ev = parseJson(line);
         if (!ev || typeof ev.type !== 'string') return;
-        // Kiro defaults to plain text. Only read explicit structured run totals.
-        if (h.adapter === 'kiro') {
-          if (!['completion', 'result', 'error'].includes(ev.type)) return;
-          const model = ev.model ?? ev.model_id;
-          if (typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:@/+_-]{0,127}$/.test(model)) responseModel = model;
-          const count = (v) => Number.isSafeInteger(v) && v >= 0 ? v : undefined;
-          const u = ev.usage ?? {};
-          reportedCalls = count(ev.tool_calls ?? u.tool_calls);
-          reportedErrors = count(ev.tool_errors ?? u.tool_errors);
-          summary.inputTokens = count(u.input_tokens);
-          summary.outputTokens = count(u.output_tokens);
-          hasTokenUsage = summary.inputTokens !== undefined || summary.outputTokens !== undefined;
-          const cost = ev.total_cost_usd ?? ev.cost_usd ?? u.cost_usd;
-          if (Number.isFinite(cost) && cost >= 0) summary.costUsd = cost;
-          return;
-        }
+        if (h.adapter === 'kiro') return onKiro(ev, at);
         if (h.adapter === 'vibe') return;
         streamObserved ||= ['assistant', 'result', 'turn.completed', 'item.completed'].includes(ev.type);
         if (h.adapter === 'codex' || ev.type.includes('.')) onCodex(ev, at);
@@ -1612,6 +1695,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
           // Input tokens served from the provider's prompt cache: part of inputTokens, not added to it.
           cachedInputTokens: hasTokenUsage ? ((vibeUsage ? vibeUsage['gen_ai.usage.cache_read.input_tokens'] : summary.cachedInputTokens) ?? undefined) : undefined,
           costUsd: summary.costUsd ?? undefined,
+          credits: summary.credits,
           toolCalls: streamObserved ? summary.tools : reportedCalls,
           toolErrors: streamObserved ? summary.toolErrors : reportedErrors,
           durationMs: Math.max(0, Math.round((agentSpan.end ?? at) - agentSpan.start)),
@@ -1619,6 +1703,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         Object.assign(agentSpan.attributes, {
           'updraft.agent.tool_calls': summary.usage.toolCalls,
           'updraft.agent.tool_errors': summary.usage.toolErrors,
+          'updraft.agent.reported_credits': summary.credits,
           'updraft.agent.compactions': compactions || undefined,
           ...behavior.attributes(agentSpan.start, agentSpan.end ?? at),
           'gen_ai.usage.input_tokens': summary.inputTokens || undefined,
@@ -1643,6 +1728,23 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       }
     },
   };
+}
+
+/**
+ * What the runs' agents reported of `key` (a RunSummary.usage key), added up; undefined when a
+ * run whose agent started did not report it. A sum over the others would read as an observed
+ * total, and zero as a measurement. A run whose agent never started used nothing.
+ */
+function reportedTotal(runSummaries, key) {
+  const ran = runSummaries.filter((r) => r.usage);
+  if (!ran.length || ran.some((r) => typeof r.usage[key] !== 'number')) return undefined;
+  return ran.reduce((n, r) => n + r.usage[key], 0);
+}
+
+/** The credits the runs' agents reported, when any did (as with their cost). */
+function creditsOf(runSummaries) {
+  const credits = runSummaries.map((r) => r.credits).filter((c) => typeof c === 'number');
+  return credits.length ? Math.round(credits.reduce((n, c) => n + c, 0) * 10_000) / 10_000 : undefined;
 }
 
 /**
@@ -1905,7 +2007,6 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
           }
           // The job in one wide event: what every run cost, changed and decided.
           const runSummaries = traces.map((t) => t.summary);
-          const sum = (f) => runSummaries.reduce((n, r) => n + (f(r) ?? 0), 0);
           const lastReview = [...runSummaries].reverse().find((r) => r.review)?.review ?? null;
           const lastChange = [...runSummaries].reverse().find((r) => r.change)?.change ?? null;
           const costs = runSummaries.filter((r) => typeof r.costUsd === 'number');
@@ -1937,11 +2038,12 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
               'updraft.runs.kinds': [...new Set(runSummaries.map((r) => r.kind).filter(Boolean))],
               'updraft.runs.failed': runSummaries.filter((r) => r.outcome && r.outcome !== 'succeeded').length,
               'updraft.agent.thrashing': runSummaries.some((r) => r.thrashing),
-              'gen_ai.usage.input_tokens': sum((r) => r.inputTokens) || undefined,
-              'gen_ai.usage.output_tokens': sum((r) => r.outputTokens) || undefined,
+              'gen_ai.usage.input_tokens': reportedTotal(runSummaries, 'inputTokens'),
+              'gen_ai.usage.output_tokens': reportedTotal(runSummaries, 'outputTokens'),
               'updraft.agent.reported_cost_usd': costs.length ? costs.reduce((n, r) => n + r.costUsd, 0) : undefined,
-              'updraft.agent.tool_calls': sum((r) => r.tools),
-              'updraft.agent.tool_errors': sum((r) => r.toolErrors),
+              'updraft.agent.tool_calls': reportedTotal(runSummaries, 'toolCalls'),
+              'updraft.agent.tool_errors': reportedTotal(runSummaries, 'toolErrors'),
+              'updraft.agent.reported_credits': creditsOf(runSummaries),
               'updraft.review.verdict': lastReview?.verdict,
               'updraft.review.findings': lastReview?.findings,
               'updraft.review.outcome': lastReview?.outcome,
@@ -1985,16 +2087,18 @@ export function createAgentTracer({ runsDir: givenRunsDir = null, confineTo: giv
       const runSummaries = [...runs.values()].map((r) => r.trace.summary);
       const costs = runSummaries.filter((r) => typeof r.costUsd === 'number');
       const adapters = [...new Set(runSummaries.map((r) => r.adapter).filter((a) => typeof a === 'string' && a !== ''))].sort();
+      const reported = Object.fromEntries(
+        ['inputTokens', 'outputTokens', 'toolCalls', 'toolErrors'].map((key) => [key, reportedTotal(runSummaries, key)]).filter(([, value]) => value !== undefined),
+      );
       const totals = {
         runs: runSummaries.length,
-        inputTokens: runSummaries.reduce((n, r) => n + (r.inputTokens ?? 0), 0),
-        outputTokens: runSummaries.reduce((n, r) => n + (r.outputTokens ?? 0), 0),
+        // Each absent when some run did not report it: unknown, never zero.
+        ...reported,
         // Only when every run with token usage reported its cache reads: a sum over the runs
         // that did would read as an observed total. Absent otherwise.
         ...(cachedKnown(runSummaries) ? { cachedInputTokens: runSummaries.reduce((n, r) => n + (r.cachedInputTokens ?? 0), 0) } : {}),
         ...(costs.length ? { costUsd: Math.round(costs.reduce((n, r) => n + r.costUsd, 0) * 10_000) / 10_000 } : {}),
-        toolCalls: runSummaries.reduce((n, r) => n + (r.usage?.toolCalls ?? 0), 0),
-        toolErrors: runSummaries.reduce((n, r) => n + (r.usage?.toolErrors ?? 0), 0),
+        ...(creditsOf(runSummaries) !== undefined ? { credits: creditsOf(runSummaries) } : {}),
         thrashing: runSummaries.some((r) => r.thrashing),
         durationMs: Math.max(0, Math.round(now() - startedAt)),
       };

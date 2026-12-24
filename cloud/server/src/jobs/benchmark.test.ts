@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { benchmark } from './benchmark.js';
-import { stepsOf } from './lifecycle.js';
+import { stepsOf, telemetryOf } from './lifecycle.js';
 import type { JobSummary } from '../store/store.js';
 
 const job: JobSummary = {
@@ -34,4 +34,19 @@ it.each([
     no_submission_reason: expected, files_changed: null,
     steps: [{ tool_calls: 0, tool_errors: null, cost_usd: null, input_tokens: null }],
   });
+});
+
+it('reports what Kiro reported: its model, credits and tool calls, with tokens and dollars null', () => {
+  const steps = stepsOf([{ kind: 'implement', adapter: 'kiro', model: 'claude-sonnet-4.5', modelSource: 'response', outcome: 'succeeded',
+    measuredTools: true, usage: { credits: 0.66, toolCalls: 2, toolErrors: 1, durationMs: 1000 } }]);
+  expect(benchmark({ ...job, detail: { steps } })).toMatchObject({
+    credits: 0.66, tool_calls: 2, tool_errors: 1, input_tokens: null, output_tokens: null, cost_usd: null,
+    steps: [{ model: 'claude-sonnet-4.5', model_source: 'response', credits: 0.66, tool_calls: 2, tool_errors: 1, input_tokens: null, cost_usd: null }],
+  });
+});
+
+it('keeps totals a runner left out absent, and reads the ones it sent', () => {
+  const report = (totals: object) => telemetryOf({ traceId: 'a'.repeat(32), totals })?.totals;
+  expect(report({ runs: 1, credits: 0.66, toolCalls: 2, durationMs: 5 })).toEqual({ runs: 1, credits: 0.66, toolCalls: 2, thrashing: false, durationMs: 5 });
+  expect(report({ runs: 1, inputTokens: 0, toolErrors: 0, durationMs: 5 })).toEqual({ runs: 1, inputTokens: 0, toolErrors: 0, thrashing: false, durationMs: 5 });
 });

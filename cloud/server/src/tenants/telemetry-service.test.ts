@@ -640,7 +640,7 @@ describe('links to a trace', () => {
       spans: 0,
       exported: 0,
       failed: 0,
-      totals: { runs: 2, inputTokens: 0, outputTokens: 0, toolCalls: 0, toolErrors: 0, thrashing: false, durationMs: 0 },
+      totals: { runs: 2, thrashing: false, durationMs: 0 },
     });
     expect(telemetryOf({ traceId, local: true })!.local).toBe(true);
   });

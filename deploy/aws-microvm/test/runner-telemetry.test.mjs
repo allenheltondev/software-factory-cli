@@ -1240,7 +1240,6 @@ describe('the OTLP exporter', () => {
 describe('benchmark observations', () => {
   it.each([
     ['kiro', 'Done', '', {}],
-    ['kiro', '{"type":"completion","model_id":"ergo","usage":{"input_tokens":9,"output_tokens":3},"cost_usd":0.02,"tool_calls":4,"tool_errors":1}', '', { inputTokens: 9, outputTokens: 3, costUsd: 0.02, toolCalls: 4, toolErrors: 1 }],
     ['vibe', 'Done', 'vibe usage: {"modelSteps":2}', {}],
     ['vibe', 'Done', 'vibe usage: {"toolCalls":3,"toolErrors":0}', { toolCalls: 3, toolErrors: 0 }],
     ['claude', '{"type":"result","subtype":"success"}', '', { toolCalls: 0, toolErrors: 0 }],
@@ -1255,10 +1254,6 @@ describe('benchmark observations', () => {
     expect(step.change).toMatchObject({ files: 1, commits: 2, insertions: 5, deletions: 2 });
     expect(step.usage.toolCalls).toBe(expected.toolCalls);
     expect(step.usage.toolErrors).toBe(expected.toolErrors);
-    if (expected.costUsd) {
-      expect(step.model).toBe('ergo');
-      expect(step.usage).toMatchObject(expected);
-    }
   });
 });
 
@@ -1276,4 +1271,70 @@ it.each([
   const detail = finishDetail({ summary: { jobId: 'job_ev9001', kind: 'review', outcome: 'failed', runId: 'run_1' }, telemetry });
   expect(detail.steps[0]).toMatchObject({ model: 'review-model', failureReason: category });
   expect(JSON.stringify(detail.steps)).not.toContain('private-text');
+});
+
+describe('kiro stream-json', () => {
+  // Written by the real kiro-cli 3.5.0: test/fixtures/kiro/README.md.
+  const fixture = (name) => fs.readFileSync(new URL(`../../../test/fixtures/kiro/${name}`, import.meta.url), 'utf8').trimEnd();
+  const run = async (output, { outcome = 'succeeded', runs = [] } = {}) => {
+    const t = setup();
+    await t.step('run_1', [header({ adapter: 'kiro', agent: 'ergo' }).replace(' model "claude-opus-4-1" (config);', ' model CLI default;'), output, '---- end of agent output ----', 'exit: code 0 after 4s', `outcome: ${outcome}`, ''].join('\n'), 100);
+    for (const [id, text] of runs) await t.step(id, text, 100);
+    const telemetry = await t.tracer.stop({ outcome });
+    const detail = finishDetail({ summary: { event: { name: 'issues' }, jobId: 'job_ev9001', runId: 'run_1', outcome }, telemetry });
+    return { telemetry, detail, step: detail.steps[0], spans: JSON.parse(JSON.stringify(t.exporter.spans)) };
+  };
+  const without = (text, drop) => text.split('\n').filter((line) => !drop(line)).join('\n');
+
+  it('reports the model, credits and tool calls, and leaves tokens and dollars unknown', async () => {
+    const { step, detail, spans } = await run(fixture('stream-json-3.5.0.jsonl'));
+    expect(step).toMatchObject({ adapter: 'kiro', model: 'claude-sonnet-4.5', modelSource: 'response', measuredTools: true, usage: { credits: 0.66, toolCalls: 2, toolErrors: 1 } });
+    const sent = JSON.parse(JSON.stringify({ usage: step.usage, totals: detail.telemetry.totals }));
+    for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'costUsd']) {
+      expect(sent.usage).not.toHaveProperty(key);
+      expect(sent.totals).not.toHaveProperty(key);
+    }
+    expect(sent.totals).toMatchObject({ credits: 0.66, toolCalls: 2, toolErrors: 1 });
+    const agent = one(spans, 'invoke_agent implement / ergo');
+    expect(agent.attributes).toMatchObject({ 'gen_ai.response.model': 'claude-sonnet-4.5', 'updraft.agent.reported_credits': 0.66, 'updraft.agent.tool_calls': 2, 'updraft.agent.tool_errors': 1 });
+    expect(agent.attributes).not.toHaveProperty('gen_ai.usage.input_tokens');
+    const tools = byName(spans, 'execute_tool execute');
+    expect(tools.map((s) => s.attributes['updraft.tool.exit_code'])).toEqual([0, 3]);
+    // Without the tenant's say, no command, output or reply is recorded.
+    expect(JSON.stringify(spans)).not.toContain('echo out');
+    expect(JSON.stringify(spans)).not.toContain('All done');
+  });
+
+  it('counts a call Kiro only ever updates, once', async () => {
+    const { step } = await run(without(fixture('stream-json-3.5.0.jsonl'), (l) => l.includes('"sessionUpdate":"tool_call"')));
+    expect(step.usage).toMatchObject({ toolCalls: 2, toolErrors: 1 });
+  });
+
+  it('keeps each metric Kiro did not report unknown, not zero', async () => {
+    const { step, detail } = await run(without(fixture('stream-json-3.5.0.jsonl'), (l) => l.includes('session_usage') || l.includes('config_option_update')));
+    expect(step.model).toBeUndefined();
+    expect(step.usage.credits).toBeUndefined();
+    expect(detail.telemetry.totals).not.toHaveProperty('credits');
+
+    const text = await run('Done.');
+    expect(text.step.model).toBeUndefined();
+    expect(text.step.measuredTools).toBeUndefined();
+    for (const key of ['inputTokens', 'outputTokens', 'toolCalls', 'toolErrors', 'costUsd', 'credits']) expect(text.detail.telemetry.totals).not.toHaveProperty(key);
+    const root = one(text.spans, 'invoke_workflow updraft');
+    expect(root.attributes).not.toHaveProperty('updraft.agent.tool_calls');
+  });
+
+  it('a failed run called no tools, and spent an unknown number of credits', async () => {
+    const { step } = await run(fixture('stream-json-error-3.5.0.jsonl'), { outcome: 'failed' });
+    expect(step.usage).toMatchObject({ toolCalls: 0, toolErrors: 0 });
+    expect(step.usage.credits).toBeUndefined();
+  });
+
+  it("a job's tokens are unknown when one of its runs did not report them", async () => {
+    const claudeRun = [header({ runId: 'run_2', kind: 'review' }), '{"type":"assistant","message":{"id":"m1","model":"claude-opus","content":[],"usage":{"input_tokens":7,"output_tokens":2}}}', '---- end of agent output ----', 'outcome: succeeded', ''].join('\n');
+    const { telemetry } = await run(fixture('stream-json-3.5.0.jsonl'), { runs: [['run_2', claudeRun]] });
+    expect(telemetry.runs.find((r) => r.runId === 'run_2').usage).toMatchObject({ inputTokens: 7, outputTokens: 2 });
+    expect(telemetry.totals).not.toHaveProperty('inputTokens');
+    expect(telemetry.totals).toMatchObject({ runs: 2, toolCalls: 2 });
+  });
 });

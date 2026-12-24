@@ -23,7 +23,7 @@ function metrics(step: JobStep) {
   return {
     kind: step.kind, adapter: step.adapter ?? null, agent: step.agent ?? null,
     model: step.model ?? null, model_source: step.modelSource ?? null,
-    input_tokens: u?.inputTokens ?? null, output_tokens: u?.outputTokens ?? null, cost_usd: u?.costUsd ?? null,
+    input_tokens: u?.inputTokens ?? null, output_tokens: u?.outputTokens ?? null, cost_usd: u?.costUsd ?? null, credits: u?.credits ?? null,
     tool_calls: tools ? u?.toolCalls ?? null : null, tool_errors: tools ? u?.toolErrors ?? null : null,
     duration_seconds: u?.durationMs === undefined ? null : u.durationMs / 1000,
     outcome: step.outcome ?? null, failure_reason: failure(step), error: step.error ?? null,
@@ -45,7 +45,7 @@ export function benchmark(job: JobSummary) {
     reason ??= result === 'deferred' ? 'usage_cap' : result === 'success' ? 'unknown' : result;
   }
   const observations = steps.map(metrics);
-  function total(key: 'tool_calls' | 'tool_errors' | 'input_tokens' | 'output_tokens' | 'cost_usd') {
+  function total(key: 'tool_calls' | 'tool_errors' | 'input_tokens' | 'output_tokens' | 'cost_usd' | 'credits') {
     if (!observations.length || observations.some(s => s[key] === null)) return null;
     return observations.reduce((sum, s) => sum + (s[key] ?? 0), 0);
   }
@@ -57,7 +57,7 @@ export function benchmark(job: JobSummary) {
     deletions: diff.deletions, commits: diff.commits,
     steps: observations,
     tool_calls: total('tool_calls'), tool_errors: total('tool_errors'),
-    input_tokens: total('input_tokens'), output_tokens: total('output_tokens'), cost_usd: total('cost_usd'),
+    input_tokens: total('input_tokens'), output_tokens: total('output_tokens'), cost_usd: total('cost_usd'), credits: total('credits'),
     review_cycles: d?.loop?.reviews ?? null,
     review_attempts: reviewAttempts,
     revision_rounds: d?.loop?.rounds ?? null,

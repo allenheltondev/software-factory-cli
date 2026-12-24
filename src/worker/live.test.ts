@@ -776,7 +776,7 @@ describe('LiveExecutor (Kiro adapter, fake kiro-cli)', { timeout: 120_000 }, () 
 
     expect(result).toMatchObject({ outcome: 'succeeded', summary: { commitCount: 1, commits: [expect.stringMatching(/ Add the roster page with Kiro$/)] } });
     const got = JSON.parse(readFileSync(record, 'utf8')) as { argv: string[]; prompt: string; hasApiKey: boolean };
-    expect(got.argv).toEqual(['chat', '--no-interactive', '--v3', '--trust-all-tools', '--model', 'some-model']);
+    expect(got.argv).toEqual(['chat', '--no-interactive', '--v3', '--trust-all-tools', '--output-format', 'stream-json', '--model', 'some-model']);
     expect(got.prompt).toBe(readFileSync(join(paths.runsDir, c.run.id, 'prompt.md'), 'utf8'));
     expect(got.hasApiKey).toBe(true);
     expect(result.summary?.lastOutput).toEqual(['Added the roster page.', 'npm test passed.']);

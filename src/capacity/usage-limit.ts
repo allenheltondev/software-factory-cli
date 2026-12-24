@@ -104,11 +104,12 @@ const clean = (s: string) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/
 
 /**
  * What a transcript event (Codex `--json`, Claude `stream-json`) says went wrong with the run itself:
- * Codex's `error` and `turn.failed`, Claude's `result` when it reports an error. Every other event is
+ * Codex's `error` and `turn.failed`, Claude's `result` when it reports an error, Kiro's `runError`. Every other event is
  * the agent's work (files it read, command output, what it wrote), which can mention any error.
  */
 function eventErrors(o: Record<string, unknown>): unknown[] {
   if (o.type === 'error' || o.type === 'turn.failed') return [o.message, o.error, (o.error as { message?: unknown } | null | undefined)?.message];
+  if (o.type === 'runError') return [(o.data as { message?: unknown } | null | undefined)?.message];
   if (o.type !== 'result') return [];
   const errors = Array.isArray(o.errors) ? (o.errors as unknown[]) : [];
   return o.is_error ? [o.result, o.error, ...errors] : errors;
