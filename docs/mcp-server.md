@@ -147,6 +147,22 @@ the person belongs to one installation.
 | `update_telemetry` / `set_package_registries` / `set_subscription_routing` | `config:write` | Telemetry on or off (and content capture), registry hosts (owners), subscription routing on or off. |
 | `get_insights` | `insights:read` | Outcomes over a window (`24h`, `7d`, `30d`, `90d`, `all`), as `updraft stats` gives them. |
 
+### Resuming a paused issue
+
+An installation owner with `jobs:write` can call `resume_workflow` with either
+`{"installation_id":55,"workflow_id":"9-i12"}` or
+`{"installation_id":55,"repository":"acme/web","issue":12}`.
+For a `workflow_paused` refusal, pass its `workflowId` as `workflow_id` and copy its `pause`
+object unchanged, even if the original job has expired. For example, a pinned request is
+`{"installation_id":55,"workflow_id":"9-i12","pause":{"jobId":"job_oldtrial","at":1000,"subject":12}}`.
+Retry with the exact same arguments. A newer stop returns a conflict and stays in place.
+**Omitting `pause` resumes whichever pause is current. Replaying that call can clear a newer stop.**
+An issue pause applies across teams and trials. Resuming it allows future dispatch and starts no job.
+
+The response includes `workflowId`, `priorState` and `resumed`. A cleared pause returns
+`"paused"` and `true`. Repeating the call returns `"unpaused"` and `false`. A stop still
+in progress or a newer pause detected during resume returns a conflict.
+
 ### Comparing jobs
 
 After launch, `get_job` includes `job.benchmark`. Use these nullable measurements for comparisons.

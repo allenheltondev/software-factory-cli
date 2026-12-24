@@ -168,9 +168,35 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
   });
   r.register('jobs', 'resume_workflow', {
     title: 'Resume a paused workflow', annotations: WRITE,
-    input: { installation_id: installationId, workflow_id: z.string().regex(/^[0-9]+-[ip][0-9]+$/).describe('The workflow id, e.g. 123456-i42') },
-    description: 'Lift the pause on a workflow (get_workflow shows it), so future GitHub events continue it. Runs nothing by itself.',
-    run: async ({ installation_id, workflow_id }) => post(`${await base(installation_id)}/workflows/${workflow_id}/resume`),
+    input: {
+      installation_id: installationId,
+      workflow_id: z.string().regex(/^[1-9][0-9]{0,19}-[ip][1-9][0-9]{0,9}$/).optional().describe('The instance id from workflow_paused, e.g. 123456-i42'),
+      repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).optional().describe('owner/name, together with issue'),
+      issue: z.number().int().positive().max(9_999_999_999).optional(),
+      pause: z.object({
+        jobId: z.string().min(1),
+        at: z.number().int().nonnegative(),
+        subject: z.number().int().positive(),
+      }).optional().describe('Copy the pause object from workflow_paused unchanged, including on retries.'),
+    },
+    description: 'Owners only. Resume by workflow_id or repository and issue. Pass pause from the refusal to protect newer stops. Omitting pause resumes the current pause and is unsafe to replay. Returns priorState and starts no job.',
+    run: async ({ installation_id, workflow_id, repository, issue, pause }) => {
+      if (workflow_id ? repository !== undefined || issue !== undefined : !repository || !issue) {
+        throw new ToolError('Provide either workflow_id or both repository and issue.');
+      }
+      const root = await base(installation_id);
+      let id = workflow_id;
+      if (repository && issue) {
+        const { repositories } = await get(`${root}/repositories`) as { repositories: { id: number; fullName: string }[] };
+        const repo = repositories.find(r => r.fullName.toLowerCase() === repository.toLowerCase());
+        if (!repo) throw new ToolError('Repository not found in this installation. Use the workflow_id from the refusal.');
+        id = `${repo.id}-i${issue}`;
+      }
+      if (pause && pause.subject !== Number(id?.split('-')[1]?.slice(1))) {
+        throw new ToolError('The pause subject must match the workflow being resumed.');
+      }
+      return post(`${root}/workflows/${id}/resume`, { ...pause, idempotent: true });
+    },
   });
   r.register('jobs', 'cancel_queued_job', {
     title: 'Cancel a queued job', annotations: DESTRUCTIVE, input: { installation_id: installationId, job_id: jobId },
