@@ -231,6 +231,8 @@ When a job ends, its measurements are also sent as OTLP logs (`/v1/logs`) and me
 
 The log records carry the same names as attributes. **A value the agent did not report is absent**,
 never zero: Kiro reports no tokens or dollars, so its jobs have credits and tool counts only.
+A job's credits are its Kiro runs' alone, and absent when one of those did not report them. A Kiro
+run stopped during a tool call has that call counted, and no `tool_errors`: how it ended is unknown.
 
 Metrics are grouped by `updraft.repository`, `updraft.job.id` and, for a job, `updraft.job.outcome`;
 for a run, `updraft.agent.model`, `updraft.agent.adapter`, `updraft.agent.profile`,

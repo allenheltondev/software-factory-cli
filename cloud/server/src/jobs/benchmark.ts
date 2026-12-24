@@ -45,10 +45,13 @@ export function benchmark(job: JobSummary) {
     reason ??= result === 'deferred' ? 'usage_cap' : result === 'success' ? 'unknown' : result;
   }
   const observations = steps.map(metrics);
-  function total(key: 'tool_calls' | 'tool_errors' | 'input_tokens' | 'output_tokens' | 'cost_usd' | 'credits') {
-    if (!observations.length || observations.some(s => s[key] === null)) return null;
-    return observations.reduce((sum, s) => sum + (s[key] ?? 0), 0);
+  function total(key: 'tool_calls' | 'tool_errors' | 'input_tokens' | 'output_tokens' | 'cost_usd' | 'credits', of = observations) {
+    if (!of.length || of.some(s => s[key] === null)) return null;
+    return of.reduce((sum, s) => sum + (s[key] ?? 0), 0);
   }
+  // Only Kiro bills in credits: another agent's step has none, which is not the same as unknown.
+  // The runner adds them up the same way (creditsOf, deploy/aws-microvm/image/runner/telemetry.mjs).
+  const credits = total('credits', observations.filter(s => s.adapter === 'kiro'));
   return {
     launched_at: job.createdAt, started_at: job.startedAt ?? null, finished_at: job.finishedAt ?? null,
     queue_wait_seconds: queueWaitSeconds,
@@ -57,7 +60,7 @@ export function benchmark(job: JobSummary) {
     deletions: diff.deletions, commits: diff.commits,
     steps: observations,
     tool_calls: total('tool_calls'), tool_errors: total('tool_errors'),
-    input_tokens: total('input_tokens'), output_tokens: total('output_tokens'), cost_usd: total('cost_usd'), credits: total('credits'),
+    input_tokens: total('input_tokens'), output_tokens: total('output_tokens'), cost_usd: total('cost_usd'), credits: credits === null ? null : Math.round(credits * 10_000) / 10_000,
     review_cycles: d?.loop?.reviews ?? null,
     review_attempts: reviewAttempts,
     revision_rounds: d?.loop?.rounds ?? null,

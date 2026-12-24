@@ -45,6 +45,15 @@ it('reports what Kiro reported: its model, credits and tool calls, with tokens a
   });
 });
 
+it("adds up Kiro's credits in a mixed team, and only leaves them null when a Kiro step's are unknown", () => {
+  const kiro = (kind: string, credits?: number) => ({ kind, adapter: 'kiro', measuredTools: true, usage: { ...(credits === undefined ? {} : { credits }), toolCalls: 1, toolErrors: 0 } });
+  const codex = { kind: 'review', adapter: 'codex', usage: { inputTokens: 10, outputTokens: 2, toolCalls: 3, toolErrors: 0 } };
+  const credits = (steps: unknown[]) => benchmark({ ...job, detail: { steps: stepsOf(steps) } }).credits;
+  expect(credits([kiro('implement', 0.1), codex, kiro('revision', 0.2)])).toBe(0.3);
+  expect(credits([kiro('implement', 0.66), codex, kiro('revision')])).toBeNull();
+  expect(credits([codex])).toBeNull();
+});
+
 it('keeps totals a runner left out absent, and reads the ones it sent', () => {
   const report = (totals: object) => telemetryOf({ traceId: 'a'.repeat(32), totals })?.totals;
   expect(report({ runs: 1, credits: 0.66, toolCalls: 2, durationMs: 5 })).toEqual({ runs: 1, credits: 0.66, toolCalls: 2, thrashing: false, durationMs: 5 });

@@ -1352,6 +1352,36 @@ describe('kiro stream-json', () => {
     expect(log).toEqual(expect.arrayContaining([expect.stringMatching(/log record\(s\) not sent \(HTTP 404\)/), expect.stringMatching(/metric point\(s\) not sent \(HTTP 404\)/)]));
   });
 
+  it('counts a call the run was stopped during, and leaves its errors unknown', async () => {
+    const lines = fixture('stream-json-3.5.0.jsonl').split('\n');
+    const type = (l) => JSON.parse(l).data?.update;
+    const ids = [...new Set(lines.map((l) => type(l)?.toolCallId).filter(Boolean))];
+    const ended = (l, id) => type(l)?.toolCallId === id && ['completed', 'failed'].includes(type(l).status);
+    // Cut just before the first call's end, then just before the second's.
+    const cut = (id) => lines.slice(0, lines.findIndex((l) => ended(l, id))).join('\n');
+    for (const [n, id] of ids.entries()) {
+      const { step, detail, spans } = await run(cut(id), { outcome: 'canceled' });
+      const started = new Set(cut(id).split('\n').map((l) => type(l)?.toolCallId).filter(Boolean)).size;
+      expect(started).toBeGreaterThan(n);
+      expect(step.usage.toolCalls).toBe(started);
+      expect(step.usage.toolErrors).toBeUndefined();
+      expect(detail.telemetry.totals.toolCalls).toBe(started);
+      expect(detail.telemetry.totals).not.toHaveProperty('toolErrors');
+      expect(byName(spans, 'execute_tool execute')).toHaveLength(started);
+    }
+    // Stopped between calls: every one it made has ended, so both counts are known.
+    const between = lines.slice(0, lines.findIndex((l) => ended(l, ids.at(-1))) + 1).join('\n');
+    expect((await run(between, { outcome: 'canceled' })).step.usage).toMatchObject({ toolCalls: 2, toolErrors: 1 });
+  });
+
+  it("adds up only Kiro's credits in a mixed team, and not when a Kiro run's are unknown", async () => {
+    const other = (adapter, output) => [header({ adapter, kind: 'review' }).replaceAll('run_1', 'run_2'), output, '---- end of agent output ----', 'exit: code 0 after 4s', 'outcome: succeeded', ''].join('\n');
+    const mixed = await run(fixture('stream-json-3.5.0.jsonl'), { runs: [['run_2', other('codex', '{"type":"turn.completed"}')]] });
+    expect(mixed.detail.telemetry.totals).toMatchObject({ runs: 2, credits: 0.66 });
+    const unknown = await run(fixture('stream-json-3.5.0.jsonl'), { runs: [['run_2', other('kiro', 'Done.')]] });
+    expect(unknown.detail.telemetry.totals).not.toHaveProperty('credits');
+  });
+
   it('counts a call Kiro only ever updates, once', async () => {
     const { step } = await run(without(fixture('stream-json-3.5.0.jsonl'), (l) => l.includes('"sessionUpdate":"tool_call"')));
     expect(step.usage).toMatchObject({ toolCalls: 2, toolErrors: 1 });

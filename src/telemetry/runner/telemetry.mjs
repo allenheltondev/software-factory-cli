@@ -1151,6 +1151,8 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
   /** ACP tool kinds, as the tool whose arguments and category describe the same thing. */
   const KIRO_TOOLS = { execute: 'Bash', read: 'Read', edit: 'Edit', search: 'Grep', fetch: 'WebFetch' };
   const kiroEnded = new Set();
+  /** Whether the agent ended with a Kiro call that never said how it ended: its errors are then unknown. */
+  let kiroUnfinished = false;
 
   /**
    * One stream-json record (its shape: src/agents/adapters/kiro.ts). Kiro reports its model,
@@ -1221,11 +1223,12 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
         },
       };
       tools.set(id, open);
+      // Counted as it starts: a run stopped during a call still made it.
+      summary.tools += 1;
     }
     if (u.status !== 'completed' && u.status !== 'failed') return;
     tools.delete(id);
     kiroEnded.add(id);
-    summary.tools += 1;
     const failed = u.status === 'failed';
     const result = u.rawOutput && typeof u.rawOutput === 'object' ? u.rawOutput : {};
     const text = [result.output, result.message].find((t) => typeof t === 'string') ?? '';
@@ -1654,6 +1657,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
       if (key !== '') finish(ctx.span, at);
     }
     closeTurn(at, null, false);
+    if (h.adapter === 'kiro' && tools.size) kiroUnfinished = true;
     for (const t of tools.values()) {
       // A tool still open when the agent ended: it never answered.
       t.span.error = true;
@@ -1776,7 +1780,7 @@ export function createRunTrace({ traceId, rootSpanId, runDir, captureContent, re
           costUsd: summary.costUsd ?? undefined,
           credits: summary.credits,
           toolCalls: streamObserved ? summary.tools : reportedCalls,
-          toolErrors: streamObserved ? summary.toolErrors : reportedErrors,
+          toolErrors: kiroUnfinished ? undefined : streamObserved ? summary.toolErrors : reportedErrors,
           durationMs: Math.max(0, Math.round((agentSpan.end ?? at) - agentSpan.start)),
         };
         Object.assign(agentSpan.attributes, {
@@ -1820,10 +1824,14 @@ function reportedTotal(runSummaries, key) {
   return ran.reduce((n, r) => n + r.usage[key], 0);
 }
 
-/** The credits the runs' agents reported, when any did (as with their cost). */
+/**
+ * The credits of the Kiro runs, the only agent that bills in them: the others have none to report,
+ * so they do not make the total unknown. Undefined when a Kiro run did not report its own.
+ * The console's benchmark adds them up the same way (cloud/server/src/jobs/benchmark.ts).
+ */
 function creditsOf(runSummaries) {
-  const credits = runSummaries.map((r) => r.credits).filter((c) => typeof c === 'number');
-  return credits.length ? Math.round(credits.reduce((n, c) => n + c, 0) * 10_000) / 10_000 : undefined;
+  const credits = reportedTotal(runSummaries.filter((r) => r.adapter === 'kiro'), 'credits');
+  return credits === undefined ? undefined : Math.round(credits * 10_000) / 10_000;
 }
 
 /** The job's totals: what every run cost and did. Each is absent when it is not known, never zero. */
