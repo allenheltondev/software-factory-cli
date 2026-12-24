@@ -1305,6 +1305,53 @@ describe('kiro stream-json', () => {
     expect(JSON.stringify(spans)).not.toContain('All done');
   });
 
+  /** The job's logs and metrics as an OTLP endpoint gets them. */
+  const signals = async (output, { outcome = 'succeeded', answer = () => ({ ok: true, status: 200 }), redact } = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'updraft-signals-'));
+    const runsDir = path.join(dir, 'runs');
+    fs.mkdirSync(path.join(runsDir, 'run_1'), { recursive: true });
+    fs.writeFileSync(path.join(runsDir, 'run_1', 'run.log'), [header({ adapter: 'kiro', agent: 'ergo' }).replace(' model "claude-opus-4-1" (config);', ' model CLI default;'), output, '---- end of agent output ----', 'exit: code 0 after 4s', `outcome: ${outcome}`, ''].join('\n'));
+    const posts = [];
+    const log = [];
+    const fetch = async (url, init) => (posts.push({ url, body: JSON.parse(init.body) }), answer(url));
+    const exporter = createExporter({ endpoint: 'https://o.example.com', logs: { url: 'https://o.example.com/v1/logs' }, metrics: { url: 'https://o.example.com/v1/metrics' }, resource: { 'service.name': 'updraft' }, fetch, log: (l) => log.push(l), ...(redact ? { redact } : {}) });
+    const report = await createAgentTracer({ runsDir, exporter, ...(redact ? { redact } : {}) }).stop({ outcome, deliveryId: 'd1', budgetMs: 5_000 });
+    fs.rmSync(dir, { recursive: true, force: true });
+    const plain = (attrs) => Object.fromEntries(attrs.map(({ key, value }) => [key, value.stringValue ?? value.doubleValue ?? (value.intValue !== undefined ? Number(value.intValue) : value.arrayValue?.values.map((v) => v.stringValue))]));
+    const body = (signal) => posts.find((p) => p.url.endsWith(`/v1/${signal}`))?.body;
+    const records = body('logs').resourceLogs[0].scopeLogs[0].logRecords.map((r) => ({ ...r, attributes: plain(r.attributes) }));
+    const points = Object.fromEntries(body('metrics').resourceMetrics[0].scopeMetrics[0].metrics.map((m) => [m.name, m.gauge.dataPoints.map((p) => ({ value: p.asDouble ?? Number(p.asInt), attributes: plain(p.attributes) }))]));
+    return { posts, log, report, records, points };
+  };
+
+  it("sends the job's model, credits and tool counts as OTLP logs and metrics, and nothing for tokens or dollars", async () => {
+    const { records, points, report, log } = await signals(fixture('stream-json-3.5.0.jsonl'));
+    const [run, job] = records;
+    expect(run).toMatchObject({ traceId: report.traceId, severityText: 'INFO', attributes: { 'event.name': 'updraft.agent.run', 'updraft.agent.adapter': 'kiro', 'updraft.agent.profile': 'ergo', 'updraft.agent.model': 'claude-sonnet-4.5', 'updraft.agent.run.credits': 0.66, 'updraft.agent.run.tool_calls': 2, 'updraft.agent.run.tool_errors': 1 } });
+    expect(job).toMatchObject({ traceId: report.traceId, spanId: report.rootSpanId, attributes: { 'event.name': 'updraft.job', 'updraft.job.outcome': 'succeeded', 'updraft.delivery.id': 'd1', 'updraft.job.models': ['claude-sonnet-4.5'], 'updraft.job.credits': 0.66, 'updraft.job.tool_calls': 2, 'updraft.job.tool_errors': 1 } });
+    expect(points['updraft.job.credits']).toEqual([{ value: 0.66, attributes: expect.objectContaining({ 'updraft.job.outcome': 'succeeded' }) }]);
+    expect(points['updraft.job.tool_calls'][0].value).toBe(2);
+    expect(points['updraft.job.tool_errors'][0].value).toBe(1);
+    expect(points['updraft.agent.run.credits']).toEqual([{ value: 0.66, attributes: expect.objectContaining({ 'updraft.agent.model': 'claude-sonnet-4.5', 'updraft.agent.adapter': 'kiro' }) }]);
+    const names = [...Object.keys(points), ...records.flatMap((r) => Object.keys(r.attributes))];
+    expect(names.filter((n) => /token|cost/.test(n))).toEqual([]);
+    expect(log).toEqual(expect.arrayContaining(['agent telemetry: 2 of 2 log record(s) sent']));
+  });
+
+  it('sends no metric Kiro did not report, a failed job as an error record, and every string redacted', async () => {
+    const { records, points, posts } = await signals('Done.', { outcome: 'failed', redact: (t) => t.replaceAll('ergo', '[redacted]') });
+    expect(Object.keys(points).filter((n) => /credits|tool|token|cost/.test(n))).toEqual([]);
+    expect(records.map((r) => r.severityText)).toEqual(['ERROR', 'ERROR']);
+    expect(records[0].attributes).not.toHaveProperty('updraft.agent.model');
+    expect(JSON.stringify(posts)).not.toContain('ergo');
+  });
+
+  it('a destination that takes only traces still gets them, and the refusals are only logged', async () => {
+    const { report, log } = await signals(fixture('stream-json-3.5.0.jsonl'), { answer: (url) => (url.endsWith('/v1/traces') ? { ok: true, status: 200 } : { ok: false, status: 404 }) });
+    expect(report).toMatchObject({ exported: report.spans, failed: 0, lastError: null });
+    expect(log).toEqual(expect.arrayContaining([expect.stringMatching(/log record\(s\) not sent \(HTTP 404\)/), expect.stringMatching(/metric point\(s\) not sent \(HTTP 404\)/)]));
+  });
+
   it('counts a call Kiro only ever updates, once', async () => {
     const { step } = await run(without(fixture('stream-json-3.5.0.jsonl'), (l) => l.includes('"sessionUpdate":"tool_call"')));
     expect(step.usage).toMatchObject({ toolCalls: 2, toolErrors: 1 });

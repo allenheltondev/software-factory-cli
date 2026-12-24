@@ -9,7 +9,7 @@ conventions also shows them as an agent conversation.
 In Updraft Cloud it is set up per installation in the console, under **Agent telemetry**: where
 the traces go (see [Destinations](#destinations)), the service name, and whether prompts and
 outputs are recorded. Running Updraft yourself, the standard OpenTelemetry variables turn it on
-(see [Running it yourself](#running-it-yourself)). Without any of it, the job page still shows what the runner saw (see
+(see [Running it yourself](#running-it-yourself)). Each job's logs and metrics go with them (see [Job logs and metrics](#job-logs-and-metrics)). Without any of it, the job page still shows what the runner saw (see
 [What the console shows](#what-the-console-shows)).
 
 ## Destinations
@@ -94,6 +94,7 @@ standard OpenTelemetry exporter variables name an endpoint:
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | The base endpoint; spans go to it plus `/v1/traces` (`http://localhost:4318` for a local Collector) |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | The traces endpoint itself, used as given (wins over the one above) |
 | `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | `key=value,key2=value2`, values URL-encoded (`authorization=Bearer%20<token>`); the traces ones win |
+| `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Where [logs and metrics](#job-logs-and-metrics) go, used as given; else the base endpoint plus `/v1/logs` and `/v1/metrics`. Each has its own `_HEADERS` and `_PROTOCOL`; `OTEL_LOGS_EXPORTER=none` or `OTEL_METRICS_EXPORTER=none` turns one off. They go only while traces do |
 | `OTEL_SERVICE_NAME`, or `service.name` in `OTEL_RESOURCE_ATTRIBUTES` | The service name (default `updraft`) |
 | `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true` | Records prompts and outputs, as **Prompts and outputs** does in the console |
 | `OTEL_SDK_DISABLED=true`, or `OTEL_TRACES_EXPORTER` without `otlp` | Turns it off |
@@ -208,6 +209,40 @@ Details that follow the conventions:
   failed, and a job that did not succeed: each sets the span's status to error with `error.type`.
 - **Nothing is sampled.** A sampled conversation has holes in it, so the runner sends every span
   (up to 20,000 per run).
+
+## Job logs and metrics
+
+When a job ends, its measurements are also sent as OTLP logs (`/v1/logs`) and metrics
+(`/v1/metrics`), with the same key and resource attributes as its trace:
+
+- **Logs**: one record for the job (`event.name` = `updraft.job`) and one for each agent run
+  (`updraft.agent.run`), on the trace and span they are about. Severity is `ERROR` unless it succeeded.
+- **Metrics**: a gauge point for each measurement of the job and of each run. A point is one
+  finished job's or run's own value, so sum over jobs for a total.
+
+| Job | Agent run | Unit |
+| --- | --- | --- |
+| `updraft.job.runs` | | runs |
+| `updraft.job.duration_ms` | `updraft.agent.run.duration_ms` | milliseconds |
+| `updraft.job.input_tokens`, `.output_tokens`, `.cached_input_tokens` | `updraft.agent.run.input_tokens`, ... | tokens |
+| `updraft.job.cost_usd` | `updraft.agent.run.cost_usd` | dollars, as the agent reported |
+| `updraft.job.credits` | `updraft.agent.run.credits` | the agent's own credits (Kiro) |
+| `updraft.job.tool_calls`, `.tool_errors` | `updraft.agent.run.tool_calls`, `.tool_errors` | calls |
+
+The log records carry the same names as attributes. **A value the agent did not report is absent**,
+never zero: Kiro reports no tokens or dollars, so its jobs have credits and tool counts only.
+
+Metrics are grouped by `updraft.repository`, `updraft.job.id` and, for a job, `updraft.job.outcome`;
+for a run, `updraft.agent.model`, `updraft.agent.adapter`, `updraft.agent.profile`,
+`updraft.job.kind`, `updraft.run.id` and `updraft.run.outcome`. Every job is therefore a time
+series of its own, which matters where a backend bills by series. The log records add the job's
+`updraft.job.models` and `updraft.job.adapters`, and a run's `updraft.agent.model_source`,
+`updraft.agent.effort` and `updraft.agent.failure_reason`. No prompt, output or command is in either.
+
+They go to Honeycomb and to an OTLP endpoint given as a base. They do not go to CloudWatch, whose
+logs and metrics endpoints are other hosts with other keys, or to an endpoint that ends with
+`/v1/traces`. A destination that refuses them still gets its traces: the refusal is only in the
+runner's log, and the console's check before saving covers traces only.
 
 ## Structural detail
 
