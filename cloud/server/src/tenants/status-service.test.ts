@@ -100,7 +100,7 @@ describe('status and diagnostics (#71)', () => {
   it('offers stop for finished executions that have not retired, and cleanup retry after confirmation', async () => {
     const { store, get } = await setup({ requestStop: async () => null });
     const j = job(); await store.putJob(j); await store.finishJob(j.jobId, 'succeeded');
-    expect(await get(`55/jobs/${j.jobId}`)).toMatchObject({ body: { job: { canStop: true, result: 'success' } } });
+    expect(await get(`55/jobs/${j.jobId}`)).toMatchObject({ body: { job: { benchmark: { tool_calls: null, run_duration_seconds: null }, canStop: true, result: 'success' } } });
     await store.requestJobStop(j, { requestedAt: Date.now(), by: 'pat', reason: 'stop remaining VM' }, [12]);
     await store.recordJobStop(j, { confirmedAt: Date.now(), error: 'Capacity cleanup failed' });
     expect(await get(`55/jobs/${j.jobId}`)).toMatchObject({ body: { job: { canStop: true, result: 'success', stop: { error: 'Capacity cleanup failed' } } } });

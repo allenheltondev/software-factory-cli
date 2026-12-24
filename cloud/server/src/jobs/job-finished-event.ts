@@ -1,3 +1,4 @@
+import { measurements } from './measurements.js';
 import { loopOf, qualityOf, routingOf, stepsOfEvent, telemetryOf } from './lifecycle.js';
 import { jobTagsOf, storedTeamRunOf } from '../team-runs/config.js';
 
@@ -48,6 +49,7 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
   if (!tenant || !jobId || !createdAt || !finishedAt || !repository || row.sk?.S !== `JOB#${createdAt}#${jobId}`) return undefined;
   const detail = row.detail?.M ?? {};
   const steps = stepsOfEvent(value(detail.steps));
+  const { queueWaitSeconds, runSeconds, reviewAttempts, diff } = measurements(createdAt, row.startedAt?.S, finishedAt, steps ?? []);
   const telemetry = telemetryOf(value(detail.telemetry))?.totals;
   // A row kept from before team runs has its `benchmark` identity: tagged as it was then.
   const teamRun = storedTeamRunOf({ teamRun: value(row.teamRun), benchmark: value(row.benchmark) });
@@ -63,13 +65,20 @@ export function jobFinishedDetail(row: SummaryItem, stack: string) {
     pullRequest: value(row.pullRequest),
     createdAt,
     finishedAt,
+    queueWaitSeconds,
+    runSeconds,
+    reviewAttempts,
     durationSeconds: value(row.durationSeconds),
     configVersion: value(row.configVersion),
     status: 'finished',
     outcome: row.outcome?.S,
     updraftOutcome: detail.updraftOutcome?.S,
     verificationPassed: detail.verificationPassed?.BOOL,
-    pr: detail.prUrl?.S || detail.prNumber?.N ? { url: detail.prUrl?.S, number: value(detail.prNumber), ...(detail.prHeadSha?.S ? { headSha: detail.prHeadSha.S } : {}) } : undefined,
+    pr: detail.prUrl?.S || detail.prNumber?.N ? {
+      url: detail.prUrl?.S, number: value(detail.prNumber),
+      ...(detail.prHeadSha?.S ? { headSha: detail.prHeadSha.S } : {}),
+      ...diff,
+    } : undefined,
     loop: loopOf(value(detail.loop)),
     steps,
     routing: routingOf(value(detail.routing)),

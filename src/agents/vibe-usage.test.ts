@@ -55,3 +55,12 @@ describe('Vibe export cleanup', () => {
     expect(log.warn).not.toHaveBeenCalled();
   });
 });
+
+it('sums Vibe calls across subagents only for complete counters', async () => {
+  const { makeExport, log } = fixture();
+  const directory = makeExport('run_calls');
+  writeFileSync(join(directory, 'export.json'), JSON.stringify({
+    schema_version: 1, tool_calls: 2, tool_errors: 0, subagents: [{ tool_calls: 3 }],
+  }));
+  await expect(consumeVibeUsage(directory, log)).resolves.toBe('vibe usage: {"toolCalls":5}');
+});

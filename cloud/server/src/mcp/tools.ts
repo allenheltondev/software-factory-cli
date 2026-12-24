@@ -94,7 +94,7 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
   });
   r.register('jobs', 'get_job', {
     title: 'Get a job', annotations: READ, input: { installation_id: installationId, job_id: jobId },
-    description: 'One job in full: when it was launched and started and why it waits (`wait`), what it is doing now and when it last showed work (`activity`: coding, reviewing, waiting, stalled), how it ended and why (`error` on a step of detail.steps), its deliveries, its logs (by name, for get_job_log), its telemetry timeline when it has one.',
+    description: 'One job in full: when it was launched and started and why it waits (`wait`), what it is doing now and when it last showed work (`activity`: coding, reviewing, waiting, stalled), how it ended and why (`error` on a step of detail.steps), its deliveries, its logs (by name, for get_job_log), its telemetry timeline and job.benchmark (queue and run seconds, diff, review attempts, per-step model, usage, tools and failure reasons, null when unknown).',
     run: async ({ installation_id, job_id }) => get(`${await base(installation_id)}/jobs/${job_id}`),
   });
   r.register('jobs', 'get_job_log', {
