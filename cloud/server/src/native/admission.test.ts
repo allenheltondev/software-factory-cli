@@ -73,6 +73,31 @@ describe('platform-wide managed session admission', () => {
     await admission.reserve(2, 'other', now, limits);
     await expect(admission.reserve(3, 'platform-limit', now, limits)).rejects.toThrow('launch limit');
   });
+  it('counts what may still start today under both the launches and the hours, a live session as if it ended now', async () => {
+    const admission = createClaudeAdmission('test', admissionFixture().db);
+    const limits = { concurrent: 3, dailySeconds: 100 * SESSION_SECONDS, tenantDailySeconds: 3 * SESSION_SECONDS, tenantLaunchesPerDay: 12 };
+    expect(await admission.usageToday(1, now, limits)).toEqual({ launches: 0, seconds: 0, launchesRemaining: 3 });
+    await admission.reserve(1, 'morning', now, limits);
+    await admission.launching('morning', now);
+    expect(await admission.usageToday(1, now + 3600_000, limits)).toEqual({ launches: 1, seconds: 3600, launchesRemaining: 2 });
+    await admission.release('morning', now + 8 * 3600_000);
+    expect(await admission.usageToday(1, now + 8 * 3600_000, limits)).toEqual({ launches: 1, seconds: SESSION_SECONDS, launchesRemaining: 2 });
+    expect((await admission.usageToday(1, now, { ...limits, tenantLaunchesPerDay: 1 })).launchesRemaining).toBe(0);
+    expect((await admission.usageToday(1, now + 86400_000, limits)).launchesRemaining).toBe(3);
+  });
+  it('counts of a live session across midnight only what it ran today, as its release will', async () => {
+    const fixture = admissionFixture();
+    const admission = createClaudeAdmission('test', fixture.db);
+    const limits = { concurrent: 3, dailySeconds: 100 * SESSION_SECONDS, tenantDailySeconds: 17 * 3600, tenantLaunchesPerDay: 12 };
+    const eleven = now + 23 * 3600_000;
+    await admission.reserve(1, 'late', eleven, limits);
+    await admission.launching('late', eleven);
+    const halfPast = eleven + 90 * 60_000;
+    expect(await admission.usageToday(1, halfPast, limits)).toEqual({ launches: 0, seconds: 1800, launchesRemaining: 2 });
+    await admission.release('late', halfPast);
+    expect(fixture.read()?.seconds).toBe(1800);
+    expect((await admission.usageToday(1, halfPast, limits)).seconds).toBe(1800);
+  });
   it('carries maximum-exposure holds across midnight and settles only the current day runtime', async () => {
     const fixture = admissionFixture();
     const admission = createClaudeAdmission('test', fixture.db);

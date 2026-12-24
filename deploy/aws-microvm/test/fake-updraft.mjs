@@ -196,6 +196,13 @@ const addRow = (row) => {
 };
 
 switch (mode) {
+  case 'progress': {
+    // The real command's log line, as src/util/log.ts writes it to the file, while the run goes on.
+    fs.mkdirSync(path.join(home, 'logs'), { recursive: true });
+    fs.appendFileSync(path.join(home, 'logs', 'updraft.log'), `${JSON.stringify({ at: new Date().toISOString(), level: 'info', msg: 'run started', kind: 'review', agent: 'codex' })}\n`);
+    setTimeout(() => console.log(JSON.stringify({ outcome: 'succeeded', logPath: writeLogs(), exitCode: 0 })), 500);
+    break;
+  }
   case 'slow-state': {
     // A run that records things as it goes: one row now, one later, then it ends.
     const rows = JSON.parse(process.env.FAKE_UPDRAFT_SLOW_ROWS ?? '[]');

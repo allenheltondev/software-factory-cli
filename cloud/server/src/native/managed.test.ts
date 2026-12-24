@@ -489,7 +489,8 @@ describe('managed connection reservation', () => {
     else mocks.parameter.mockRejectedValue(Error('SSM read unavailable'));
     const worker = managedClaude(env, { admission, now: () => clock })!;
     await expect(worker.start(55)).rejects.toThrow('paused by an operator');
-    expect(mocks.parameter).toHaveBeenCalledOnce();
+    // A failed read is tried once more before it counts as on.
+    expect(mocks.parameter).toHaveBeenCalledTimes(value === 'on' ? 1 : 2);
     expect(mocks.vm).not.toHaveBeenCalled();
     expect(await admission.list()).toHaveLength(0);
   });

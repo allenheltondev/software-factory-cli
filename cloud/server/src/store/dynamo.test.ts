@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { createLauncher, pullRequestLease } from '../jobs/launch.js';
 import { dispatchRules } from '../tenants/dispatch.js';
 import { createNativeModeStore, createNativeStore, type Worker } from '../native/store.js';
@@ -115,6 +116,9 @@ function fakeTable() {
     }
     if (expr === 'attribute_not_exists(pk) OR jobId = :job OR #ttl < :now') {
       return !item || item.jobId === values[':job'] || (item.ttl as number) < (values[':now'] as number);
+    }
+    if (expr === 'attribute_exists(pk) AND #status <> :finished AND attribute_not_exists(stopRequestedAt) AND activity = :observed') {
+      return Boolean(item) && item!.status !== values[':finished'] && item!.stopRequestedAt === undefined && isDeepStrictEqual(item!.activity, values[':observed']);
     }
     if (expr === 'attribute_exists(pk) AND #status <> :finished') return Boolean(item) && item!.status !== values[':finished'];
     if (expr === 'jobId = :job') return Boolean(item) && item!.jobId === values[':job'];
@@ -322,7 +326,7 @@ describe('dynamo store: named limits within the slots', () => {
     ]);
     expect(granted(rs.slice(0, 6))).toBe(3);
     expect(granted(rs.slice(6))).toBe(4);
-    expect(rs.slice(0, 6).filter((r) => !r.ok)).toEqual(Array(3).fill({ ok: false, limit: 'agent_concurrency' }));
+    expect(rs.slice(0, 6).filter((r) => !r.ok)).toEqual(Array(3).fill({ ok: false, limit: 'agent_concurrency', holders: { 'agent:a': [expect.any(String), expect.any(String), expect.any(String)] } }));
     expect(await store.heldLimits(55)).toEqual({ 'agent:a': 3, 'agent:b': 4 });
   });
 
@@ -358,7 +362,7 @@ describe('dynamo store: named limits within the slots', () => {
     expect(kept.holds).toEqual(['agent:a']);
     expect(await store.holdSlots(kept, until + 1000)).toBe(true);
     expect(await store.heldLimits(55)).toEqual({ 'agent:a': 1 });
-    expect(await reserve('job_other', { 'agent:a': 1 })).toEqual({ ok: false, limit: 'agent_concurrency' });
+    expect(await reserve('job_other', { 'agent:a': 1, 'worker:w': 1 })).toEqual({ ok: false, limit: 'agent_concurrency', holders: { 'agent:a': ['job_kept'] } });
     await store.releaseJob(kept);
     expect(await store.heldLimits(55)).toEqual({});
     expect(await reserve('job_other', { 'agent:a': 1 })).toMatchObject({ ok: true });
@@ -971,6 +975,26 @@ describe('dynamo store: delivery claims and finished jobs (review fixes on #80)'
     expect(await store.getJob(completed.jobId)).toMatchObject({ status: 'finished', outcome: 'succeeded', stop: { executionMicrovmId: 'mvm-retiring' } });
     await store.recordJobStop(completed, { executionMicrovmId: 'mvm-retiring' });
     expect((await store.getJobSummary(55, completed.jobId))?.stop?.executionMicrovmId).toBe('mvm-retiring');
+  });
+
+  it('keeps a running job\'s activity and its stall, and changes neither once it finished', async () => {
+    const table = fakeTable(); const store = createDynamoStore('T', table.client);
+    const job: Job = { jobId: 'job_activity01', installationId: 55, repositoryId: 9, repository: 'acme/web', issue: 12, tokenHash: 'hash', configVersion: 1,
+      deliveryId: 'd-activity', eventName: 'issues', status: 'launched', createdAt: new Date().toISOString(), expiresAt: Date.now() + 3600000 };
+    await store.putJob(job);
+    const activity = { reportedAt: 2000, lastActivityAt: 1000, phase: 'agent' as const, step: 'review' as const, agent: 'codex' };
+    await store.recordJobActivity(job.jobId, activity);
+    // Only on the report that was judged: a later one, even with the same age, keeps the job going.
+    expect(await store.markStalled(job.jobId, { ...activity, reportedAt: 1500 }, 2500)).toBe(false);
+    expect((await store.getJob(job.jobId))?.stopRequestedAt).toBeUndefined();
+    expect(await store.markStalled(job.jobId, activity, 3000)).toBe(true);
+    expect(await store.markStalled(job.jobId, activity, 4000)).toBe(false);
+    expect(await store.getJob(job.jobId)).toMatchObject({ activity, stalledAt: 3000, stopRequestedAt: 3000 });
+    await store.finishJob(job.jobId, 'stalled');
+    await store.recordJobActivity(job.jobId, { ...activity, reportedAt: 9000 });
+    expect((await store.getJob(job.jobId))?.activity).toEqual(activity);
+    await store.recordJobActivity('job_unknown01', activity);
+    expect(await store.getJob('job_unknown01')).toBeNull();
   });
 
   it('holds a GitHub command\'s pause on every subject or none, and claims each command once (#135)', async () => {

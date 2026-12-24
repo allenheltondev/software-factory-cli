@@ -39,6 +39,21 @@ const tenant = (installationId: number): Tenant => ({
 });
 
 describe('the job broker', () => {
+  it('records what a started job says it is doing, checked, and nothing of a job not started or finished', async () => {
+    const progress = (report: unknown) => handle({ action: 'progress', jobId: job.jobId, token, progress: report });
+    const good = { phase: 'agent', step: 'review', agent: 'codex', idleSeconds: 30 };
+    expect(await progress(good)).toEqual({ ok: false, error: 'refused' });
+    await handle({ action: 'start', jobId: job.jobId, token });
+    expect(await handle({ action: 'progress', jobId: job.jobId, token: 'x'.repeat(43), progress: good })).toEqual({ ok: false, error: 'refused' });
+    for (const bad of [undefined, 'agent', { phase: 'hacking', idleSeconds: 1 }, { phase: 'agent' }, { phase: 'agent', idleSeconds: -5 }, { phase: 'agent', idleSeconds: 1e9 }]) {
+      expect(await progress(bad)).toEqual({ ok: false, error: 'bad_request' });
+    }
+    expect(await progress({ ...good, agent: '<b>x</b>', note: 'the agent said so' })).toEqual({ ok: true, recorded: true });
+    expect((await store.getJob(job.jobId))!.activity).toEqual({ reportedAt: clock, lastActivityAt: clock - 30_000, phase: 'agent', step: 'review' });
+    await handle({ action: 'finish', jobId: job.jobId, token, outcome: 'succeeded' });
+    expect(await progress(good)).toEqual({ ok: false, error: 'refused' });
+  });
+
   let store: ReturnType<typeof createMemoryStore>;
   let token: string;
   let job: Job;

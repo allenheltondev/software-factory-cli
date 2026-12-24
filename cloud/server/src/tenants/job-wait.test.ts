@@ -99,6 +99,27 @@ describe('launched jobs that have not started', () => {
     }
   });
 
+  it('tells queued, coding, reviewing, waiting and stalled apart once a job runs', async () => {
+    const { store, view } = await setup(worker({ active: { jobId: RUNNING, until: NOW + 60_000 } }));
+    await store.putJob(job(RUNNING, { microvmId: 'mvm-1' }));
+    await store.putJob(job(WAITING));
+    await store.startJob((await store.getJob(RUNNING))!, NOW + HOUR);
+    const says = async (over: object) => {
+      await store.recordJobActivity(RUNNING, { reportedAt: NOW, lastActivityAt: NOW - 30_000, phase: 'agent', ...over });
+      return (await view(RUNNING)).activity!;
+    };
+    expect((await view(WAITING)).activity).toBeUndefined();
+    expect((await view(RUNNING)).activity).toMatchObject({ state: 'running' }); // nothing reported yet
+    expect(await says({ step: 'implement', agent: 'claude-opus' })).toEqual({ state: 'coding', message: 'claude-opus is coding.', agent: 'claude-opus', lastActivityAt: iso(NOW - 30_000), idleSeconds: 30 });
+    expect(await says({ step: 'review', agent: 'codex' })).toMatchObject({ state: 'reviewing' });
+    expect(await says({ phase: 'waiting', waitReason: 'usage_limit', waitUntil: NOW + 600_000, lastActivityAt: NOW - 20 * 60_000 })).toMatchObject({ state: 'waiting', waitReason: 'usage_limit', waitUntil: iso(NOW + 600_000) });
+    expect(await says({ step: 'implement', lastActivityAt: NOW - 20 * 60_000 })).toMatchObject({ state: 'stalled', idleSeconds: 1200, stopsAt: iso(NOW + 25 * 60_000) });
+    await store.finishJob(RUNNING, 'stalled', { at: NOW });
+    const done = await view(RUNNING);
+    expect(done).toMatchObject({ status: 'finished', result: 'timeout', outcome: 'stalled' });
+    expect(done.activity).toBeUndefined();
+  });
+
   it('counts all the time of a job that expired without starting as its wait', async () => {
     const { store, view } = await setup(worker());
     await store.putJob(job(WAITING));

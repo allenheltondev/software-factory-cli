@@ -21,7 +21,9 @@ The shared `createJobStopper` service is also what an authorized `@<app> stop` c
 
 A transaction writes the first operator, reason and timestamp to the job and its
 summary, sets the attempt's `stopRequestedAt`, and pauses dispatch for its source
-issue/PR and any recorded PR alias. Repeated requests retain the first audit record.
+issue/PR and any recorded PR alias. A team run's job pauses only its own pull request, once
+that is recorded, never the issue: the run's other jobs are on the same issue, and each is
+started only by its caller. (An ordinary job's stop still holds team runs on its issue.) Repeated requests retain the first audit record.
 The broker refuses new starts, credentials and GitHub publication tokens. The
 launcher checks workflow pauses; `markLaunching`, `startJob` and native assignment
 condition their own transactions on every applicable issue/PR pause key, as well as

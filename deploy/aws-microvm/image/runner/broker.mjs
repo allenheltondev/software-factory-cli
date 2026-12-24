@@ -6,6 +6,7 @@
 //                        the tenant's key secrets) and AWS credentials scoped to this tenant
 //   github-token         an installation token for the job's one repository, as Updraft's
 //                        token file (github.app.tokenFile)
+//   progress             what the job is doing now (progress.mjs); nothing is served for it
 //   finish               the job is over
 //   terminate            stop this job's microVM; the execution role cannot terminate microVMs,
 //                        since that would reach every tenant's
@@ -95,6 +96,8 @@ export function createBrokerClient(broker, options = {}) {
     credentials: () => call('credentials'),
     /** The token file document (Updraft's github.app.tokenFile format). */
     githubToken: async () => (await call('github-token')).tokenFile,
+    /** What the job is doing now (progress.mjs). An older broker refuses it as bad_request. */
+    progress: (progress) => call('progress', { progress }),
     /** `detail`: what the console shows of the job (#71): its pull request, verification, logs. */
     finish: (outcome, detail) => call('finish', detail ? { outcome, detail } : { outcome }),
     /** Stops this job's microVM (the one the launcher recorded); works after finish too. */
@@ -160,6 +163,7 @@ export async function startBrokerJob(payload, { client, createAwsDeps, now = Dat
   const deps = {
     ...createAwsDeps(payload.region, { credentials: brokerCredentialProvider(client, started.credentials, { now }) }),
     githubToken: () => client.githubToken(),
+    reportProgress: (progress) => client.progress(progress),
     finishJob: (outcome, detail) => client.finish(outcome, detail),
     // A job that fails while preparing can end before the launcher has recorded its microVM.
     terminate: () => terminateThroughBroker(client, terminateOptions),

@@ -11,7 +11,11 @@
  * Pure: no I/O.
  */
 
-export type CliFailureKind = 'usage-limit' | 'auth' | 'other';
+/**
+ * `billing`: the account behind an API key has no paid quota left. Time does not bring it back (a
+ * person adds credit or changes the key), so it is an ordinary failure and never a cooldown.
+ */
+export type CliFailureKind = 'usage-limit' | 'billing' | 'auth' | 'other';
 
 export interface CliFailure {
   kind: CliFailureKind;
@@ -30,6 +34,9 @@ const AUTH: readonly RegExp[] = [
   /\bnot authenticated\b/i,
   /\brun `?(claude|codex|kiro-cli|kiro) (login|auth)/i,
 ];
+
+/** OpenAI's `insufficient_quota`, and the sentence Codex CLI prints for it. A plan's own limit is worded "You've hit your usage limit". */
+const BILLING: readonly RegExp[] = [/\binsufficient_quota\b/i, /\bquota\b.*\bcheck your plan and billing\b/i];
 
 const USAGE_LIMIT: readonly RegExp[] = [
   /usage limit/i,
@@ -151,6 +158,7 @@ export function classifyCliFailure(adapter: string, output: string, nowMs: numbe
   }
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!;
+    if (BILLING.some((r) => r.test(line))) return { kind: 'billing', detail: line.slice(0, 200) };
     if (USAGE_LIMIT.some((r) => r.test(line))) {
       const after = retryAfter(line, nowMs) ?? retryAfter(lines.slice(i, i + 3).join(' '), nowMs);
       return { kind: 'usage-limit', detail: line.slice(0, 200), ...(after !== undefined ? { retryAfterMs: after } : {}) };

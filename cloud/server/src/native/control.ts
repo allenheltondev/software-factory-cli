@@ -4,6 +4,7 @@ import { hashToken } from '../broker/broker.js';
 import { runHookPayload, type LaunchSettings } from '../jobs/launch.js';
 import { isTerminated, unusedTime } from '../jobs/quotas.js';
 import { workflowIsPaused } from '../jobs/stop.js';
+import { STALLED_OUTCOME, isStalled } from '../jobs/activity.js';
 import type { Job, Store } from '../store/store.js';
 import { effectiveRegistryHosts } from './registries.js';
 import { nativeJobToken, NATIVE_SLOT_HOLD_UNTIL, type NativeRoute } from './route.js';
@@ -59,7 +60,7 @@ export function createNativeControl(d: NativeControlDeps) {
       const job = await d.store.getJob((w.active ?? w.settling)!.jobId);
       if (job) {
         await d.store.markStopping(job.jobId);
-        await d.store.finishJob(job.jobId, job.stop ? 'canceled' : 'microvm_gone', { at: now() });
+        await d.store.finishJob(job.jobId, job.stop ? 'canceled' : job.stalledAt !== undefined ? STALLED_OUTCOME : 'microvm_gone', { at: now() });
         if (job.stop) await d.store.recordJobStop(job, { confirmedAt: now(), error: '', reconnectRequired: true });
         await d.store.releaseJob(job, unusedTime(job, now()));
         await d.store.releaseDelivery(job.installationId, job.deliveryId, job.jobId);
@@ -223,6 +224,21 @@ export function createNativeControl(d: NativeControlDeps) {
     log({ nativeWorker: 'refuse', installationId: r.installationId, op: String(p.op), reason: 'write_contention' });
     return refused;
   }
+  /**
+   * The worker runs one job at a time: one that shows no sign of work ends here, and the next runs.
+   * Progress arrives in requests of its own, so the job is ended only on the report judged: when
+   * another came in, or something else stopped it, it is read and judged again. If that keeps
+   * happening it is plainly reporting, and the next heartbeat judges it.
+   */
+  async function judgeStall(job: Job | null): Promise<{ job: Job | null; stalled: boolean }> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!job || job.stalledAt !== undefined) return { job, stalled: !!job };
+      if (job.stopRequestedAt !== undefined || !job.activity || !isStalled(job, now())) return { job, stalled: false };
+      if (await d.store.markStalled(job.jobId, job.activity, now())) return { job, stalled: true };
+      job = await d.store.getJob(job.jobId);
+    }
+    return { job, stalled: false };
+  }
   async function step(p: Record<string, unknown> & { session: string; workerVersion: string }, r: NativeRoute, secret: string, logins?: LoginStates): Promise<Record<string, unknown> | typeof RETRY> {
     // Each login's state: a shared worker reports them all; an older one only its provider's, as `auth`.
     const states: LoginStates = logins ?? { [providerOfWorker(r.workerId)]: p.auth as AuthState };
@@ -278,13 +294,13 @@ export function createNativeControl(d: NativeControlDeps) {
         return refused;
       }
       if (p.op === 'poll' || p.op === 'register') return refused;
-      const job = await d.store.getJob(w.active.jobId);
+      const { job, stalled } = await judgeStall(await d.store.getJob(w.active.jobId));
       // Only a login this job runs on ends it: Codex signing out never cancels a Claude job.
       const lost = job ? jobLogins(job.native).find((login) => states[login] !== 'connected') : undefined;
-      const cancel = disabled || !job || job.stopRequestedAt !== undefined || job.expiresAt <= now() || lost !== undefined;
+      const cancel = disabled || stalled || !job || job.stopRequestedAt !== undefined || job.expiresAt <= now() || lost !== undefined;
       // The worker stops for good on a cancel, so each one says why.
       if (cancel) log({ nativeWorker: 'cancel', installationId: r.installationId, jobId: w.active.jobId,
-        reason: disabled ? 'disabled' : !job ? 'job_missing' : job.stopRequestedAt !== undefined ? 'stop_requested' : job.expiresAt <= now() ? 'job_expired'
+        reason: disabled ? 'disabled' : stalled ? 'stalled' : !job ? 'job_missing' : job.stopRequestedAt !== undefined ? 'stop_requested' : job.expiresAt <= now() ? 'job_expired'
           : logins ? `auth_${lost}_${String(states[lost!])}` : 'auth_' + String(p.auth) });
       if (!await save(w, { heartbeatAt: now(), auth: p.auth as AuthState, ...reported,
         active: { ...w.active, until: cancel ? w.active.until : Math.min(job?.expiresAt ?? now(), now() + WORKER_LEASE_MS) } })) return RETRY;

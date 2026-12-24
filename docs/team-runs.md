@@ -138,6 +138,39 @@ subscription that cannot start answers `409 not_dispatched`, with a `message` an
 - `native_worker_unavailable`: the worker is starting, or the subscription could not be read just now.
   Send the request again shortly.
 
+Those refusals, and a subscription job's `agent_concurrency`, also carry `subscription`: the state that
+caused them. `provider` (`claude` or `codex`), `readiness` (the session or worker state, such as
+`environment-retiring`, `auth-required` or `worker-starting`), `retirement` (why a session ended, such as
+`lifetime`), `activeJobId` (the team run job that has the worker, or is about to start on it), `sessionsRemaining` (how many more sessions
+may start today) and `ownerAction`, whose move it is:
+
+| `ownerAction` | Reasons | What to do |
+|---|---|---|
+| `reconnect` | `reconnect_required`: the session ended or is ending (at most 8 hours, or idle) | An owner reconnects at `fixUrl` |
+| `sign-in` | `sign_in_required`: the environment runs, its CLI is not signed in | An owner finishes the sign-in at `fixUrl` |
+| `wait` | `native_worker_unavailable`, or `agent_concurrency` | Send the request again later |
+
+One reconnect passes through all three: `reconnect_required` while the old environment goes,
+`native_worker_unavailable` while the new one starts, `sign_in_required` until the owner has signed in.
+That takes a minute or more, so wait for the sign-in to finish before sending a large batch.
+
+Two more refusals are not about the subscription:
+- `workflow_paused` (409): an owner stopped or paused work on this issue. It ends only with a resume
+  (`resume_job`, or the workflow's page); `message` says when it was paused and what resumes it.
+  **Stopping a team run's own job does not pause its issue**, so the run's other teams and trials go on.
+- `kill_switch` (disposition, 200): the platform starts no jobs. `reason` is `kill_switch_on` when its
+  operator paused it, or `kill_switch_unreadable` when the switch could not be read just then, which
+  counts as on; send the request again shortly.
+
+**A subscription runs one job at a time**, the whole job: coding, review and revisions. The slot is
+taken when the job is accepted, so at most one team run job per subscription is admitted, whatever
+`maxConcurrent` says, and the rest answer `429 agent_concurrency`. It is freed when the job finishes, is
+stopped, or is found [stalled](mcp-server.md). A team run job there waits at most ten minutes for a
+usage limit (its coder's or its reviewer's) and then ends, rather than hold the worker.
+`tenantLaunchesPerDay` counts **sessions**, not jobs: one session runs jobs for up to 8 hours. An
+operator raises it with `NATIVE_MANAGED_TENANT_LAUNCHES_PER_DAY`, and the daily hours, usually the
+tighter limit, with `NATIVE_MANAGED_TENANT_DAILY_HOURS`.
+
 A connected session keeps the worker image it started on. One from before team runs still runs
 ordinary jobs, but answers a team run `reconnect_required`: the image build records which versions
 support team runs (`NATIVE_IMAGE#<version>` / `TEAM_RUNS`), and an unrecorded one is taken not to.

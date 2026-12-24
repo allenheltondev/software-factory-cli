@@ -1050,14 +1050,23 @@ describe('updraft run-event: a Codex reviewer (the real adapter, a fake codex CL
   it("reports what Codex said when its turn fails, also when a usage limit only makes the review wait", async () => {
     restores.push(registerAdapter(codexAdapter));
     const codex = { events: [cx.threadStarted(), cx.turnStarted(), cx.turnFailed(QUOTA)], exit: 1 };
-    // Without cooldowns (a job on an API key) the review fails; with them (the subscription worker) it is deferred.
+    // Without cooldowns (a job on an API key) the review fails; with them (the subscription worker) a limit is waited out.
     const failed = await vm(world(), 'vm one', { repo: LOOP, codex }).run({ deadlineMinutes: '1' });
     expect(failed.summary.loop).toMatchObject({ rounds: 0, reviews: 0, stage: 'needs-human' });
     expect((await steps(failed.summary))[1]).toMatchObject({ kind: 'review', outcome: 'failed', error: expect.stringContaining(QUOTA) });
 
-    const deferred = await vm(world(), 'vm two', { repo: LOOP, codex, capacity: true }).run({ deadlineMinutes: '1' });
-    expect(deferred.summary.followOnJobs).toMatchObject([{ kind: 'review', outcome: 'deferred', error: expect.stringMatching(/^waiting: /), runError: expect.stringContaining(QUOTA) }]);
-    expect((await steps(deferred.summary))[1]).toMatchObject({ kind: 'review', outcome: 'deferred', error: expect.stringContaining(QUOTA) });
+    // An API key with no paid quota is no limit to wait out: it fails there too, at once, so the job
+    // does not hold the only subscription worker for hours.
+    const unpaid = await vm(world(), 'vm two', { repo: LOOP, codex, capacity: true }).run({ deadlineMinutes: '170' });
+    expect(unpaid.summary).toMatchObject({ outcome: 'failed', drain: 'idle' });
+    expect((await steps(unpaid.summary))[1]).toMatchObject({ kind: 'review', outcome: 'failed', error: expect.stringContaining(QUOTA) });
+
+    const LIMIT = "You've hit your usage limit.";
+    const limited = { events: [cx.threadStarted(), cx.turnStarted(), cx.turnFailed(LIMIT)], exit: 1 };
+    // The hour's cooldown would end before the deadline, but this run may wait ten minutes at most.
+    const deferred = await vm(world(), 'vm three', { repo: LOOP, codex: limited, capacity: true }).run({ deadlineMinutes: '170', cooldownWaitMinutes: '10' });
+    expect(deferred.summary.followOnJobs).toMatchObject([{ kind: 'review', outcome: 'deferred', error: expect.stringMatching(/^waiting: /), runError: expect.stringContaining(LIMIT) }]);
+    expect((await steps(deferred.summary))[1]).toMatchObject({ kind: 'review', outcome: 'deferred', error: expect.stringContaining(LIMIT) });
   });
 });
 

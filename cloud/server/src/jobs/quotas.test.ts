@@ -112,4 +112,18 @@ describe('the kill switch', () => {
     clock = 90_000;
     expect(await ks.engaged()).toBe(false);
   });
+
+  it('gets over one failed read at once, and over a failed retry within seconds', async () => {
+    let clock = 0;
+    const read = vi.fn<() => Promise<string | null>>().mockRejectedValueOnce(new Error('certificate altnames')).mockResolvedValue(null);
+    const ks = createKillSwitch({ read, now: () => clock, log: () => {} });
+    expect(await ks.state!()).toBe('off');
+    clock = 30_000;
+    read.mockRejectedValueOnce(new Error('tls')).mockRejectedValueOnce(new Error('tls'));
+    expect(await ks.state!()).toBe('unreadable');
+    clock = 31_000;
+    expect(await ks.engaged()).toBe(true);
+    clock = 32_000;
+    expect(await ks.engaged()).toBe(false);
+  });
 });

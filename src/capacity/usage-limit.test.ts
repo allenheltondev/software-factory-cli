@@ -48,7 +48,8 @@ describe('classifyCliFailure', () => {
     const limit = kind(codex.turnFailed('exceeded retry limit, last status: 429 Too Many Requests'));
     expect(limit).toEqual({ kind: 'usage-limit', detail: 'exceeded retry limit, last status: 429 Too Many Requests' });
     expect(kind(codex.errorEvent("You've hit your usage limit. Try again in 45 minutes."))).toMatchObject({ kind: 'usage-limit', retryAfterMs: 45 * 60_000 });
-    expect(kind(codex.turnFailed('Quota exceeded. Check your plan and billing details.')).kind).toBe('usage-limit');
+    // An API key with no paid quota left: time does not bring it back, so it is no limit to wait out.
+    expect(kind(codex.turnFailed('Quota exceeded. Check your plan and billing details.'))).toEqual({ kind: 'billing', detail: 'Quota exceeded. Check your plan and billing details.' });
     expect(kind(codex.turnFailed('401 Unauthorized: invalid API key')).kind).toBe('auth');
     // On stderr, after the events.
     expect(kind("ERROR: You've hit your usage limit.").kind).toBe('usage-limit');
@@ -74,6 +75,12 @@ describe('classifyCliFailure', () => {
 
   it('still reads an error body that is not an event', () => {
     expect(classifyCliFailure('codex', '{"error":{"message":"Rate limit reached. Try again in 20 minutes"}}', NOW)).toMatchObject({ kind: 'usage-limit', retryAfterMs: 20 * 60_000 });
+  });
+
+  it('tells an unpaid API key from a limit that passes', () => {
+    expect(classifyCliFailure('codex', 'You exceeded your current quota, please check your plan and billing details.', NOW).kind).toBe('billing');
+    expect(classifyCliFailure('codex', '{"error":{"message":"429: insufficient_quota"}}', NOW).kind).toBe('billing');
+    expect(classifyCliFailure('kiro', 'Monthly quota exceeded', NOW).kind).toBe('usage-limit');
   });
 
   it('leaves generic failures alone', () => {

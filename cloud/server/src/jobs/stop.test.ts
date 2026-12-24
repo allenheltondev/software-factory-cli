@@ -58,6 +58,25 @@ describe('durable job cancellation', () => {
     expect(events[1]).toMatchObject({ control: { action: 'stop_requested', by: 'pat', reason: 'Agent is off course' } });
     expect(await workflowStore.getWorkflow(55, '9-i12')).toMatchObject({ reason: 'workflow_paused', controlPause: { jobId: job.jobId, at: clock, previous: { reason: 'job_canceled' } } });
   });
+  it('stops one job of a team run without pausing the issue the others run on', async () => {
+    const workflows = { stopRequested: vi.fn(), finished: vi.fn() };
+    job = { ...job, teamRun: { runKey: 'kids-810:t1', team: 'arm-claude-opus', tags: {} } as Job['teamRun'] };
+    await store.putJob(job);
+    const stopper = createJobStopper({ store, workflows: workflows as never, terminateMicrovm: terminate, microvmState: async () => state, now: () => clock, log: () => {} });
+    await running();
+    state = 'TERMINATED';
+    expect(await stopper.request(55, job.jobId, 'pat', 'stalled')).toMatchObject({ state: 'canceled', stop: { paused: [] } });
+    expect(await store.listWorkflowPauses(55, 10)).toEqual([]);
+    expect(await workflowIsPaused(store, { ...job, jobId: 'job_sibling01' } as Job)).toBe(false);
+    expect(workflows.stopRequested).not.toHaveBeenCalled();
+    expect(await store.listActiveJobs()).toHaveLength(0);
+  });
+  it('still holds a team run on an issue whose ordinary job was stopped', async () => {
+    await running();
+    state = 'TERMINATED';
+    expect(await request()).toMatchObject({ stop: { paused: [12] } });
+    expect(await workflowIsPaused(store, { ...job, jobId: 'job_team0001', teamRun: { runKey: 'k', team: 't', tags: {} } } as unknown as Job)).toBe(true);
+  });
   it('cancels a reserved job without launching, and fences a late markLaunching', async () => {
     expect(await request()).toMatchObject({ state: 'canceled' });
     expect(terminate).not.toHaveBeenCalled();

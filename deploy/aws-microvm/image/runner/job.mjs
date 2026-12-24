@@ -23,6 +23,7 @@ import {
   syncState,
   waitForStateChange,
 } from './state.mjs';
+import { createProgressReporter } from './progress.mjs';
 import { claudeTelemetryEnv, createOtlpRelay } from './otlp-relay.mjs';
 import { HONEYCOMB_ENDPOINTS, createAgentTracer, createExporter, createLocalExporter } from './telemetry.mjs';
 import { headerNameOk, parseOtlpEndpoint, publicOnlyFetch, resolvesPublic } from './otlp-endpoint.mjs';
@@ -91,7 +92,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * same run included (a reviewer run that failed is exit 1). One exit code is acted on here:
  * STATE_PENDING_EXIT, after which the job is run again on a newer snapshot (runJob).
  */
-export function updraftInvocation({ eventFile, eventName, deliveryId, deadlineMinutes, retry = false, onBehalfOf }) {
+export function updraftInvocation({ eventFile, eventName, deliveryId, deadlineMinutes, retry = false, onBehalfOf, cooldownWaitMinutes }) {
   return [
     'run-event',
     '--event-file', eventFile,
@@ -99,10 +100,19 @@ export function updraftInvocation({ eventFile, eventName, deliveryId, deadlineMi
     '--delivery-id', deliveryId,
     '--json',
     '--deadline-minutes', String(deadlineMinutes),
+    ...(cooldownWaitMinutes !== undefined ? ['--cooldown-wait-minutes', String(cooldownWaitMinutes)] : []),
     ...(retry ? ['--retry'] : []),
     ...(onBehalfOf ? ['--on-behalf-of', onBehalfOf.actor, '--applied-by', onBehalfOf.via] : []),
   ];
 }
+
+/**
+ * How long a team run's job on the subscription worker waits for a usage limit to pass. The worker
+ * runs one job at a time, so a job that sleeps on it keeps every other one waiting; past this it
+ * ends deferred and the caller decides. Other jobs wait up to their deadline, as nothing would
+ * start them again.
+ */
+export const SHARED_WORKER_COOLDOWN_WAIT_MINUTES = 10;
 
 /** What run-event's exit codes mean, for the result document. */
 export function describeExitCode(code) {
@@ -112,7 +122,7 @@ export function describeExitCode(code) {
     case 1:
       return 'updraft exited 1: the job failed, could not start, was interrupted, was deferred or was not published, or the command itself failed (config, GitHub, event not matched); see summary.outcome and summary.message';
     case 2:
-      return 'updraft exited 2: the event file is missing or not JSON, or --deadline-minutes was rejected';
+      return 'updraft exited 2: the event file is missing or not JSON, or --deadline-minutes or --cooldown-wait-minutes was rejected';
     case 3:
       return "updraft exited 3: the state directory's worker lock is held";
     case 4:
@@ -1282,6 +1292,7 @@ async function runUpdraft(payload, stateDir, budgetMs, deadline, deps, { agentEn
       deadlineMinutes: deadline,
       retry: payload.retry === true,
       ...(payload.onBehalfOf ? { onBehalfOf: payload.onBehalfOf } : {}),
+      ...(deps.isolation?.nativeWorker && payload.teamRun ? { cooldownWaitMinutes: SHARED_WORKER_COOLDOWN_WAIT_MINUTES } : {}),
     }),
   ];
   const options = {
@@ -1296,6 +1307,10 @@ async function runUpdraft(payload, stateDir, budgetMs, deadline, deps, { agentEn
 
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, options);
+    const progress = deps.reportProgress
+      ? createProgressReporter({ send: deps.reportProgress, logFile: path.join(stateDir, 'logs', 'updraft.log'), runsDir: path.join(stateDir, 'logs', 'runs'), log: deps.log, ...(deps.progressIntervalMs ? { intervalMs: deps.progressIntervalMs } : {}) })
+      : undefined;
+    progress?.start();
     let timedOut = false;
     let killTimer;
     let lastLine = '';
@@ -1304,6 +1319,7 @@ async function runUpdraft(payload, stateDir, budgetMs, deadline, deps, { agentEn
     let stderrTail = '';
 
     const stop = () => {
+      progress?.stop();
       signalGroup(child, 'SIGTERM');
       killTimer ??= setTimeout(() => signalGroup(child, 'SIGKILL'), killGraceMs);
     };
@@ -1347,11 +1363,13 @@ async function runUpdraft(payload, stateDir, budgetMs, deadline, deps, { agentEn
     });
 
     child.on('error', (error) => {
+      progress?.stop();
       clearTimeout(watchdog);
       clearTimeout(killTimer);
       reject(new Error(`cannot start ${command}: ${error.message}`));
     });
     child.on('close', (exitCode, signal) => {
+      progress?.stop();
       clearTimeout(watchdog);
       clearTimeout(killTimer);
       if (pending !== '' && !pendingOversized) takeLine(pending);

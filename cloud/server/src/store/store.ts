@@ -20,6 +20,8 @@
  * uninstalled, so DynamoDB deletes the tenant and its members once the retention has passed.
  */
 
+import { isDeepStrictEqual } from 'node:util';
+import type { JobActivity } from '../jobs/activity.js';
 import type { JobLoop, JobQuality, JobRouting, JobStep, JobTelemetryReport, JobTelemetrySnapshot, LinkDestination } from '../jobs/lifecycle.js';
 import { workflowSubjects, WorkflowPausedError } from '../jobs/workflow-gate.js';
 
@@ -156,6 +158,11 @@ export function countHolds(holds: (readonly string[] | undefined)[]): Record<str
 /** Whether one more job would pass any of these limits. */
 export const atLimit = (limits: Record<string, number>, held: Record<string, number>): boolean =>
   Object.entries(limits).some(([name, max]) => (Object.hasOwn(held, name) ? held[name]! : 0) >= max);
+
+/** Which jobs hold each of these limits that one more job would pass. */
+export const holdersAtLimit = (limits: Record<string, number>, slots: readonly { jobId: string; holds?: readonly string[] }[]): Record<string, string[]> =>
+  Object.fromEntries(Object.entries(limits).map(([name, max]) => [name, max, slots.filter((s) => s.holds?.includes(name)).map((s) => s.jobId)] as const)
+    .filter(([, max, jobs]) => jobs.length >= max).map(([name, , jobs]) => [name, jobs]));
 
 /** What reserveJob took for a job: its slots, and the day and month it counts against (UTC). */
 export interface Reservation {
@@ -547,6 +554,10 @@ export interface Job {
    * nothing is served for it after, and it can never start, whatever its outcome says.
    */
   stopRequestedAt?: number;
+  /** Its runner's latest progress report (jobs/activity.ts). Absent: none yet, or an image from before reports. */
+  activity?: JobActivity;
+  /** Epoch ms when it was stopped for showing no sign of work (native/control.ts). */
+  stalledAt?: number;
   /** Epoch ms when its slots and unused time were given back (releaseJob), once Lambda showed its microVM terminated. */
   releasedAt?: number;
 }
@@ -570,6 +581,8 @@ export interface JobStop {
   reconnectRequired?: boolean;
   resumedAt?: number;
   resumedBy?: string;
+  /** The issues and pull requests the stop paused; none for most team run jobs. Absent: a stop from before this was kept. */
+  paused?: number[];
 }
 
 /**
@@ -842,6 +855,14 @@ export interface Store {
   attachMicrovm(jobId: string, microvmId: string): Promise<boolean>;
   /** The broker records what it handed the job for telemetry at its first `start`. Set once: false when it already was. */
   setJobTelemetrySnapshot(jobId: string, snapshot: JobTelemetrySnapshot): Promise<boolean>;
+  /** The runner's latest progress report, on a job that has not finished. */
+  recordJobActivity(jobId: string, activity: JobActivity): Promise<void>;
+  /**
+   * Retires a job that shows no sign of work: as markStopping, and says why (`stalledAt`). Only
+   * while `observed` is still its latest report, and nothing has finished or stopped it: false
+   * otherwise, with nothing changed, for the caller to read it again.
+   */
+  markStalled(jobId: string, observed: JobActivity, at: number): Promise<boolean>;
   /**
    * A console retry's claim on a job (jobs/retry.ts), taken before it launches anything: one
    * request at a time, and none once a retry started a job. `child` is the id the job it is about
@@ -970,10 +991,11 @@ export interface Store {
    * one transaction, while the day's jobs and the month's microVM seconds are under their quotas.
    * Or says which quota stopped it, and takes nothing. `limits`: named limits within the tenant's
    * slots (an agent's, a subscription worker's), each the most jobs that may hold that name at
-   * once; the job takes every one of them with its slot, or is refused with `agent_concurrency`.
+   * once; the job takes every one of them with its slot, or is refused with `agent_concurrency` and,
+   * in `holders`, each limit that was full with the jobs that hold it.
    */
   reserveJob(input: { installationId: number; jobId: string; holdUntil: number; day: string; month: string; quotas: Quotas; limits?: Record<string, number> }): Promise<
-    { ok: true; tenantSlot: number; platformSlot: number } | { ok: false; limit: QuotaLimit }
+    { ok: true; tenantSlot: number; platformSlot: number } | { ok: false; limit: QuotaLimit; holders?: Record<string, string[]> }
   >;
   /**
    * A launch that failed after reserveJob, or one reconciliation reclaims: takes back the day's
@@ -1063,7 +1085,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
   const deliveries = new Map<string, { expiresAt: number; jobId: string }>();
   /** `<installationId>/<n>` or `platform/<n>` -> the job holding the slot, and until when (epoch ms). */
   const slots = new Map<string, { expiresAt: number; jobId: string; holds?: string[] }>();
-  const limitsHeld = (id: number, now: number) => countHolds([...slots.entries()].filter(([key, s]) => key.startsWith(`${id}/`) && s.expiresAt >= now).map(([, s]) => s.holds));
+  const slotsHeld = (id: number, now: number) => [...slots.entries()].filter(([key, s]) => key.startsWith(`${id}/`) && s.expiresAt >= now).map(([, s]) => s);
   /** The tenant's slot keeps the limits the job counts against; the platform's has none. */
   const heldBy = (key: string, job: Pick<Job, 'jobId' | 'holds'>, expiresAt: number) => ({ expiresAt, jobId: job.jobId, ...(job.holds?.length && !key.startsWith('platform/') ? { holds: job.holds } : {}) });
   const days = new Map<string, number>();
@@ -1425,7 +1447,7 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       return [...slots.entries()].filter(([key, s]) => key.startsWith(prefix) && s.expiresAt >= now).map(([key]) => Number(key.slice(prefix.length)));
     },
     async heldLimits(id) {
-      return limitsHeld(id, Date.now());
+      return countHolds(slotsHeld(id, Date.now()).map((s) => s.holds));
     },
     async listPlatformSlots() {
       const now = Date.now();
@@ -1452,7 +1474,8 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const tenantSlot = lowestFreeSlot([...slots.entries()].filter(([key, s]) => key.startsWith(`${id}/`) && s.expiresAt >= now).map(([key]) => Number(key.slice(`${id}/`.length))), quotas.concurrentJobs) ?? undefined;
       if (tenantSlot === undefined) return { ok: false, limit: 'concurrent_jobs' };
       const names = Object.keys(limits);
-      if (atLimit(limits, limitsHeld(id, now))) return { ok: false, limit: 'agent_concurrency' };
+      const holders = holdersAtLimit(limits, slotsHeld(id, now));
+      if (Object.keys(holders).length) return { ok: false, limit: 'agent_concurrency', holders };
       const platformSlot = [...Array(quotas.platformConcurrentJobs).keys()].find((n) => free(`platform/${n}`, now));
       if (platformSlot === undefined) return { ok: false, limit: 'platform_concurrency' };
       const dayKey = `${id}/${day}`;
@@ -1629,6 +1652,16 @@ export function createMemoryStore(): Store & { ttlOf(installationId: number): { 
       const j = jobs.get(jobId);
       if (!j || j.telemetrySnapshot !== undefined) return false;
       jobs.set(jobId, { ...j, telemetrySnapshot: structuredClone(snapshot) });
+      return true;
+    },
+    async recordJobActivity(jobId, activity) {
+      const j = jobs.get(jobId);
+      if (j && j.status !== 'finished') jobs.set(jobId, { ...j, activity: { ...activity } });
+    },
+    async markStalled(jobId, observed, at) {
+      const j = jobs.get(jobId);
+      if (!j || j.status === 'finished' || j.stopRequestedAt !== undefined || !isDeepStrictEqual(j.activity, observed)) return false;
+      jobs.set(jobId, { ...j, stalledAt: at, stopRequestedAt: at });
       return true;
     },
     async purgeTenantPartition(id) {

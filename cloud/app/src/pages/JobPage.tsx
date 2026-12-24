@@ -121,6 +121,22 @@ function WaitCard({ wait }: { wait: NonNullable<JobView['wait']> }) {
   );
 }
 
+/** What a running job is doing now: its steps and logs only arrive when it finishes. */
+function ActivityCard({ activity }: { activity: NonNullable<JobView['activity']> }) {
+  return (
+    <Card data-testid="job-activity">
+      <CardHeader>
+        <CardTitle>{activity.state === 'stalled' ? 'No sign of work' : 'Now'}</CardTitle>
+      </CardHeader>
+      <CardBody className="text-sm">
+        <p>{activity.message}</p>
+        {activity.lastActivityAt && <p className="text-muted-foreground">Last activity {new Date(activity.lastActivityAt).toLocaleString()}.</p>}
+        {activity.stopsAt && <p className="text-muted-foreground">It is stopped at {new Date(activity.stopsAt).toLocaleString()} if nothing changes, so the next job can run.</p>}
+      </CardBody>
+    </Card>
+  );
+}
+
 /** The job's time in the admission queue: why it waits, its place in line, and how it ended. Never an estimated start. */
 function QueueCard({ job }: { job: JobView }) {
   const q = job.queue!;
@@ -236,6 +252,7 @@ function Loaded({ job, deliveries, conversation, api, installationId, onRefresh 
 
       {job.queue && <QueueCard job={job} />}
       {job.wait && <WaitCard wait={job.wait} />}
+      {job.activity && <ActivityCard activity={job.activity} />}
 
       {job.logs.length > 0 && <Logs job={job} api={api} installationId={installationId} names={names} name={logName} onSelect={setSelectedLog} />}
 

@@ -32,7 +32,7 @@ import type { FailureCommenter } from '../publish/failure-comment.js';
 import type { Publisher } from '../publish/publish.js';
 import type { DependencyWatcher } from '../poller/dependencies.js';
 import { dependencySettings } from '../config/schema.js';
-import type { IssueSnapshot, Job } from '../types.js';
+import { revisionOf, reviewOf, type IssueSnapshot, type Job } from '../types.js';
 import { newId } from '../util/ids.js';
 import type { Logger } from '../util/log.js';
 import {
@@ -304,7 +304,7 @@ export async function runDaemon(deps: DaemonDeps): Promise<void> {
       ...(issue ? { issue } : {}),
       recordProcess: (info) => setRunProcess(db, run.id, info, now),
     };
-    runLog.info('run started', { repo: job.repoFullName, issue: job.issueNumber, pool: run.pool, logPath: run.logPath });
+    runLog.info('run started', { kind: reviewOf(job) ? 'review' : revisionOf(job) ? 'revision' : 'implement', repo: job.repoFullName, issue: job.issueNumber, pool: run.pool, logPath: run.logPath });
     const done = (async () => {
       // The trace's root span is sent when it ends: always, even when a step below throws, or
       // every span already sent hangs from a root Honeycomb never gets.

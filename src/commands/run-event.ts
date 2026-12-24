@@ -82,6 +82,7 @@ export interface RunEventOptions {
   json?: boolean;
   /** Stop everything after this many minutes. */
   deadlineMinutes?: string;
+  cooldownWaitMinutes?: string;
   /** Fetch with the worker's GitHub credentials even into a clone run-event did not create. */
   workerGitCredentials?: boolean;
   /**
@@ -342,10 +343,10 @@ function readEvent(file: string): unknown {
   }
 }
 
-function parseDeadline(value: string | undefined): number | undefined {
+function parseMinutes(option: string, value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
   const minutes = Number(value);
-  if (!Number.isFinite(minutes) || minutes <= 0) throw new CliError(`--deadline-minutes must be a positive number, not "${value}"`, EXIT.USAGE);
+  if (!Number.isFinite(minutes) || minutes <= 0) throw new CliError(`${option} must be a positive number, not "${value}"`, EXIT.USAGE);
   return Math.round(minutes * 60_000);
 }
 
@@ -710,7 +711,8 @@ export function parseOnBehalfOf(opts: Pick<RunEventOptions, 'onBehalfOf' | 'appl
 
 async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEventDeps, summary: RunEventSummary): Promise<number> {
   const { paths } = ctx;
-  const deadlineMs = parseDeadline(opts.deadlineMinutes);
+  const deadlineMs = parseMinutes('--deadline-minutes', opts.deadlineMinutes);
+  const cooldownWaitMs = parseMinutes('--cooldown-wait-minutes', opts.cooldownWaitMinutes);
   const onBehalfOf = parseOnBehalfOf(opts);
   const payload = readEvent(opts.eventFile);
   const loaded = loadConfig(paths.configFile);
@@ -1282,7 +1284,7 @@ async function runEvent(ctx: CommandContext, opts: RunEventOptions, deps: RunEve
             ? { failureCommenter: createFailureCommenter({ db: openDb, config, paths, api, log: log.child({ component: 'failure-comment' }), scope: eventScope }) }
             : {}),
         },
-        { ...deps.drain, scope: eventScope, ...(timeLeftMs !== undefined ? { deadlineMs: timeLeftMs } : {}), ...(deps.runDaemon ? { runDaemon: deps.runDaemon } : {}) },
+        { ...deps.drain, scope: eventScope, ...(cooldownWaitMs !== undefined ? { cooldownWaitMs } : {}), ...(timeLeftMs !== undefined ? { deadlineMs: timeLeftMs } : {}), ...(deps.runDaemon ? { runDaemon: deps.runDaemon } : {}) },
       );
     let drained = await drain(deadlineMs);
 

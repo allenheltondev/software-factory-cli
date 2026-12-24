@@ -18,7 +18,7 @@
 //   as well: only the event's own jobs and pull requests are worked on, runs other workers left
 //   open in it are neither reconciled nor counted, and "done" is about the event's work alone.
 // - A queued job that a usage-limit cooldown holds back is waited for when the cooldown ends
-//   before the deadline (or within `cooldownWaitMs` when there is none). Otherwise the drain
+//   before the deadline (or within `cooldownWaitMs`, when that is given or there is no deadline). Otherwise the drain
 //   ends `deferred` and the job stays queued in the state database for a later run.
 import { DEFAULT_AUTO_MERGE_WAIT_MINUTES } from '../config/schema.js';
 import type { Publisher } from '../publish/publish.js';
@@ -42,7 +42,12 @@ export interface DrainOptions {
   tickMs?: number;
   /** How often GitHub is asked about an auto-merge that is waiting for checks. Default 30s. */
   mergePollMs?: number;
-  /** Without a deadline: how long a usage-limit cooldown is waited for before the drain ends `deferred`. Default 5 minutes. */
+  /**
+   * How long a usage-limit cooldown is waited for before the drain ends `deferred`. Without a
+   * deadline: counted from the drain's start, default 5 minutes. With one: every cooldown that ends
+   * before the deadline is waited for, unless this is given; then only one that ends within this
+   * long of being found (a caller whose machine others wait for).
+   */
   cooldownWaitMs?: number;
   /** The event's own work in a shared state database. Absent: everything in the database is this drain's. */
   scope?: EventScope;
@@ -69,6 +74,8 @@ export const DEFAULT_TICK_MS = 5_000;
 export const DEFAULT_MERGE_POLL_MS = 30_000;
 export const DEFAULT_COOLDOWN_WAIT_MS = 5 * 60_000;
 export const DEFAULT_DEFERRED_WAIT_MS = 5 * 60_000;
+/** Logged when the drain starts to wait for a cooldown. The microVM runner reads it (deploy/aws-microvm/image/runner/progress.mjs). */
+export const COOLDOWN_WAIT_MESSAGE = 'waiting for a usage-limit cooldown to end';
 /** Checks a "not yet" job gets after stallMs before the drain gives up on it (#197). */
 export const MIN_DEFERRED_CHECKS = 5;
 
@@ -119,6 +126,8 @@ export async function drainQueue(deps: Omit<DaemonDeps, 'poll' | 'idle' | 'scope
 
   let stalled: { signature: string; since: number; claims: Map<string, number> } | null = null;
   let settleUntil: number | null = null;
+  /** The cooldown being waited for: when it was found, and when it ends. */
+  let cooling: { since: number; endsAt: number } | null = null;
   let mergeSince: number | null = null;
   const idle = (): boolean => {
     const p = pending();
@@ -126,8 +135,19 @@ export async function drainQueue(deps: Omit<DaemonDeps, 'poll' | 'idle' | 'scope
       if (p.cooldownEndsAt !== null) {
         // Held back by a usage limit, not stuck: the job starts by itself once the cooldown ends.
         stalled = null;
-        const waitUntil = deadlineAt ?? startedAt + (opts.cooldownWaitMs ?? DEFAULT_COOLDOWN_WAIT_MS);
-        if (p.cooldownEndsAt <= waitUntil) return false;
+        const found = cooling?.endsAt !== p.cooldownEndsAt;
+        if (cooling === null || found) cooling = { since: now(), endsAt: p.cooldownEndsAt };
+        const waitUntil =
+          deadlineAt === null
+            ? startedAt + (opts.cooldownWaitMs ?? DEFAULT_COOLDOWN_WAIT_MS)
+            : opts.cooldownWaitMs === undefined
+              ? deadlineAt
+              : Math.min(deadlineAt, cooling.since + opts.cooldownWaitMs);
+        if (p.cooldownEndsAt <= waitUntil) {
+          // Said once per cooldown: whoever watches this process sees a wait, not silence.
+          if (found) deps.log.info(COOLDOWN_WAIT_MESSAGE, { cooldownEndsAt: new Date(p.cooldownEndsAt).toISOString(), jobs: p.queued.map((j) => j.id) });
+          return false;
+        }
         ended ??= 'deferred';
         deferredUntil = p.cooldownEndsAt;
         deps.log.warn('queued work waits for a usage-limit cooldown that ends later than this run waits; leaving it queued', {

@@ -575,6 +575,117 @@ describe('native worker Cloud dispatch', () => {
     expect((await store.getJob(waiting.jobId!))?.microvmId).toBeUndefined();
   });
 
+  const brokerFor = (job: Job) => {
+    const broker = createBroker({ store, native: control, loadSettings: async () => null, github: { createInstallationToken: vi.fn(), getBotUser: vi.fn() },
+      assumeRole: vi.fn().mockResolvedValue({ accessKeyId: 'ASIA', secretAccessKey: 's', sessionToken: 't', expiration: new Date(clock + 3600_000).toISOString() }),
+      terminateMicrovm, microvmState: async () => state, policy: { bucket: 'bucket', partition: 'aws', region: 'us-east-1', accountId: '123456789012' }, now: () => clock });
+    return (action: string, extra = {}) => broker({ action, jobId: job.jobId, token: nativeJobToken(secret, job.jobId), ...extra });
+  };
+  /** The dispatcher's heartbeats over this long; ends early on the first cancel. */
+  const beatFor = async (ms: number) => {
+    for (const end = clock + ms; clock < end;) {
+      clock += 30_000;
+      if ((await control.handle(input('heartbeat'))).cancel) return true;
+    }
+    return false;
+  };
+  it('stops a started job that shows no sign of work, says so, and gives the worker to the next one', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    expect(await call('progress', { progress: { phase: 'agent', step: 'implement', agent: 'claude', idleSeconds: 0 } })).toEqual({ ok: true, recorded: true });
+    // Still reporting, but the agent has written nothing since.
+    expect(await beatFor(40 * 60_000)).toBe(false);
+    await call('progress', { progress: { phase: 'agent', step: 'implement', agent: 'claude', idleSeconds: 40 * 60 } });
+    expect(await beatFor(10 * 60_000)).toBe(true);
+    expect((await store.getJob(job.jobId))?.stalledAt).toBe(clock);
+    // Its runner is told to stop, reports and is gone: the session stays signed in and free.
+    await call('finish', { outcome: 'terminated' });
+    expect(await call('terminate')).toMatchObject({ ok: true });
+    expect((await store.listRecentJobs(55, 10))[0]).toMatchObject({ status: 'finished', outcome: 'stalled' });
+    expect(await store.listActiveJobs()).toHaveLength(0);
+    expect(await store.getWorkflowPause(55, 9, 12)).toBeNull();
+    expect(terminateMicrovm).not.toHaveBeenCalled();
+    const next = (await launch(request('delivery-2'))).jobId!;
+    expect(await control.handle(input('poll'))).toMatchObject({ request: { payload: { broker: { jobId: next } } } });
+  });
+  it('fences the worker of a stalled job whose runner does not stop either, and still frees its capacity', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    await call('progress', { progress: { phase: 'working', idleSeconds: 0 } });
+    expect(await beatFor(50 * 60_000)).toBe(true);
+    clock += WORKER_LEASE_MS + 1; state = 'TERMINATED';
+    expect(await control.reconcile((await store.getJob(job.jobId))!)).toBe(true);
+    expect((await store.getJob(job.jobId))?.outcome).toBe('stalled');
+    expect(await store.listActiveJobs()).toHaveLength(0);
+  });
+  it('never calls a job stalled that waits for a usage limit, keeps showing work, or whose runner reports nothing', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    expect(await beatFor(60 * 60_000)).toBe(false); // an image from before progress reports
+    await call('progress', { progress: { phase: 'waiting', waitReason: 'usage_limit', waitSeconds: 40 * 60, idleSeconds: 0 } });
+    expect(await beatFor(60 * 60_000)).toBe(false);
+    await call('progress', { progress: { phase: 'agent', idleSeconds: 5 } });
+    expect(await beatFor(30 * 60_000)).toBe(false);
+  });
+
+  it.each([
+    ['resumed work', { phase: 'agent', step: 'review', agent: 'codex', idleSeconds: 0 }],
+    ['a usage-limit wait', { phase: 'waiting', waitReason: 'usage_limit', waitSeconds: 1800, idleSeconds: 3000 }],
+  ])('does not cancel a job whose report of %s lands between reading it and marking it stalled', async (_what, progress) => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    await call('progress', { progress: { phase: 'agent', step: 'implement', agent: 'claude', idleSeconds: 0 } });
+    expect(await beatFor(44.5 * 60_000)).toBe(false);
+    clock += 45_000;
+    // The report commits just before the mark, within the lease the last heartbeat renewed.
+    const mark = store.markStalled.bind(store);
+    const marked = vi.spyOn(store, 'markStalled').mockImplementationOnce(async (...args) => {
+      expect(await call('progress', { progress })).toMatchObject({ ok: true });
+      return mark(...args);
+    });
+    expect(await control.handle(input('heartbeat'))).toMatchObject({ ok: true, cancel: false });
+    expect(marked).toHaveBeenCalledOnce();
+    const after = (await store.getJob(job.jobId))!;
+    expect(after.stalledAt).toBeUndefined(); expect(after.stopRequestedAt).toBeUndefined();
+    expect(after.activity).toMatchObject({ phase: progress.phase });
+    expect(await beatFor(10 * 60_000)).toBe(false);
+  });
+  it('still cancels when the report that lands meanwhile shows no work either', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    await call('progress', { progress: { phase: 'agent', idleSeconds: 0 } });
+    expect(await beatFor(44.5 * 60_000)).toBe(false);
+    clock += 45_000;
+    const mark = store.markStalled.bind(store);
+    vi.spyOn(store, 'markStalled').mockImplementationOnce(async (...args) => {
+      await call('progress', { progress: { phase: 'agent', idleSeconds: 46 * 60 } });
+      return mark(...args);
+    });
+    expect(await control.handle(input('heartbeat'))).toMatchObject({ cancel: true });
+    expect((await store.getJob(job.jobId))?.stalledAt).toBe(clock);
+  });
+
+  it('finds a job that hangs after its usage-limit wait ended, however often its runner repeats the wait', async () => {
+    const job = await assigned();
+    const call = brokerFor(job);
+    await call('start');
+    const from = clock;
+    const report = () => call('progress', { progress: { phase: 'waiting', waitReason: 'usage_limit', idleSeconds: (clock - from) / 1000, waitSeconds: (from + 30 * 60_000 - clock) / 1000 } });
+    let canceled = false;
+    while (!canceled && clock < from + 3 * 3600_000) {
+      expect(await report()).toMatchObject({ ok: true });
+      canceled = await beatFor(60_000);
+    }
+    expect(canceled).toBe(true);
+    // 45 minutes after the wait ended, not after it began.
+    expect((clock - from) / 60_000).toBeCloseTo(75, 0);
+  });
+
   it('recovers a never-started queued job after replacement with a fresh per-job token and unchanged deadline', async () => {
     const job = await queued();
     await store.putJob({ ...job, native: { ...job.native!, generation: 'old-generation' } });

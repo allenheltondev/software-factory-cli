@@ -12,6 +12,14 @@ export interface StopResult {
 
 export const stopSubjects = workflowSubjects;
 
+/**
+ * What stopping this job pauses. A team run's job is one of several on the same issue, each on its
+ * own pull request and started only by its caller: stopping one leaves the issue to the others,
+ * and pauses only its own pull request, once that is known.
+ */
+export const pausedByStop = (job: Pick<Job, 'issue' | 'pullRequest' | 'workflowIssue' | 'teamRun'>, prNumber?: number) =>
+  job.teamRun ? (prNumber !== undefined ? [prNumber] : []) : stopSubjects(job, prNumber);
+
 export async function workflowPause(store: Pick<Store, 'getWorkflowPause'>, job: Pick<Job, 'installationId' | 'repositoryId' | 'issue' | 'pullRequest' | 'workflowIssue' | 'resumeOf'> & Partial<Pick<Job, 'startedAt'>>) {
   for (const subject of stopSubjects(job)) {
     const pause = await store.getWorkflowPause(job.installationId, job.repositoryId, subject);
@@ -22,9 +30,9 @@ export async function workflowPause(store: Pick<Store, 'getWorkflowPause'>, job:
   return null;
 }
 /** Every subject this job's stop paused: what its pause records name, and the job's own. */
-async function subjectsPausedBy(store: Pick<Store, 'getWorkflowPause'>, job: Pick<Job, 'jobId' | 'installationId' | 'repositoryId' | 'issue' | 'pullRequest' | 'workflowIssue'>): Promise<number[]> {
+async function subjectsPausedBy(store: Pick<Store, 'getWorkflowPause'>, job: Pick<Job, 'jobId' | 'installationId' | 'repositoryId' | 'issue' | 'pullRequest' | 'workflowIssue' | 'stop'>): Promise<number[]> {
   const out = new Set<number>();
-  for (const subject of stopSubjects(job)) {
+  for (const subject of new Set([...stopSubjects(job), ...(job.stop?.paused ?? [])])) {
     const pause = await store.getWorkflowPause(job.installationId, job.repositoryId, subject);
     if (pause?.jobId === job.jobId) for (const n of [subject, ...(pause.subjects ?? [])]) out.add(n);
   }
@@ -186,11 +194,12 @@ export function createJobStopper(d: {
       await d.store.releaseJob(job);
       return result(job, true);
     }
-    const stopped = await d.store.requestJobStop(job, { requestedAt: now(), by, reason }, stopSubjects(job, summary?.detail?.prNumber));
+    const paused = pausedByStop(job, summary?.detail?.prNumber);
+    const stopped = await d.store.requestJobStop(job, { requestedAt: now(), by, reason, paused }, paused);
     if (!stopped) return null;
     log({ jobStop: 'requested', jobId, installationId, by: stopped.stop?.by, at: stopped.stop?.requestedAt });
     // The workflow shows the pause and who asked now, before termination (best effort).
-    if (stopped.stop) await d.workflows?.stopRequested(stopped, { requestedAt: stopped.stop.requestedAt, by: stopped.stop.by, ...(stopped.stop.reason ? { reason: stopped.stop.reason } : {}) });
+    if (stopped.stop && paused.length) await d.workflows?.stopRequested(stopped, { requestedAt: stopped.stop.requestedAt, by: stopped.stop.by, ...(stopped.stop.reason ? { reason: stopped.stop.reason } : {}) });
     return advance(stopped);
   }
   return { request, advance };

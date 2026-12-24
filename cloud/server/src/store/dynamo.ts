@@ -1,5 +1,6 @@
 import { destinationOf, jobTelemetrySnapshotOf, loopOf, routingOf, stepsOf, telemetryOf } from '../jobs/lifecycle.js';
 import { storedPinnedBaseShaOf, storedTeamRunOf } from '../team-runs/config.js';
+import type { JobActivity } from '../jobs/activity.js';
 import { nativePartition } from '../native/store.js';
 import { NATIVE_SLOT_HOLD_UNTIL } from '../native/route.js';
 import { jobLogins, managedWorkerId } from '../native/provider.js';
@@ -41,7 +42,7 @@ import type {
   Tenant,
   TenantLimits,
 } from './store.js';
-import { atLimit, CONSOLE_START_CLAIMED_MS, consoleStartKey, countHolds, finishFields, isFailure, lowestFreeSlot, NativeEnqueueRejectedError, pausedOf } from './store.js';
+import { CONSOLE_START_CLAIMED_MS, consoleStartKey, countHolds, finishFields, holdersAtLimit, isFailure, lowestFreeSlot, NativeEnqueueRejectedError, pausedOf } from './store.js';
 
 const DAY_SECONDS = 24 * 3600;
 /** How long a GitHub command's audit record (and its dedupe) is kept (#135). */
@@ -213,6 +214,16 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
   const slotSk = (n: number) => `SLOT#${String(n).padStart(4, '0')}`;
   const PLATFORM = 'PLATFORM#JOBS';
   const activeKey = (jobId: string) => ({ pk: 'PLATFORM#ACTIVE', sk: `JOB#${jobId}` });
+  /** Changes a job's record while it has not finished; nothing happens to any other. */
+  const updateUnfinished = async (jobId: string, UpdateExpression: string, values: Record<string, unknown>) => {
+    try {
+      await client.send(new UpdateCommand({ TableName: T, Key: { pk: `JOB#${jobId}`, sk: 'META' }, UpdateExpression,
+        ConditionExpression: 'attribute_exists(pk) AND #status <> :finished', ExpressionAttributeNames: { '#status': 'status' },
+        ExpressionAttributeValues: { ...values, ':finished': 'finished' } }));
+    } catch (err) {
+      if (!(err instanceof ConditionalCheckFailedException)) throw err;
+    }
+  };
   const jobSummaryKey = (job: Pick<Job, 'installationId' | 'createdAt' | 'jobId'>) => ({ pk: `TENANT#${job.installationId}`, sk: `JOB#${job.createdAt}#${job.jobId}` });
   /** An item whose TTL has passed is gone, whether or not DynamoDB has deleted it yet. */
   const liveItem = (i: Record<string, unknown>) => typeof i.ttl !== 'number' || i.ttl * 1000 > Date.now();
@@ -243,9 +254,9 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
   /** Moved on by every reservation that counts against a limit, so two cannot both pass on one count. Not a slot (`SLOT#`). */
   const limitGuardKey = (id: number) => ({ pk: `TENANT#${id}`, sk: 'SLOTLIMITS' });
   /** A partition's unexpired slots: each one's number and the limits its job counts against. Strongly consistent. */
-  async function heldSlotItems(pk: string): Promise<{ n: number; holds?: string[] }[]> {
+  async function heldSlotItems(pk: string): Promise<{ n: number; jobId: string; holds?: string[] }[]> {
     const now = Math.floor(Date.now() / 1000);
-    const held: { n: number; holds?: string[] }[] = [];
+    const held: { n: number; jobId: string; holds?: string[] }[] = [];
     let ExclusiveStartKey: Record<string, unknown> | undefined;
     do {
       const page = await client.send(
@@ -259,7 +270,7 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       );
       for (const item of page.Items ?? []) {
         const n = Number(String(item.sk).slice('SLOT#'.length));
-        if (typeof item.ttl === 'number' && item.ttl >= now && Number.isSafeInteger(n)) held.push({ n, ...(Array.isArray(item.holds) ? { holds: item.holds.map(String) } : {}) });
+        if (typeof item.ttl === 'number' && item.ttl >= now && Number.isSafeInteger(n)) held.push({ jobId: String(item.jobId), n, ...(Array.isArray(item.holds) ? { holds: item.holds.map(String) } : {}) });
       }
       ExclusiveStartKey = page.LastEvaluatedKey;
     } while (ExclusiveStartKey);
@@ -852,6 +863,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         ...(typeof i.launchingAt === 'number' ? { launchingAt: i.launchingAt } : {}),
         ...(typeof i.stopRequestedAt === 'number' ? { stopRequestedAt: i.stopRequestedAt } : {}),
         ...(typeof i.releasedAt === 'number' ? { releasedAt: i.releasedAt } : {}),
+        ...(i.activity && typeof i.activity === 'object' ? { activity: i.activity as JobActivity } : {}),
+        ...(typeof i.stalledAt === 'number' ? { stalledAt: i.stalledAt } : {}),
       };
     },
 
@@ -966,6 +979,22 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
       } catch (err) {
         if (!(err instanceof ConditionalCheckFailedException)) throw err;
         return false;
+      }
+    },
+
+    async recordJobActivity(jobId, activity) {
+      await updateUnfinished(jobId, 'SET activity = :a', { ':a': activity });
+    },
+    async markStalled(jobId, observed, at) {
+      try {
+        // The whole report is compared: each has its own time, so any later one loses this.
+        await client.send(new UpdateCommand({ TableName: T, Key: { pk: `JOB#${jobId}`, sk: 'META' }, UpdateExpression: 'SET stalledAt = :at, stopRequestedAt = :at',
+          ConditionExpression: 'attribute_exists(pk) AND #status <> :finished AND attribute_not_exists(stopRequestedAt) AND activity = :observed',
+          ExpressionAttributeNames: { '#status': 'status' }, ExpressionAttributeValues: { ':at': at, ':finished': 'finished', ':observed': observed } }));
+        return true;
+      } catch (err) {
+        if (err instanceof ConditionalCheckFailedException) return false;
+        throw err;
       }
     },
 
@@ -1949,7 +1978,8 @@ export function createDynamoStore(tableName: string, client = DynamoDBDocumentCl
         const held = await heldSlotItems(`TENANT#${id}`);
         const tenantSlot = lowestFreeSlot(held.map((s) => s.n), quotas.concurrentJobs);
         if (tenantSlot === null) return { ok: false, limit: 'concurrent_jobs' };
-        if (atLimit(limits, countHolds(held.map((s) => s.holds)))) return { ok: false, limit: 'agent_concurrency' };
+        const holders = holdersAtLimit(limits, held);
+        if (Object.keys(holders).length) return { ok: false, limit: 'agent_concurrency', holders };
         const platformSlot = await freePlatformSlot(quotas.platformConcurrentJobs);
         if (platformSlot === null) return { ok: false, limit: 'platform_concurrency' };
         const take = (key: { pk: string; sk: string }) => ({
