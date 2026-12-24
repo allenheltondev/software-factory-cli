@@ -152,7 +152,11 @@ the person belongs to one installation.
 An installation owner with `jobs:write` can call `resume_workflow` with either
 `{"installation_id":55,"workflow_id":"9-i12"}` or
 `{"installation_id":55,"repository":"acme/web","issue":12}`.
-Use the instance ID from a `workflow_paused` refusal, even if the original job has expired.
+For a `workflow_paused` refusal, pass its `workflowId` as `workflow_id` and copy its `pause`
+object unchanged, even if the original job has expired. For example, a pinned request is
+`{"installation_id":55,"workflow_id":"9-i12","pause":{"jobId":"job_oldtrial","at":1000,"subject":12}}`.
+Retry with the exact same arguments. A newer stop returns a conflict and stays in place.
+**Omitting `pause` resumes whichever pause is current. Replaying that call can clear a newer stop.**
 An issue pause applies across teams and trials. Resuming it allows future dispatch and starts no job.
 
 The response includes `workflowId`, `priorState` and `resumed`. A cleared pause returns

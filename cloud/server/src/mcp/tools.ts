@@ -173,9 +173,14 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
       workflow_id: z.string().regex(/^[1-9][0-9]{0,19}-[ip][1-9][0-9]{0,9}$/).optional().describe('The instance id from workflow_paused, e.g. 123456-i42'),
       repository: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/).optional().describe('owner/name, together with issue'),
       issue: z.number().int().positive().max(9_999_999_999).optional(),
+      pause: z.object({
+        jobId: z.string().min(1),
+        at: z.number().int().nonnegative(),
+        subject: z.number().int().positive(),
+      }).optional().describe('Copy the pause object from workflow_paused unchanged, including on retries.'),
     },
-    description: 'Owners only. Lift a pause by workflow_id or repository and issue. Returns priorState (paused or unpaused). Runs nothing. Resend a refused team run after resuming.',
-    run: async ({ installation_id, workflow_id, repository, issue }) => {
+    description: 'Owners only. Resume by workflow_id or repository and issue. Pass pause from the refusal to protect newer stops. Omitting pause resumes the current pause and is unsafe to replay. Returns priorState and starts no job.',
+    run: async ({ installation_id, workflow_id, repository, issue, pause }) => {
       if (workflow_id ? repository !== undefined || issue !== undefined : !repository || !issue) {
         throw new ToolError('Provide either workflow_id or both repository and issue.');
       }
@@ -187,7 +192,10 @@ export function registerTools(r: ScopedRegistrar, { backend }: ToolContext) {
         if (!repo) throw new ToolError('Repository not found in this installation. Use the workflow_id from the refusal.');
         id = `${repo.id}-i${issue}`;
       }
-      return post(`${root}/workflows/${id}/resume`, { idempotent: true });
+      if (pause && pause.subject !== Number(id?.split('-')[1]?.slice(1))) {
+        throw new ToolError('The pause subject must match the workflow being resumed.');
+      }
+      return post(`${root}/workflows/${id}/resume`, { ...pause, idempotent: true });
     },
   });
   r.register('jobs', 'cancel_queued_job', {

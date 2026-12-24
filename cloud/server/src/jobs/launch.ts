@@ -392,6 +392,8 @@ export interface LaunchResult {
   configVersion?: number;
   /** The paused issue or PR, directly usable with resume_workflow. */
   workflowId?: string;
+  /** The exact pause observed at refusal, safe to pass back on a delayed resume. */
+  pause?: { jobId: string; at: number; subject: number };
   /** A team run's job refused for a subscription sign-in: the console page where an owner reconnects it. */
   fixUrl?: string;
   /** A team run's job refused for its subscription worker: the worker's state then. */
@@ -664,8 +666,9 @@ export function createLauncher(deps: LaunchDeps) {
       const workflowId = `${decision.repositoryId}-${pause.subject === decision.pullRequest ? 'p' : 'i'}${pause.subject}`;
       return {
         status: 200, disposition: 'not_dispatched', reason: 'workflow_paused', workflowId,
+        pause: { jobId: pause.jobId, at: pause.at, subject: pause.subject },
         message: `An owner stopped work on #${number} (at ${new Date(pause.at).toISOString()}), which pauses it for every job. `
-          + `To continue, an owner resumes workflow ${workflowId} in the console or calls resume_workflow with installation_id=${req.installationId} and workflow_id="${workflowId}". `
+          + `To continue, an owner resumes workflow ${workflowId} in the console or calls resume_workflow with installation_id=${req.installationId} and workflow_id="${workflowId}", passing the returned pause object unchanged. `
           + (teamRun ? 'Then send the same team-run request again.' : 'An owner can also explicitly retry the stopped job.'),
       };
     }

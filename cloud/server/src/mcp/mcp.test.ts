@@ -227,11 +227,13 @@ describe('the MCP endpoint', () => {
     for (const args of [{ workflow_id: '9-i12' }, { installation_id: 7, repository: 'Acme/App', issue: 12 }]) {
       expect((await resume(args)).structuredContent).toEqual({ workflowId: '9-i12', priorState: 'unpaused', resumed: false });
     }
-    for (const args of [{}, { repository: 'acme/app' }, { repository: 'acme/other', issue: 12 }, { workflow_id: '9-i12', issue: 13 }]) {
+    const pause = { jobId: 'job_oldtrial', at: 1000, subject: 12 };
+    expect((await resume({ workflow_id: '9-i12', pause })).isError).toBeFalsy();
+    for (const args of [{ workflow_id: '9-i13', pause }, { workflow_id: '9-i12', pause: { at: 1000 } }, {}, { repository: 'acme/app' }, { repository: 'acme/other', issue: 12 }, { workflow_id: '9-i12', issue: 13 }]) {
       expect((await resume(args)).isError).toBe(true);
     }
     expect(seen.filter(s => s.method === 'resumeWorkflow').map(s => s.args)).toEqual([
-      [7, '9-i12', undefined, true], [7, '9-i12', undefined, true],
+      [7, '9-i12', undefined, true], [7, '9-i12', undefined, true], [7, '9-i12', pause, true],
     ]);
     await client.close();
   });

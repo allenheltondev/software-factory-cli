@@ -92,6 +92,7 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
     await store.pauseWorkflowSubjects(55, 9, { jobId: 'job_oldtrial', at: 1000, by: 'pat', confirmedAt: 2000 }, [12]);
     const refused = (await run('vibe', 'bench:2'))[1]!;
     expect(refused).toMatchObject({ status: 409, reason: 'workflow_paused', workflowId: '9-i12',
+      pause: { jobId: 'job_oldtrial', at: 1000, subject: 12 },
       message: expect.stringContaining('resume_workflow with installation_id=55 and workflow_id="9-i12"') });
     expect(refused.jobId).toBeUndefined();
     const service = createStatusService({
@@ -101,11 +102,17 @@ describe('team run admission, ANTHROPIC_API_KEY unset', () => {
         summary: { installationId: 55, accountLogin: 'acme', accountType: 'Organization', status: 'active', role: 'owner' },
       }) },
     });
-    const resume = () => service.resumeWorkflow({ sub: 's' }, 55, refused.workflowId!, undefined, true);
+    const resume = () => service.resumeWorkflow({ sub: 's' }, 55, refused.workflowId!, refused.pause, true);
     expect(await resume()).toMatchObject({ resumed: true, priorState: 'paused' });
     expect(await resume()).toMatchObject({ resumed: false, priorState: 'unpaused' });
     expect(started).toEqual([]);
     expect((await run('vibe', 'bench:2'))[1]).toMatchObject({ disposition: 'launched', team: refused.team });
+
+    // An owner stops again before the caller retries the original lost response.
+    const newer = { jobId: 'job_newtrial', at: 3000, by: 'sam', confirmedAt: 4000 };
+    await store.pauseWorkflowSubjects(55, 9, newer, [12]);
+    await expect(resume()).rejects.toThrow(/newer stop/);
+    expect(await store.getWorkflowPause(55, 9, 12)).toMatchObject(newer);
   });
 
   it('starts the Mistral and Kiro cells and refuses only the Claude one, to reconnect, while its environment is retired', async () => {

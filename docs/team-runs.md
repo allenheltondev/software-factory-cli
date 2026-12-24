@@ -157,7 +157,9 @@ That takes a minute or more, so wait for the sign-in to finish before sending a 
 Two more refusals are not about the subscription:
 - `workflow_paused` (409) means a durable pause holds the issue. Give the returned `workflowId`
   to an installation owner. They can use the workflow page or call MCP `resume_workflow` with
-  `installation_id` and that value as `workflow_id`. Then resend the same request with the same
+  `installation_id`, that value as `workflow_id` and the returned `pause` object unchanged.
+  Keep that same pause identity on retries so a newer stop stays in place.
+  Then resend the same team-run request with the same
   `runKey`. A refused team has no job to retry. **Stopping a team run's job leaves its issue open
   to other trials**, but an older pause remains until an owner clears it.
 - `kill_switch` (disposition, 200): the platform starts no jobs. `reason` is `kill_switch_on` when its
