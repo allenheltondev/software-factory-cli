@@ -1211,12 +1211,49 @@ describe('publishRun as a GitHub App (github.app)', { timeout: 60_000 }, () => {
         'git push failed',
         ['push'],
         1,
-        ' ! [remote rejected] abc -> updraft/issue-7 (refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission)\n',
+        // As `git push --porcelain` really reports it: stderr has only git's closing line, and
+        // the ref's status, with GitHub's reason, is on stdout.
+        "error: failed to push some refs to 'https://github.com/acme/web.git'\n",
+        'To https://github.com/acme/web.git\n' +
+          '!\tabc:refs/heads/updraft/issue-7\t[remote rejected] (refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission)\n' +
+          'Done\n',
       ),
     });
     const r = await publishRun(deps(s, new FakePublishApi(), { runGit: git.runGit, workerKind: 'app', token: async () => APP_TOKEN }), s.runId);
     expect(r).toMatchObject({ status: 'failed', retryable: false });
-    if (r.status === 'failed') expect(r.error).toMatch(/"Workflows" repository permission/);
+    if (r.status !== 'failed') return;
+    // The cause and the remedy, and GitHub's own words, in the error the status, API and failure comment show.
+    expect(r.error).toMatch(/"Workflows" repository permission/);
+    expect(r.error).toContain('.github/workflows/ci.yml');
+    expect(r.error).toContain('refusing to allow a GitHub App to create or update workflow');
+    expect(getPublication(s.db, s.runId)).toMatchObject({ state: 'failed', retryable: false, error: expect.stringContaining('[remote rejected]') });
+    // run.log has everything git printed, not its last line alone.
+    const log = readFileSync(s.logPath, 'utf8');
+    expect(log).toContain('publication: git push failed; its output:');
+    expect(log).toContain('failed to push some refs');
+    expect(log).toMatch(/publication: {3}! abc:refs\/heads\/updraft\/issue-7 \[remote rejected\] \(refusing to allow a GitHub App/);
+  });
+
+  it('keeps what the remote said when a push is refused, and redacts a token in it', async () => {
+    const s = await scenario();
+    const git = sshRemoteGit(s, {
+      failPushWith: new GitError(
+        'git push failed',
+        ['push'],
+        1,
+        `remote: error: GH013: Repository rule violations found for refs/heads/updraft/issue-7.\nremote: - Commits must have verified signatures (${APP_TOKEN}).\nerror: failed to push some refs to 'https://github.com/acme/web.git'\n`,
+        'To https://github.com/acme/web.git\n!\tabc:refs/heads/updraft/issue-7\t[remote rejected] (push declined due to repository rule violations)\nDone\n',
+      ),
+    });
+    const r = await publishRun(deps(s, new FakePublishApi(), { runGit: git.runGit, workerKind: 'app', token: async () => APP_TOKEN }), s.runId);
+    expect(r).toMatchObject({ status: 'failed', retryable: false });
+    if (r.status !== 'failed') return;
+    expect(r.error).toContain('GH013: Repository rule violations');
+    expect(r.error).toContain('push declined due to repository rule violations');
+    expect(r.error).toMatch(/was rejected/);
+    const log = readFileSync(s.logPath, 'utf8');
+    expect(log).toContain('remote: - Commits must have verified signatures');
+    expect(`${r.error}${log}`).not.toContain(APP_TOKEN);
   });
 });
 

@@ -127,7 +127,7 @@ export function notRetryableMessage(job: RetryStatus): string {
   if (job.teamRun || isTeamRunLabel(job.label)) return TEAM_RUN_RETRY_MESSAGE;
   if (job.retriedAs) return 'This job was already retried';
   if (jobResult(job) === 'running') return 'This job is still running';
-  if (jobResult(job) === 'publish_failure') return 'The agent’s work succeeded and only publishing it failed, so running the event again would not publish it: check the App can push and open pull requests, then apply the label again on GitHub';
+  if (jobResult(job) === 'publish_failure') return 'The agent’s work succeeded and only publishing it failed, so running the event again would not publish it: the job’s log gives GitHub’s reason (a change under .github/workflows needs the App’s Workflows permission). Check the App can push and open pull requests, then apply the label again on GitHub';
   if (job.pullRequest !== undefined) return 'A job of a pull request’s review loop cannot be retried here: push to the pull request, or review it again, on GitHub';
   return 'This job did not end in a way that can be retried';
 }

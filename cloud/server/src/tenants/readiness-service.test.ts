@@ -314,6 +314,31 @@ describe('repository readiness (#137)', () => {
     expect(repo(r3).status).toBe('ready');
   });
 
+  it('warns, without blocking, when the App cannot push workflow files (#1 of spark-fitness: a job added .github/workflows/ci.yml)', async () => {
+    // Every required permission, and no Workflows: "ready" used to be the whole answer.
+    const r = await setup(world()).service.readiness(caller, 55);
+    expect(get(r, 'github-permissions')).toMatchObject({ state: 'verified' });
+    expect(get(r, 'github-workflow-files')).toMatchObject({
+      state: 'failing', required: false, problem: 'permissions', stage: 'github',
+      summary: expect.stringContaining('.github/workflows'), fix: { text: expect.stringContaining('Workflows: read and write'), target: 'github' },
+    });
+    expect(repo(r).status).toBe('ready');
+
+    for (const level of ['read', undefined]) {
+      const w = world();
+      (w.installation as GitHubInstallation).permissions = { ...ALL, ...(level ? { workflows: level } : {}) };
+      expect(get(await setup(w).service.readiness(caller, 55), 'github-workflow-files')).toMatchObject({ state: 'failing', required: false });
+    }
+
+    const granted = world();
+    (granted.installation as GitHubInstallation).permissions = { ...ALL, workflows: 'write' };
+    expect(get(await setup(granted).service.readiness(caller, 55), 'github-workflow-files')).toMatchObject({ state: 'verified', required: false });
+
+    // Unread is not missing.
+    const unread = await setup(world({ installation: new Error('GitHub 502') })).service.readiness(caller, 55);
+    expect(get(unread, 'github-workflow-files')).toMatchObject({ state: 'unverified', required: false });
+  });
+
   it('shows review off as optional, and owner-paused workflows without blocking new issues', async () => {
     const r = await setup(world({
       rules: { loop: true, repositories: { 'acme/web': rule({ review: undefined, revise: undefined, ci: undefined }) } },

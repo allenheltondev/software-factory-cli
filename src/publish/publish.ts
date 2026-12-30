@@ -46,6 +46,7 @@ import {
   isGitHubRemoteFor,
   listRemotes,
   redactRemoteUrl,
+  rejectedRefLines,
   remoteDefaultBranch,
   remoteOwnerNameMatches,
   runGit as defaultRunGit,
@@ -300,14 +301,44 @@ export function classifyGitHub(err: GitHubError, repoFullName: string, runId: st
 const GIT_AUTH = /authentication failed|permission to .* denied|permission denied|could not read (username|password)|terminal prompts disabled|invalid username or password|returned error: 40[13]|repository not found|write access to repository not granted/i;
 const GIT_NETWORK = /could not resolve host|failed to connect|connection (timed out|reset|refused)|operation timed out|the remote end hung up|early eof|returned error: 5\d\d|ssl_|gnutls|tls connection|network is unreachable|rpc failed/i;
 
+/** The most a failed git command's output adds to an error message or to run.log. */
+const GIT_DETAIL_CHARS = 1200;
+const GIT_OUTPUT_CHARS = 8000;
+
+/**
+ * Everything a failed git command printed, redacted: stderr, then the refs a push reported as
+ * refused on stdout. `git push --porcelain` writes each ref's status to stdout, so the remote's
+ * reason for a rejection ("[remote rejected] (...)") is not in stderr at all.
+ */
+export function gitFailureOutput(err: GitError): string {
+  // Redacted before it is cut: a secret cut in half no longer looks like one.
+  const text = redactGitHubSecrets([err.stderr.trim(), ...rejectedRefLines(err.stdout)].filter(Boolean).join('\n'));
+  return text.length > GIT_OUTPUT_CHARS ? `... ${text.slice(-GIT_OUTPUT_CHARS)}` : text;
+}
+
+/** One line for an error message: what the remote said, the refs it refused, and git's last lines. */
+function gitFailureDetail(err: GitError): string {
+  const stderr = redactGitHubSecrets(err.stderr).trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const remote = stderr.filter((l) => /^remote: /i.test(l));
+  const refused = [...stderr.filter((l) => /^!\s/.test(l)), ...redactGitHubSecrets(rejectedRefLines(err.stdout).join('\n')).split('\n').filter(Boolean)];
+  const picked = [...new Set([...remote.slice(-5), ...refused.slice(0, 5), ...stderr.slice(-3)])].join('; ') || err.message;
+  return picked.length > GIT_DETAIL_CHARS ? `${picked.slice(0, GIT_DETAIL_CHARS)}...` : picked;
+}
+
+/** GitHub's refusal of a push that creates or changes a workflow file by a token without the Workflows permission. */
+const WORKFLOW_PERMISSION = /without `?workflows?`? (permission|scope)/i;
+
 export function classifyGit(err: GitError, what: string, remote: string, repoFullName: string): Error {
-  // Redacted before it is cut down to its last lines: a secret cut in half no longer looks like one.
-  const detail = redactGitHubSecrets(err.stderr).trim().split(/\r?\n/).filter(Boolean).slice(-3).join('; ') || err.message;
-  if (/without `?workflows?`? permission/i.test(err.stderr)) {
+  const detail = gitFailureDetail(err);
+  // The refusal of a ref is on stdout with --porcelain; everything else is on stderr.
+  const said = `${err.stderr}\n${err.stdout}`;
+  if (WORKFLOW_PERMISSION.test(said)) {
+    const file = /workflow `([^`]+)`/.exec(said)?.[1];
     return new PublishRefusal(
-      `${what} to ${remote} was rejected (${detail}): the commits change files under .github/workflows, which a GitHub App may ` +
-        'push only with the "Workflows" repository permission (read and write). Grant it to the App and accept it on the installation, ' +
-        'then publish the run again',
+      `${what} to ${remote} was rejected (${detail}): the commits change ${file ? `${file}, a file` : 'files'} under .github/workflows, which GitHub lets ` +
+        `a GitHub App push only with the "Workflows" repository permission (read and write), and ${repoFullName}'s installation does not grant it. ` +
+        'Add "Workflows: Read and write" to the App\'s repository permissions, have the owner of the installation accept the new permission, ' +
+        'then publish the run again (a personal token needs the "workflow" scope instead). Nothing was pushed',
     );
   }
   if (GIT_AUTH.test(err.stderr)) {
@@ -319,7 +350,7 @@ export function classifyGit(err: GitError, what: string, remote: string, repoFul
   if (GIT_NETWORK.test(err.stderr) || err.exitCode === null) {
     return new TransientError(`${what} to ${remote} failed (${detail})`);
   }
-  if (/\[rejected\]|non-fast-forward|fetch first|protected branch|declined/i.test(err.stderr)) {
+  if (/\[(remote )?rejected\]|non-fast-forward|fetch first|protected branch|declined/i.test(said)) {
     return new PublishRefusal(`${what} to ${remote} was rejected (${detail}); the remote branch for ${repoFullName} was not changed`);
   }
   return new PublishRefusal(`${what} to ${remote} failed (${detail})`);
@@ -878,6 +909,7 @@ export async function publishRun(
         } else if (after) {
           throw refuseOther(after);
         } else {
+          await runLog(['git push failed; its output:', ...gitFailureOutput(err).split('\n').map((l) => `  ${l}`)]);
           throw classifyGit(err, 'push', remote, repoFullName);
         }
       }

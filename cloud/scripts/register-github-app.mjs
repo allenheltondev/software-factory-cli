@@ -47,6 +47,9 @@ export function manifest({ appUrl, name, port }) {
       pull_requests: 'write',
       checks: 'read',
       statuses: 'read',
+      // Without it GitHub refuses a push that adds or changes a file under .github/workflows.
+      // Optional for jobs (broker WORKFLOW_FILE_PERMISSIONS): readiness warns where it is not granted.
+      workflows: 'write',
       // Organization permission: lets a user's token read their own org membership, which is how
       // Updraft checks that whoever connects an org installation is an owner of that org.
       members: 'read',

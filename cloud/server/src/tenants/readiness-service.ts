@@ -338,6 +338,15 @@ export function installationChecks(f: InstallationFacts, jobImage: 'required' | 
       : check({ id: 'github-permissions', stage: 'github', required: true, state: 'verified', summary: 'The App has every permission jobs need.' }));
   }
 
+  // Workflow files (.github/workflows): optional. Without it jobs run, and GitHub refuses the push of one that changes a workflow file.
+  const granted = f.gh.ok && f.gh.value && f.gh.value.suspendedAt === null ? f.gh.value.permissions : undefined;
+  if (!granted) out.push(unverifiedCheck('github-workflow-files', 'github', 'Whether jobs can push changes to workflow files (Workflows: read and write) is unverified.', 'read_failed', false));
+  else if (granted.workflows !== 'write') {
+    out.push(check({ id: 'github-workflow-files', stage: 'github', required: false, state: 'failing', problem: 'permissions',
+      summary: 'The App does not have the Workflows permission, so GitHub refuses the push of any job that adds or changes a file under .github/workflows (a CI workflow, for example), and that job\'s pull request is not opened. Other jobs are unaffected.',
+      fix: { text: 'Grant Workflows: read and write on GitHub, and accept it on the installation', target: 'github' } }));
+  } else out.push(check({ id: 'github-workflow-files', stage: 'github', required: false, state: 'verified', summary: 'Jobs can push changes to files under .github/workflows.' }));
+
   if (f.version === null) out.push(check({ id: 'config-published', stage: 'config', required: true, state: 'failing', problem: 'invalid_config', summary: 'No configuration is published, so labeled issues start nothing.', fix: { text: 'Configure and publish', target: 'config' } }));
   else if (!f.version.ok) out.push(unverifiedCheck('config-published', 'config', 'The published configuration could not be read just now.'));
   else if (!f.version.value?.dispatch) out.push(check({ id: 'config-published', stage: 'config', required: true, state: 'failing', problem: 'invalid_config', summary: `Configuration v${tenant.activeConfigVersion} has no dispatch rules: publish it again.`, fix: { text: 'Publish the configuration again', target: 'config' } }));

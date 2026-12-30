@@ -37,7 +37,7 @@ export const JOB_RESULT: Record<JobResult, { label: string; tone: Tone; help: st
   },
   agent_failure: { label: 'Agent failed', tone: 'error', help: 'An agent run failed, could not start, or was interrupted. The run log shows what the agent did.' },
   verify_failure: { label: 'Verification failed', tone: 'error', help: "The agent's change did not pass the workflow's verify commands. The run log shows which command failed." },
-  publish_failure: { label: 'Publish failed', tone: 'error', help: 'The agent succeeded, but the pull request could not be published. Check the App can push and open pull requests.' },
+  publish_failure: { label: 'Publish failed', tone: 'error', help: 'The agent succeeded, but the pull request could not be published. The job’s log gives GitHub’s reason. Check the App can push and open pull requests; a change under .github/workflows also needs its Workflows permission (see the repository’s readiness).' },
   timeout: { label: 'Timed out', tone: 'error', help: 'The job ran out of time and was stopped. Make the issue smaller, or raise the workflow timeout.' },
   state_not_saved: { label: 'State not saved', tone: 'warning', help: 'The job ran, but what it recorded could not be saved. Redeliver the webhook from GitHub to put it back on record.' },
   terminated: { label: 'Stopped', tone: 'warning', help: 'The microVM was stopped while the job was running.' },

@@ -10,7 +10,7 @@ import { createMemoryStore, type Job, type Tenant } from '../store/store.js';
 import { createReconciler } from '../jobs/reconcile.js';
 import { createWorkflowRecorder } from '../workflows/recorder.js';
 import { createMemoryWorkflowStore } from '../workflows/store.js';
-import { agentModelsOf, createBroker, hashToken, JOB_PERMISSIONS, jobAgentKeys, jobPaths, jobSessionPolicy, OPTIONAL_JOB_PERMISSIONS, SESSION_SECONDS } from './broker.js';
+import { agentModelsOf, createBroker, hashToken, JOB_PERMISSIONS, jobAgentKeys, jobPaths, jobSessionPolicy, OPTIONAL_JOB_PERMISSIONS, SESSION_SECONDS, tokenPermissionAttempts, WORKFLOW_FILE_PERMISSIONS } from './broker.js';
 import { GitHubError } from '../github/client.js';
 import { telemetryView } from '../tenants/telemetry-service.js';
 import { agentKeySecretName, removeAgentKey } from '../tenants/agent-keys.js';
@@ -559,7 +559,7 @@ describe('the job broker', () => {
   it('mints an installation token for the job\'s repository only, as a token file the CLI reads', async () => {
     await handle({ action: 'start', jobId: job.jobId, token });
     const r = await handle({ action: 'github-token', jobId: job.jobId, token });
-    expect(github.createInstallationToken).toHaveBeenCalledWith(expect.any(String), 55, { repositoryIds: [99], permissions: JOB_PERMISSIONS });
+    expect(github.createInstallationToken).toHaveBeenCalledWith(expect.any(String), 55, { repositoryIds: [99], permissions: { ...JOB_PERMISSIONS, workflows: 'write' } });
     expect(r.ok && 'tokenFile' in r).toBe(true);
     if (!r.ok || !('tokenFile' in r)) return;
     const path = join(mkdtempSync(join(tmpdir(), 'broker-token-')), 'app-token.json');
@@ -578,22 +578,59 @@ describe('the job broker', () => {
     expect(github.getBotUser).toHaveBeenCalledOnce();
   });
 
+  it('asks for Workflows write so a job may push workflow files, and falls back where the installation does not grant it', async () => {
+    expect(WORKFLOW_FILE_PERMISSIONS).toEqual({ workflows: 'write' });
+    expect(JOB_PERMISSIONS).not.toHaveProperty('workflows');
+    expect(tokenPermissionAttempts('issues')).toEqual([{ ...JOB_PERMISSIONS, workflows: 'write' }, JOB_PERMISSIONS]);
+    await handle({ action: 'start', jobId: job.jobId, token });
+
+    // Granted: the token carries it, and the token file says so.
+    github.createInstallationToken.mockReset().mockResolvedValueOnce({ token: 'ghs_wf', expiresAt: NOW + 3_600_000, permissions: { ...JOB_PERMISSIONS, workflows: 'write' } });
+    const granted = await handle({ action: 'github-token', jobId: job.jobId, token });
+    expect(granted.ok && 'tokenFile' in granted && granted.tokenFile.permissions).toMatchObject({ workflows: 'write' });
+
+    // Not granted (422): the job still gets its token, without it.
+    github.createInstallationToken.mockReset()
+      .mockRejectedValueOnce(new GitHubError(422, 'POST /app/installations/access_tokens failed (422)'))
+      .mockResolvedValueOnce({ token: 'ghs_plain', expiresAt: NOW + 3_600_000, permissions: JOB_PERMISSIONS });
+    const plain = await handle({ action: 'github-token', jobId: job.jobId, token });
+    expect(plain.ok && 'tokenFile' in plain && plain.tokenFile.token).toBe('ghs_plain');
+    expect(github.createInstallationToken).toHaveBeenLastCalledWith(expect.any(String), 55, { repositoryIds: [99], permissions: JOB_PERMISSIONS });
+
+    // A refusal of the required permissions alone, or any other failure, is not swallowed.
+    github.createInstallationToken.mockReset().mockRejectedValue(new GitHubError(422, 'still refused'));
+    await expect(handle({ action: 'github-token', jobId: job.jobId, token })).rejects.toThrow('still refused');
+    github.createInstallationToken.mockReset().mockRejectedValueOnce(new GitHubError(500, 'boom'));
+    await expect(handle({ action: 'github-token', jobId: job.jobId, token })).rejects.toThrow('boom');
+    expect(github.createInstallationToken).toHaveBeenCalledOnce();
+  });
+
   it('gives a CI fix Actions read for its logs, where the installation grants it, and no other job', async () => {
     expect(OPTIONAL_JOB_PERMISSIONS).toEqual({ actions: 'read' });
     job = { ...job, jobId: 'job_ci123456', eventName: 'check_suite' };
     await store.putJob(job);
     await handle({ action: 'start', jobId: job.jobId, token });
     await handle({ action: 'github-token', jobId: job.jobId, token });
-    expect(github.createInstallationToken).toHaveBeenLastCalledWith(expect.any(String), 55, { repositoryIds: [99], permissions: { ...JOB_PERMISSIONS, actions: 'read' } });
+    expect(github.createInstallationToken).toHaveBeenLastCalledWith(expect.any(String), 55, { repositoryIds: [99], permissions: { ...JOB_PERMISSIONS, actions: 'read', workflows: 'write' } });
 
-    // An installation that has not accepted Actions read: GitHub refuses the request (422), and
-    // the job gets the ordinary permissions; the fix reads annotations and summaries.
+    // An installation that has accepted neither optional permission: GitHub refuses each request
+    // that names one (422), and the job gets the ordinary permissions; the fix reads annotations
+    // and summaries.
+    const refused = () => new GitHubError(422, 'POST /app/installations/access_tokens failed (422)');
     github.createInstallationToken.mockReset()
-      .mockRejectedValueOnce(new GitHubError(422, 'POST /app/installations/access_tokens failed (422)'))
+      .mockRejectedValueOnce(refused()).mockRejectedValueOnce(refused()).mockRejectedValueOnce(refused())
       .mockResolvedValueOnce({ token: 'ghs_plain', expiresAt: NOW + 3_600_000, permissions: JOB_PERMISSIONS });
     const r = await handle({ action: 'github-token', jobId: job.jobId, token });
     expect(r.ok && 'tokenFile' in r && r.tokenFile.token).toBe('ghs_plain');
+    expect(github.createInstallationToken.mock.calls.map((c) => c[2].permissions)).toEqual(tokenPermissionAttempts('check_suite'));
     expect(github.createInstallationToken).toHaveBeenLastCalledWith(expect.any(String), 55, { repositoryIds: [99], permissions: JOB_PERMISSIONS });
+
+    // Actions read alone, where Workflows is not granted.
+    github.createInstallationToken.mockReset()
+      .mockRejectedValueOnce(refused()).mockRejectedValueOnce(refused())
+      .mockResolvedValueOnce({ token: 'ghs_logs', expiresAt: NOW + 3_600_000, permissions: { ...JOB_PERMISSIONS, actions: 'read' } });
+    await handle({ action: 'github-token', jobId: job.jobId, token });
+    expect(github.createInstallationToken).toHaveBeenLastCalledWith(expect.any(String), 55, { repositoryIds: [99], permissions: { ...JOB_PERMISSIONS, actions: 'read' } });
 
     // Any other failure is not retried with less.
     github.createInstallationToken.mockReset().mockRejectedValueOnce(new GitHubError(500, 'boom'));
