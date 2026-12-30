@@ -325,20 +325,35 @@ function gitFailureDetail(err: GitError): string {
   return picked.length > GIT_DETAIL_CHARS ? `${picked.slice(0, GIT_DETAIL_CHARS)}...` : picked;
 }
 
-/** GitHub's refusal of a push that creates or changes a workflow file by a token without the Workflows permission. */
-const WORKFLOW_PERMISSION = /without `?workflows?`? (permission|scope)/i;
+/**
+ * GitHub's refusal of a push that creates or changes a workflow file. A GitHub App's token is
+ * refused "without `workflows` permission"; an OAuth or classic personal token "without
+ * `workflow` scope". The two have different remedies.
+ */
+const WORKFLOW_REFUSAL = /without `?workflows?`? (permission|scope)/i;
 
 export function classifyGit(err: GitError, what: string, remote: string, repoFullName: string): Error {
   const detail = gitFailureDetail(err);
   // The refusal of a ref is on stdout with --porcelain; everything else is on stderr.
   const said = `${err.stderr}\n${err.stdout}`;
-  if (WORKFLOW_PERMISSION.test(said)) {
+  const workflow = WORKFLOW_REFUSAL.exec(said);
+  if (workflow) {
     const file = /workflow `([^`]+)`/.exec(said)?.[1];
+    const changed = `the commits change ${file ? `${file}, a file` : 'files'} under .github/workflows`;
+    if (workflow[1]!.toLowerCase() === 'scope') {
+      // An OAuth or classic personal token: no App is involved, and nothing is known of one.
+      return new PublishRefusal(
+        `${what} to ${remote} was rejected (${detail}): ${changed}, which GitHub accepts only from a token with the "workflow" scope, ` +
+          'and the token used for this push does not have it. For the gh account\'s token, run "gh auth refresh -h github.com -s workflow"; ' +
+          'for a classic personal access token (GH_TOKEN), add the "workflow" scope to it. Then publish the run again. Nothing was pushed',
+      );
+    }
+    // What the refusal establishes is that the token of this push lacks the permission, not why.
     return new PublishRefusal(
-      `${what} to ${remote} was rejected (${detail}): the commits change ${file ? `${file}, a file` : 'files'} under .github/workflows, which GitHub lets ` +
-        `a GitHub App push only with the "Workflows" repository permission (read and write), and ${repoFullName}'s installation does not grant it. ` +
-        'Add "Workflows: Read and write" to the App\'s repository permissions, have the owner of the installation accept the new permission, ' +
-        'then publish the run again (a personal token needs the "workflow" scope instead). Nothing was pushed',
+      `${what} to ${remote} was rejected (${detail}): ${changed}, which GitHub accepts from a GitHub App only when its token has the ` +
+        '"Workflows" repository permission (read and write), and the token used for this push does not have it. Check that the App has ' +
+        `"Workflows: Read and write", that the installation on ${repoFullName} has accepted it, and that the token is not minted with a ` +
+        'narrower set of permissions. Then publish the run again. Nothing was pushed',
     );
   }
   if (GIT_AUTH.test(err.stderr)) {
