@@ -74,6 +74,31 @@ export const JOB_PERMISSIONS: Record<string, string> = {
  */
 export const OPTIONAL_JOB_PERMISSIONS: Record<string, string> = { actions: 'read' };
 
+/**
+ * What every job's token asks for when the installation grants it: Workflows write, without
+ * which GitHub refuses a push of a commit that creates or changes a file under
+ * .github/workflows ("refusing to allow a GitHub App to create or update workflow ... without
+ * `workflows` permission"). A token is minted with exactly the permissions named, so it has to
+ * be named here even once the App has it. An installation that has not accepted it still gets a
+ * token without it: its jobs run, and only a push that touches a workflow file is refused.
+ */
+export const WORKFLOW_FILE_PERMISSIONS: Record<string, string> = { workflows: 'write' };
+
+/**
+ * The permission sets to ask GitHub for, the fullest first: GitHub refuses (422) a request
+ * that names anything the installation does not grant, and does not say which, so each optional
+ * group is dropped in turn, then both.
+ */
+export function tokenPermissionAttempts(eventName: string | undefined): Array<Record<string, string>> {
+  const ciFix = eventName === 'check_suite';
+  return [
+    ...(ciFix ? [{ ...JOB_PERMISSIONS, ...OPTIONAL_JOB_PERMISSIONS, ...WORKFLOW_FILE_PERMISSIONS }] : []),
+    { ...JOB_PERMISSIONS, ...WORKFLOW_FILE_PERMISSIONS },
+    ...(ciFix ? [{ ...JOB_PERMISSIONS, ...OPTIONAL_JOB_PERMISSIONS }] : []),
+    JOB_PERMISSIONS,
+  ];
+}
+
 /** Role chaining (the broker's own role assumes the data role) caps a session at an hour. */
 export const SESSION_SECONDS = 3600;
 
@@ -533,14 +558,19 @@ export function createBroker(deps: BrokerDeps) {
     if (!settings) return { ok: false, error: 'unavailable' };
     const jwt = appJwt(settings.appId, settings.privateKey, now());
     const mint = (permissions: Record<string, string>) => deps.github.createInstallationToken(jwt, job.installationId, { repositoryIds: [job.repositoryId], permissions });
-    const minted =
-      job.eventName === 'check_suite'
-        ? await mint({ ...JOB_PERMISSIONS, ...OPTIONAL_JOB_PERMISSIONS }).catch((e: unknown) => {
-            // 422: the installation does not grant an optional permission. Anything else is real.
-            if (e instanceof GitHubError && e.status === 422) return mint(JOB_PERMISSIONS);
-            throw e;
-          })
-        : await mint(JOB_PERMISSIONS);
+    const attempts = tokenPermissionAttempts(job.eventName);
+    let minted: Awaited<ReturnType<typeof mint>> | undefined;
+    for (const [i, permissions] of attempts.entries()) {
+      try {
+        minted = await mint(permissions);
+        break;
+      } catch (e) {
+        // 422: the installation does not grant an optional permission. Anything else is real,
+        // and so is a refusal of the required permissions alone.
+        if (!(e instanceof GitHubError && e.status === 422) || i === attempts.length - 1) throw e;
+      }
+    }
+    if (!minted) return { ok: false, error: 'unavailable' };
     let bot = bots.get(settings.slug);
     if (!bot) {
       bot = await deps.github.getBotUser(minted.token, settings.slug);

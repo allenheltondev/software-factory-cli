@@ -25,10 +25,24 @@ export class GitError extends Error {
     readonly args: readonly string[],
     readonly exitCode: number | null,
     readonly stderr: string,
+    /**
+     * What git printed on stdout before it failed. `git push --porcelain` reports each ref there,
+     * and a rejected ref's line is the only place the remote's reason appears: stderr ends with
+     * "failed to push some refs" alone.
+     */
+    readonly stdout: string = '',
   ) {
     super(message);
     this.name = 'GitError';
   }
+}
+
+/** A ref `git push` reports as refused: `!<TAB>from:to<TAB>[remote rejected] (why)` with --porcelain, ` ! [rejected] ...` without. */
+const REJECTED_REF = /^\s*!\s/;
+
+/** The lines of a failed push's stdout that say which refs were refused, and why. */
+export function rejectedRefLines(stdout: string): string[] {
+  return stdout.split(/\r?\n/).filter((l) => REJECTED_REF.test(l)).map((l) => l.trim().replace(/\t/g, ' '));
 }
 
 export function runGit(args: readonly string[], opts: GitOptions): Promise<GitOutput> {
@@ -51,8 +65,8 @@ export function runGit(args: readonly string[], opts: GitOptions): Promise<GitOu
           return;
         }
         const code = typeof err.code === 'number' ? err.code : null;
-        const detail = (stderr || err.message).trim().split(/\r?\n/).filter(Boolean).slice(-3).join('; ');
-        reject(new GitError(`git ${args.join(' ')} failed${code !== null ? ` (exit ${code})` : ''}: ${detail}`, args, code, stderr));
+        const detail = [...rejectedRefLines(stdout), ...(stderr || err.message).trim().split(/\r?\n/).filter(Boolean).slice(-3)].join('; ');
+        reject(new GitError(`git ${args.join(' ')} failed${code !== null ? ` (exit ${code})` : ''}: ${detail}`, args, code, stderr, stdout));
       },
     );
     if (opts.input !== undefined) {

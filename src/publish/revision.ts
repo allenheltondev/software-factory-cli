@@ -63,6 +63,7 @@ import {
   withMergeSentence,
   type MergePolicy,
   classifyGit,
+  gitFailureOutput,
   fenced,
   inline,
   openPushTarget,
@@ -852,6 +853,7 @@ export async function reviseRun(deps: PublishDeps, runId: string, opts: { signal
         if (after === localSha) {
           await runLog([`${remoteRef} is already on ${remote} at ${short(localSha)} (pushed concurrently)`]);
         } else if (after === undefined || after === baseSha) {
+          await runLog(['git push failed; its output:', ...gitFailureOutput(err).split('\n').map((l) => `  ${l}`)]);
           throw classifyGit(err, 'push', remote, repoFullName);
         } else {
           // The branch moved under the lease. To the head another run claimed for this review: that is the answer.

@@ -32,7 +32,11 @@ It is off unless configured. Without `github.app`, nothing described here applie
    - *Repository permissions*: **Contents**, **Issues** and **Pull requests** set to
      **Read and write**. **Metadata: Read-only** is selected for you. Nothing else, no
      organization or account permissions, and no event subscriptions. See
-     [Permissions](#permissions) if you publish nothing or use fewer features.
+     [Permissions](#permissions) if you publish nothing or use fewer features. Add
+     **Workflows: Read and write** only if jobs may add or change files under
+     `.github/workflows`: without it GitHub refuses such a push, and the run's publication
+     fails naming that permission. Grant it, accept it on the installation, then run
+     `updraft publish <run-id>`.
    - *Where can this GitHub App be installed?* **Only on this account**, unless you watch
      repositories under several owners; then **Any account**, and install it on each.
 2. **Install it.** On the App's page: Install App, pick the account, **Only select

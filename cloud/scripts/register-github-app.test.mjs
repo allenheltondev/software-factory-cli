@@ -11,6 +11,7 @@ test('the manifest points GitHub at this deployment', () => {
   assert.ok(!('setup_url' in m), 'GitHub ignores the setup URL with request_oauth_on_install');
   assert.equal(m.default_permissions.members, 'read');
   assert.equal(m.default_permissions.contents, 'write');
+  assert.equal(m.default_permissions.workflows, 'write');
   assert.ok(!('administration' in m.default_permissions));
   assert.deepEqual(m.default_events, ['issues', 'pull_request', 'pull_request_review', 'issue_comment', 'pull_request_review_comment']);
 });
