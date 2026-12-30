@@ -53,7 +53,7 @@ launchers' account, not just your terminal):
 Each job runs, in its worktree, with the prompt file on stdin:
 
 ```
-kiro-cli chat --no-interactive --v3 --trust-all-tools <agents.kiro.args>
+kiro-cli chat --no-interactive --v3 --trust-all-tools --output-format stream-json <agents.kiro.args>
 ```
 
 - `chat --no-interactive` is Kiro's [headless mode](https://kiro.dev/docs/cli/headless/).
@@ -66,7 +66,7 @@ kiro-cli chat --no-interactive --v3 --trust-all-tools <agents.kiro.args>
   0 is `succeeded`. Anything else fails the run, with what the code means (1 is a general
   failure such as an authentication error or invalid arguments, 3 a required MCP server that
   didn't start, 4 an agent named by `--agent` that isn't available) and the last line Kiro
-  printed. The summary shows Kiro's last output lines.
+  printed. The summary shows what Kiro said and how the run ended.
 - Kiro's stdout and stderr are kept apart. `kiro-cli` writes its answer to stdout and its own
   log records (`[INFO] [KRS] ...`) to stderr. Sharing one file, a record could land on the same
   line as a reviewer's verdict, which then didn't read as a verdict. While Kiro runs, `run.log`
@@ -74,10 +74,19 @@ kiro-cli chat --no-interactive --v3 --trust-all-tools <agents.kiro.args>
   Kiro exits, the stderr is appended to `run.log` under `---- agent stderr ----`. So
   `updraft logs --follow` shows Kiro's stderr only once the run has ended. The verdict and the
   summary come from stdout. A failed run's reason is looked for in both.
-- Kiro also has `--output-format stream-json` (JSON Lines on stdout), but its docs don't yet
-  describe the record format, so the adapter doesn't ask for it or read it. If you add it to
-  `agents.kiro.args`, `run.log` keeps the event stream, the exit code still decides the
-  outcome, and the summary shows the last JSON lines.
+- `--output-format stream-json` makes Kiro print its events as JSON Lines. The final message, the
+  verdict and a failure's reason are read from them, and so is the job's usage:
+
+  | Reported | From |
+  | --- | --- |
+  | Model | the session's `model` option. It is `auto` when Kiro picks a model per request; it doesn't say which it picked |
+  | Credits | the session's running total (`session_usage`) |
+  | Tool calls and errors | each `tool_call` / `tool_call_update` that ended, and those that `failed` (a command that exits non-zero has) |
+
+  Kiro CLI 3.5.0 prints **no token counts and no cost in dollars**, so those stay unknown (`null`),
+  never 0. Kiro documents only the error record; the others are read as 3.5.0 writes them on V3.
+- `--output-format text` in `agents.kiro.args` turns this off: the whole of stdout is then the
+  message, and the job's model (unless configured), credits and tool calls are unknown.
 
 ## Permission profile
 

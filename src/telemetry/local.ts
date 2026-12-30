@@ -10,9 +10,17 @@ export interface LocalTelemetryConfig {
   /** Where spans go: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT as given, or OTEL_EXPORTER_OTLP_ENDPOINT plus /v1/traces. */
   tracesUrl: string;
   headers: Record<string, string>;
+  /** Where each run's log records and metrics go: absent when that signal is off or has no endpoint. */
+  logs?: SignalTarget;
+  metrics?: SignalTarget;
   serviceName: string;
   /** OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true: prompts, outputs, tool arguments and results (redacted). */
   captureContent: boolean;
+}
+
+export interface SignalTarget {
+  url: string;
+  headers: Record<string, string>;
 }
 
 /**
@@ -49,9 +57,35 @@ export function localTelemetryFromEnv(env: NodeJS.ProcessEnv, warn: (message: st
   return {
     tracesUrl: url.href,
     headers: { ...parseHeaders(env.OTEL_EXPORTER_OTLP_HEADERS), ...parseHeaders(env.OTEL_EXPORTER_OTLP_TRACES_HEADERS) },
+    ...signalTarget(env, 'LOGS', warn),
+    ...signalTarget(env, 'METRICS', warn),
     serviceName: serviceNameFrom(env),
     captureContent: env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT?.trim().toLowerCase() === 'true',
   };
+}
+
+/** One signal's own endpoint, headers, exporter and protocol variables, as the traces ones above. */
+function signalTarget(env: NodeJS.ProcessEnv, signal: 'LOGS' | 'METRICS', warn: (message: string) => void): Partial<Record<'logs' | 'metrics', SignalTarget>> {
+  const name = signal === 'LOGS' ? 'logs' : 'metrics';
+  const exporters = env[`OTEL_${signal}_EXPORTER`]?.trim();
+  if (exporters && !exporters.split(',').map((e) => e.trim()).includes('otlp')) return {};
+  const own = env[`OTEL_EXPORTER_OTLP_${signal}_ENDPOINT`]?.trim();
+  const base = env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+  if (!own && !base) return {};
+  const protocol = (env[`OTEL_EXPORTER_OTLP_${signal}_PROTOCOL`] ?? env.OTEL_EXPORTER_OTLP_PROTOCOL)?.trim();
+  if (protocol && protocol !== 'http/json') {
+    warn(`agent telemetry: the OTLP protocol for ${name} is ${protocol}; Updraft sends http/json only, so no ${name} are sent`);
+    return {};
+  }
+  let url: URL;
+  try {
+    url = new URL(own || `${base!.replace(/\/+$/, '')}/v1/${name}`);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('not http');
+  } catch {
+    warn(`agent telemetry: the OTLP endpoint for ${name} is not an http:// or https:// URL; no ${name} are sent`);
+    return {};
+  }
+  return { [name]: { url: url.href, headers: { ...parseHeaders(env.OTEL_EXPORTER_OTLP_HEADERS), ...parseHeaders(env[`OTEL_EXPORTER_OTLP_${signal}_HEADERS`]) } } };
 }
 
 /** `key1=value1,key2=value2`, values URL-encoded (the OpenTelemetry form); names lower-cased. */
@@ -101,7 +135,7 @@ export interface RunTelemetry {
 
 export function createLocalTelemetry(config: LocalTelemetryConfig, deps: { runsDir: string; log?: (line: string) => void; fetch?: typeof fetch; now?: () => number; pollMs?: number }): RunTelemetry {
   // The header values, and each word of them (the token in "Bearer <token>"), never leave in a span.
-  const secrets = Object.values(config.headers).flatMap((v) => [v, ...v.split(/\s+/).filter((w) => w.length >= 8)]);
+  const secrets = [config.headers, config.logs?.headers, config.metrics?.headers].flatMap((h) => Object.values(h ?? {})).flatMap((v) => [v, ...v.split(/\s+/).filter((w) => w.length >= 8)]);
   const redact = createRedactor(secrets);
   const log = deps.log ?? (() => {});
   return {
@@ -111,6 +145,8 @@ export function createLocalTelemetry(config: LocalTelemetryConfig, deps: { runsD
           // Exactly: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is the final URL, the base endpoint already has /v1/traces.
           tracesUrl: config.tracesUrl,
           headers: config.headers,
+          logs: config.logs ?? null,
+          metrics: config.metrics ?? null,
           resource: { 'service.name': config.serviceName },
           redact,
           log,

@@ -553,11 +553,11 @@ function Totals({ totals }: { totals: JobTotals }) {
     <dl className="grid grid-cols-2 gap-x-6 gap-y-3 sm:grid-cols-3 lg:grid-cols-5" data-testid="job-totals">
       <Fact label="Agent runs">{totals.runs}</Fact>
       <Fact label="Tokens in / out">
-        {tokens(totals.inputTokens)} / {tokens(totals.outputTokens)}
+        {totals.inputTokens !== undefined ? tokens(totals.inputTokens) : '—'} / {totals.outputTokens !== undefined ? tokens(totals.outputTokens) : '—'}
       </Fact>
-      <Fact label="Reported cost">{totals.costUsd !== undefined ? `$${totals.costUsd.toFixed(2)}` : '—'}</Fact>
+      <Fact label="Reported cost">{[totals.costUsd !== undefined && `$${totals.costUsd.toFixed(2)}`, totals.credits !== undefined && `${totals.credits} credits`].filter(Boolean).join(' + ') || '—'}</Fact>
       <Fact label="Tool calls">
-        {totals.toolCalls}
+        {totals.toolCalls ?? '—'}
         {totals.toolErrors ? ` (${totals.toolErrors} failed)` : ''}
       </Fact>
       <Fact label="Went in circles">{totals.thrashing ? 'Yes' : 'No'}</Fact>

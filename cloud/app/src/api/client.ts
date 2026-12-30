@@ -473,7 +473,7 @@ export interface WorkflowEvent {
   stage?: string;
   prNumber?: number;
   prUrl?: string;
-  steps?: { kind: string; agent?: string; adapter?: string; model?: string; effort?: string; modelSource?: 'configured' | 'response'; verificationPassed?: boolean; publication?: string; outcome?: string; usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; durationMs?: number } }[];
+  steps?: { kind: string; agent?: string; adapter?: string; model?: string; effort?: string; modelSource?: 'configured' | 'response'; verificationPassed?: boolean; publication?: string; outcome?: string; usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number; credits?: number; durationMs?: number } }[];
   /** The route the job ran on, once reported: the tier, the tier first chosen, and why (fixed codes). */
   routing?: { source: string; pool?: string; tier?: string; requestedTier?: string; reason?: string; hops?: number; assessedTier?: string };
   verificationPassed?: boolean;
@@ -584,11 +584,14 @@ export interface JobTelemetry {
 
 export interface JobTotals {
   runs: number;
-  inputTokens: number;
-  outputTokens: number;
+  /** Token and tool counts are absent when a run's agent did not report them. */
+  inputTokens?: number;
+  outputTokens?: number;
   costUsd?: number;
-  toolCalls: number;
-  toolErrors: number;
+  /** What Kiro bills in: it reports no cost in dollars. */
+  credits?: number;
+  toolCalls?: number;
+  toolErrors?: number;
   thrashing: boolean;
   durationMs: number;
 }

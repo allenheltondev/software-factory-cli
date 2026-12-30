@@ -52,7 +52,7 @@ export interface JobStep {
   failureReason?: 'usage_cap' | 'billing' | 'auth';
   measuredTools?: boolean;
   change?: { files?: number; insertions?: number; deletions?: number; commits?: number };
-  usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; costUsd?: number; toolCalls?: number; toolErrors?: number; durationMs?: number };
+  usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; costUsd?: number; /** What Kiro bills in: it reports no cost in dollars. */ credits?: number; toolCalls?: number; toolErrors?: number; durationMs?: number };
   /** How the step ended (succeeded, failed, canceled, superseded, ...). */
   outcome?: string;
   /** Why it did not succeed, in its CLI's or the worker's own words: one redacted line. */
@@ -167,6 +167,7 @@ export function stepsOf(raw: unknown): JobStep[] | undefined {
         if (value !== undefined) usage[key] = value;
       }
       if (typeof u.costUsd === 'number' && u.costUsd >= 0 && u.costUsd <= 100_000) usage.costUsd = u.costUsd;
+      if (typeof u.credits === 'number' && u.credits >= 0 && u.credits <= 1e6) usage.credits = u.credits;
       if (Object.keys(usage).length) step.usage = usage;
     }
     if (typeof r.outcome === 'string' && CODE.test(r.outcome)) step.outcome = r.outcome;
@@ -380,14 +381,17 @@ export function destinationOf(raw: unknown): LinkDestination | undefined {
 
 export interface TelemetryTotals {
   runs: number;
-  inputTokens: number;
-  outputTokens: number;
+  /** Token and tool counts are absent when a run's agent did not report them: unknown, never zero. */
+  inputTokens?: number;
+  outputTokens?: number;
   /** Of inputTokens, those served from the provider's prompt cache. Absent on jobs from before it was counted. */
   cachedInputTokens?: number;
   /** What the agent CLIs reported it cost, when any did. */
   costUsd?: number;
-  toolCalls: number;
-  toolErrors: number;
+  /** Credits the agent CLIs reported (Kiro), when any did. */
+  credits?: number;
+  toolCalls?: number;
+  toolErrors?: number;
   thrashing: boolean;
   durationMs: number;
 }
@@ -454,16 +458,15 @@ function totalsOf(raw: unknown): TelemetryTotals | undefined {
   const n = (v: unknown, max: number) => count(v, max) ?? 0;
   const out: TelemetryTotals = {
     runs: n(t.runs, 1000),
-    inputTokens: n(t.inputTokens, 1e12),
-    outputTokens: n(t.outputTokens, 1e12),
-    toolCalls: n(t.toolCalls, 10_000_000),
-    toolErrors: n(t.toolErrors, 10_000_000),
     thrashing: t.thrashing === true,
     durationMs: n(t.durationMs, DAY_MS),
   };
-  const cached = count(t.cachedInputTokens, 1e12);
-  if (cached !== undefined) out.cachedInputTokens = cached;
+  for (const [key, max] of [['inputTokens', 1e12], ['outputTokens', 1e12], ['cachedInputTokens', 1e12], ['toolCalls', 10_000_000], ['toolErrors', 10_000_000]] as const) {
+    const value = count(t[key], max);
+    if (value !== undefined) out[key] = value;
+  }
   if (typeof t.costUsd === 'number' && Number.isFinite(t.costUsd) && t.costUsd >= 0 && t.costUsd < 1e6) out.costUsd = Math.round(t.costUsd * 10_000) / 10_000;
+  if (typeof t.credits === 'number' && Number.isFinite(t.credits) && t.credits >= 0 && t.credits < 1e6) out.credits = Math.round(t.credits * 10_000) / 10_000;
   return out;
 }
 

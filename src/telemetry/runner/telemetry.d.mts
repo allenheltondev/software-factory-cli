@@ -15,6 +15,8 @@ export interface Exporter {
   flush(): Promise<void>;
   /** The last send: cuts the request in flight short, then parents first, all within `budgetMs`. */
   shutdown(budgetMs: number): Promise<void>;
+  /** Sends the finished job's log records and metric points (the tracer's `stop` calls it). */
+  report(signals: { records?: unknown[]; points?: unknown[] }, budgetMs: number): Promise<void>;
   pending(): number;
   accepted(spanId: string): boolean;
 }
@@ -27,6 +29,9 @@ export function createExporter(options: {
   apiKey?: string;
   headerName?: string;
   headers?: Record<string, string>;
+  /** Where log records and metrics go; not sent without one. */
+  logs?: { url: string; headers?: Record<string, string> } | null;
+  metrics?: { url: string; headers?: Record<string, string> } | null;
   resource?: Record<string, unknown>;
   redact?: (text: string) => string;
   fetch?: typeof fetch;

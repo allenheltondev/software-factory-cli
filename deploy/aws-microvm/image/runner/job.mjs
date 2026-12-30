@@ -349,6 +349,8 @@ export async function runJob(request, deps) {
         exporter: createExporter({
           endpoint: telemetry.endpoint,
           tracesUrl: telemetry.tracesUrl,
+          logs: telemetry.logs,
+          metrics: telemetry.metrics,
           apiKey: telemetry.apiKey,
           headerName: telemetry.headerName,
           redact: redactNow,
@@ -1056,7 +1058,7 @@ async function telemetryDestination(t, deps, log) {
   // CloudWatch is an endpoint and a header too (X-Ray's, in its region), checked the same way.
   if (t.provider !== 'otlp' && t.provider !== 'cloudwatch') {
     const endpoint = HONEYCOMB_ENDPOINTS[t.region] ?? null;
-    return endpoint ? { provider: 'honeycomb', endpoint, tracesUrl: `${endpoint}/v1/traces`, headerName: 'x-honeycomb-team', host: new URL(endpoint).host, publicOnly: false } : null;
+    return endpoint ? { provider: 'honeycomb', endpoint, tracesUrl: `${endpoint}/v1/traces`, ...jobSignalUrls(endpoint), headerName: 'x-honeycomb-team', host: new URL(endpoint).host, publicOnly: false } : null;
   }
   const parsed = parseOtlpEndpoint(t.endpoint);
   if (!parsed || !headerNameOk(t.header)) {
@@ -1067,8 +1069,14 @@ async function telemetryDestination(t, deps, log) {
     log(`agent telemetry is on, but ${parsed.host} does not resolve only to public addresses; nothing is sent`);
     return null;
   }
-  return { provider: t.provider, endpoint: parsed.endpoint, tracesUrl: parsed.tracesUrl, headerName: t.header, host: parsed.host, publicOnly: true };
+  // CloudWatch takes logs and metrics at other hosts, with other keys than the X-Ray one, and an
+  // endpoint that is itself /v1/traces names no other: only traces go to those.
+  const signals = t.provider === 'otlp' && parsed.tracesUrl !== parsed.endpoint ? jobSignalUrls(parsed.endpoint) : {};
+  return { provider: t.provider, endpoint: parsed.endpoint, tracesUrl: parsed.tracesUrl, ...signals, headerName: t.header, host: parsed.host, publicOnly: true };
 }
+
+/** Where the finished job's log records and metrics go, beside its traces. */
+const jobSignalUrls = (base) => ({ logs: { url: `${base}/v1/logs` }, metrics: { url: `${base}/v1/metrics` } });
 
 /** The telemetry key, and each word of it (the token in "Bearer <token>"), for the redactor. */
 function telemetrySecrets(telemetry) {

@@ -365,7 +365,7 @@ function OtlpForm({ view, busy, replacing, onSubmit, onCancel }: FormProps) {
     <form className="flex flex-col gap-3" onSubmit={submit} noValidate data-testid="telemetry-otlp-form">
       <p className="text-sm text-muted-foreground">
         Any backend that takes OTLP/HTTP with JSON: a hosted tracing service, or your own OpenTelemetry Collector on a public HTTPS address. Traces go to the endpoint plus <code>/v1/traces</code> (or to the
-        endpoint itself, when it already ends with it).
+        endpoint itself, when it already ends with it). Each job&apos;s logs and metrics go to <code>/v1/logs</code> and <code>/v1/metrics</code> beside them, unless the endpoint ends with <code>/v1/traces</code>.
       </p>
       <Input
         label="OTLP endpoint"
